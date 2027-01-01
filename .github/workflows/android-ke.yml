@@ -174,6 +174,9 @@ jobs:
         if: steps.ver.outputs.should_build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          # Upstream release notes are multi-line free text: pass them as an env var, never
+          # inline into the script (parentheses or quotes in the notes broke the shell parse).
+          UP_NOTES: ${{ steps.ver.outputs.notes }}
         run: |
           VER="${{ steps.ver.outputs.ver }}"
           UPTAG="${{ steps.ver.outputs.uptag }}"
@@ -192,7 +195,7 @@ jobs:
           FORK_EOF
             printf 'source-sha: %s\n' "$BUILT_SHA"
           } > body.md
-          cat "${{ steps.ver.outputs.notes }}" >> body.md 2>/dev/null || true
+          printf '%s\n' "$UP_NOTES" >> body.md
           # --repo pinned: the job checked out with an "upstream" remote too, and gh would
           # otherwise resolve the release target to Arshad-Kamal/Nuvio-KE (403 for this token).
           gh release create "$TAG" dist/*.apk --repo vgupta1192/Nuvio-KE --title "Nuvio KE ${VER} (b${RUN})" --notes-file body.md $PRERE
