@@ -110,7 +110,7 @@ android {
         applicationId = "com.nuvio.tv.ke"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1554
+        versionCode = 1555
         versionName = "1.5.0"
         resValue("string", "app_name", "Nuvio KE")
         // JUnit4 instrumented tests (Spec 55 C5: StripListRowFocusTest); AGP sets no runner by default.

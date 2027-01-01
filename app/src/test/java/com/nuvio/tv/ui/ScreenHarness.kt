@@ -141,6 +141,12 @@ class ScreenHarness : ExternalResource() {
         root.semanticsOwner.getAllSemanticsNodes(mergingEnabled = false)
             .firstOrNull { it.config.getOrNull(SemanticsProperties.Focused) == true }?.boundsInRoot
 
+    /** How far the first thing that scrolls up and down is scrolled, and how far it can be, in px. */
+    fun scrolled(): Pair<Float, Float> =
+        root.semanticsOwner.getAllSemanticsNodes(mergingEnabled = false)
+            .firstNotNullOf { it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange) }
+            .let { it.value() to it.maxValue() }
+
     /** Whether [text] is in any window, a dialog's included. */
     fun shows(text: String): Boolean = windows.mapNotNull { it.composeRoot() }.any { window ->
         window.semanticsOwner.getAllSemanticsNodes(mergingEnabled = false)

@@ -37,12 +37,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -86,6 +90,7 @@ private val VIDEO_PLAY_SIZE = 52.dp
 private val BOX_RADIUS = 12.dp
 private val SINGLE_COLUMN_MAX = 640.dp
 private const val NOTES_SCROLL_STEP_PX = 120f
+private val NOTES_FADE = 32.dp
 
 /** "Nuvio KE 1.0.0" for a release with an APK, else GitHub's own name for it. */
 @Composable
@@ -281,8 +286,8 @@ private fun ChangelogChip(text: String, color: Color, fill: Color) {
 /**
  * Spec 80 A3 / A4: one release over the whole Settings screen (the top bar stays). With a video,
  * the video tile (first focus; OK = [onPlayVideo]) and its notes on the left, What's new and the
- * scrolling full notes on the right; without one, the notes alone at reading width. A body
- * without a What's new section shows as one Notes block. [updateCard] (the update's download card,
+ * full notes in one scrolling box on the right; without one, the box alone at reading width. A body
+ * without a What's new section shows as Notes alone. [updateCard] (the update's download card,
  * Spec 80 B2/B3) replaces the two notes under the tile, or tops the notes without a video. Back
  * calls [onBack]. [anchor] (the top
  * bar's Down target) goes on the first focus.
@@ -301,6 +306,9 @@ internal fun ChangelogReleasePage(
     val videoTitle = stringResource(R.string.changelog_video_title, release.versionName ?: release.title)
     val notesFocus = remember { FocusRequester() }
     val videoFocus = remember { FocusRequester() }
+    val whatsNew = remember(release) { releaseNotesText(release.whatsNew) }
+    val notes = remember(release) { releaseNotesText(release.notes) }
+    val hasText = whatsNew.isNotEmpty() || notes.isNotEmpty()
     BackHandler(onBack = onBack)
     LaunchedEffect(release) {
         (if (release.video != null) videoFocus else notesFocus).requestFocusAfterFrames()
@@ -339,7 +347,11 @@ internal fun ChangelogReleasePage(
                         video = video,
                         title = videoTitle,
                         onClick = { onPlayVideo(video, videoTitle) },
-                        modifier = Modifier.focusRequester(videoFocus).focusRequester(anchor)
+                        modifier = Modifier
+                            .focusRequester(videoFocus)
+                            .focusRequester(anchor)
+                            // With the update's card, Down is its button.
+                            .focusProperties { if (hasText && updateCard == null) down = notesFocus }
                     )
                     if (updateCard != null) {
                         updateCard()
@@ -355,38 +367,12 @@ internal fun ChangelogReleasePage(
                     .then(if (video == null) Modifier.widthIn(max = SINGLE_COLUMN_MAX) else Modifier),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                val parsedWhatsNew = remember(release) { releaseNotesText(release.whatsNew) }
-                val parsedNotes = remember(release) { releaseNotesText(release.notes) }
-                // A body that is only a What's new section shows it in the scrolling box: the page always
-                // keeps that focus stop (and the bar's Down target).
-                val whatsNew = parsedWhatsNew.takeIf { parsedNotes.isNotEmpty() }.orEmpty()
-                val notes = parsedNotes.ifEmpty { parsedWhatsNew }
                 if (video == null && updateCard != null) updateCard()
-                if (whatsNew.isNotEmpty()) {
-                    SettingsSectionLabel(text = stringResource(R.string.update_whats_new))
-                    Text(
-                        text = whatsNew,
-                        style = NuvioTheme.textStyles.settingsNote.copy(fontSize = 13.sp, lineHeight = 19.sp),
-                        color = NuvioPrimitives.white,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(NuvioPrimitives.white.copy(alpha = 0.04f), RoundedCornerShape(BOX_RADIUS))
-                            .padding(horizontal = 14.dp, vertical = 10.dp)
-                    )
-                }
                 // With a video and no text at all, the tile is the page's focus stop: no empty box.
-                if (video == null || notes.isNotEmpty()) {
-                    SettingsSectionLabel(
-                        text = stringResource(
-                            when {
-                                whatsNew.isNotEmpty() -> R.string.changelog_full_notes
-                                parsedNotes.isEmpty() && parsedWhatsNew.isNotEmpty() -> R.string.update_whats_new
-                                else -> R.string.changelog_notes
-                            }
-                        )
-                    )
+                if (video == null || hasText) {
                     ChangelogNotes(
-                        text = notes.ifEmpty { stringResource(R.string.changelog_no_notes) },
+                        whatsNew = whatsNew,
+                        notes = notes,
                         modifier = Modifier
                             .weight(1f)
                             .focusRequester(notesFocus)
@@ -482,15 +468,65 @@ private fun ChangelogVideoTile(video: ReleaseVideo, title: String, onClick: () -
     }
 }
 
-@Composable
-private fun ChangelogNotes(text: String, modifier: Modifier) = ReadingNotes(AnnotatedString(text), modifier)
-
 /**
- * `.s80notes`: the notes filling the space they are given; Up / Down scroll them while they can
- * (then focus moves on), a white ring while focused. Also a licence's notice and texts (Spec 163 U1b).
+ * A release's text in one scrolling box: [whatsNew], then the full [notes]. One box, so that no length of the first
+ * can push the second off the screen (Spec 214).
  */
 @Composable
-internal fun ReadingNotes(text: AnnotatedString, modifier: Modifier) {
+private fun ChangelogNotes(whatsNew: String, notes: String, modifier: Modifier) {
+    ReadingBox(
+        fadeWhileMore = true,
+        modifier = modifier.background(NuvioPrimitives.white.copy(alpha = 0.04f), RoundedCornerShape(BOX_RADIUS))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 2.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            if (whatsNew.isNotEmpty()) {
+                ChangelogNotesLabel(stringResource(R.string.update_whats_new))
+                Text(
+                    text = whatsNew,
+                    style = NuvioTheme.textStyles.settingsNote.copy(fontSize = 13.sp, lineHeight = 19.sp),
+                    color = NuvioPrimitives.white
+                )
+            }
+            if (notes.isNotEmpty() || whatsNew.isEmpty()) {
+                ChangelogNotesLabel(
+                    text = stringResource(if (whatsNew.isEmpty()) R.string.changelog_notes else R.string.changelog_full_notes),
+                    modifier = if (whatsNew.isEmpty()) Modifier else Modifier.padding(top = 8.dp)
+                )
+                ReadingText(AnnotatedString(notes.ifEmpty { stringResource(R.string.changelog_no_notes) }))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangelogNotesLabel(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text = text.uppercase(),
+        style = NuvioTheme.textStyles.eyebrow,
+        color = NuvioTheme.marquee.onImage3,
+        modifier = modifier.padding(bottom = 2.dp)
+    )
+}
+
+/** A licence's notice and texts (Spec 163 U1b) in a [ReadingBox]. */
+@Composable
+internal fun ReadingNotes(text: AnnotatedString, modifier: Modifier) = ReadingBox(modifier) { ReadingText(text) }
+
+@Composable
+private fun ReadingText(text: AnnotatedString) {
+    Text(
+        text = text,
+        style = NuvioTheme.textStyles.settingsNote.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
+        color = NuvioPrimitives.white.copy(alpha = 0.85f)
+    )
+}
+
+/**
+ * `.s80notes`: [content] filling the space it is given; Up / Down scroll it while they can (then focus moves on), a
+ * white ring while focused. [fadeWhileMore]: its bottom edge fades until the last line is in view.
+ */
+@Composable
+private fun ReadingBox(modifier: Modifier, fadeWhileMore: Boolean = false, content: @Composable () -> Unit) {
     val scrollState = rememberScrollState()
     val scope = rememberCoroutineScope()
     var focused by remember { mutableStateOf(false) }
@@ -512,12 +548,26 @@ internal fun ReadingNotes(text: AnnotatedString, modifier: Modifier) {
             }
             .focusable()
             .padding(horizontal = 12.dp, vertical = 8.dp)
+            .then(if (fadeWhileMore) Modifier.bottomFadeWhile { scrollState.canScrollForward } else Modifier)
             .verticalScroll(scrollState)
     ) {
-        Text(
-            text = text,
-            style = NuvioTheme.textStyles.settingsNote.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
-            color = NuvioPrimitives.white.copy(alpha = 0.85f)
-        )
+        content()
     }
 }
+
+/** The last [NOTES_FADE] fades out while [more] says so; read when drawing, so a scroll redraws and nothing more. */
+private fun Modifier.bottomFadeWhile(more: () -> Boolean): Modifier = this
+    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    .drawWithContent {
+        drawContent()
+        if (more()) {
+            drawRect(
+                brush = Brush.verticalGradient(
+                    listOf(Color.Black, Color.Transparent),
+                    startY = size.height - NOTES_FADE.toPx(),
+                    endY = size.height
+                ),
+                blendMode = BlendMode.DstIn
+            )
+        }
+    }
