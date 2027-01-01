@@ -66,12 +66,14 @@ import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import coil3.compose.rememberAsyncImagePainter
 import com.nuvio.tv.R
+import com.nuvio.tv.ui.artwork.LocalArtworkPicks
 import com.nuvio.tv.ui.components.TrailerPlayer
 import com.nuvio.tv.ui.components.marquee.MarqueeMetaRow
 import com.nuvio.tv.ui.components.marquee.formatRatingScore
 import com.nuvio.tv.ui.screens.detail.DetailKeyHint
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlin.math.abs
@@ -206,6 +208,8 @@ private class RoundRectAt(private val rect: Rect, private val radius: Float) : S
 internal fun TrailerPreviewOverlay(handle: TrailerPreviewHandle, currentRoute: String?) {
     val state = handle.state.value ?: return
     if (handle.registeredRoute != currentRoute) return
+    // Spec 211 P2: the card ends this preview only after the frame in which the profile changed.
+    if (state.candidate.profileId != LocalArtworkPicks.current.profileId) return
     key(state.candidate.key, state.source.videoUrl) {
         PreviewFrame(handle, state)
     }
@@ -558,16 +562,26 @@ private fun PreviewChrome(
     })
 }
 
-/** Places its content against the rect in the placement phase only (the rect moves every frame). */
-private fun Modifier.placeAgainst(rect: () -> Rect, place: (Rect, Int, Int) -> IntOffset): Modifier =
+/**
+ * Places its content against the rect in the placement phase only (the rect moves every frame); the rect is in
+ * screen pixels, so [place] gets the layout direction to put start/end items on the mirrored side in RTL.
+ */
+private fun Modifier.placeAgainst(rect: () -> Rect, place: (r: Rect, w: Int, h: Int, rtl: Boolean) -> IntOffset): Modifier =
     layout { measurable, constraints ->
         val placeable = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
         layout(constraints.maxWidth, constraints.maxHeight) {
-            placeable.place(place(rect(), placeable.width, placeable.height))
+            placeable.place(place(rect(), placeable.width, placeable.height, layoutDirection == LayoutDirection.Rtl))
         }
     }
 
-/** Stage 1: the title bottom-left and the muted glyph bottom-right (`.s96t`, `.s96mu`). */
+// The x of a [w]-wide item [inset] in from the rect's start or end edge: start is the right in RTL (Spec 192 D13, TP1/TP2).
+private fun Rect.startX(inset: Int, w: Int, rtl: Boolean): Int =
+    if (rtl) right.roundToInt() - inset - w else left.roundToInt() + inset
+
+private fun Rect.endX(inset: Int, w: Int, rtl: Boolean): Int =
+    if (rtl) left.roundToInt() + inset else right.roundToInt() - inset - w
+
+/** Stage 1: the title bottom-start and the muted glyph bottom-end (`.s96t`, `.s96mu`). */
 @Composable
 private fun CardLabels(title: String, rect: () -> Rect, alpha: () -> Float) {
     val density = LocalDensity.current
@@ -576,12 +590,12 @@ private fun CardLabels(title: String, rect: () -> Rect, alpha: () -> Float) {
     val glyphBottom = with(density) { CARD_GLYPH_BOTTOM.roundToPx() }
     Text(
         text = title,
-        style = NuvioTheme.textStyles.cardLabel,
+        style = NuvioTheme.textStyles.cardLabel.forContent(),
         color = NuvioPrimitives.white,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier
-            .placeAgainst(rect) { r, _, h -> IntOffset(r.left.roundToInt() + inset, r.bottom.roundToInt() - inset - h) }
+            .placeAgainst(rect) { r, w, h, rtl -> IntOffset(r.startX(inset, w, rtl), r.bottom.roundToInt() - inset - h) }
             .graphicsLayer { this.alpha = alpha() }
             // The narrowest card (row, 320 dp) less the insets and the glyph.
             .widthIn(max = 320.dp - 24.dp - CARD_GLYPH - 10.dp)
@@ -590,12 +604,12 @@ private fun CardLabels(title: String, rect: () -> Rect, alpha: () -> Float) {
         muted = true,
         size = CARD_GLYPH,
         modifier = Modifier
-            .placeAgainst(rect) { r, w, h -> IntOffset(r.right.roundToInt() - glyphEnd - w, r.bottom.roundToInt() - glyphBottom - h) }
+            .placeAgainst(rect) { r, w, h, rtl -> IntOffset(r.endX(glyphEnd, w, rtl), r.bottom.roundToInt() - glyphBottom - h) }
             .graphicsLayer { this.alpha = alpha() }
     )
 }
 
-/** Stage 2: title and meta bottom-left, the sound glyph bottom-right (`.s96inf`, `.s96mu`). */
+/** Stage 2: title and meta bottom-start, the sound glyph bottom-end (`.s96inf`, `.s96mu`). */
 @Composable
 private fun PanelLabels(candidate: TrailerPreviewCandidate, rect: () -> Rect, panelWidth: () -> Float, alpha: () -> Float) {
     val density = LocalDensity.current
@@ -615,7 +629,7 @@ private fun PanelLabels(candidate: TrailerPreviewCandidate, rect: () -> Rect, pa
     Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
-            .placeAgainst(rect) { r, _, h -> IntOffset(r.left.roundToInt() + start, r.bottom.roundToInt() - bottom - h) }
+            .placeAgainst(rect) { r, w, h, rtl -> IntOffset(r.startX(start, w, rtl), r.bottom.roundToInt() - bottom - h) }
             .graphicsLayer { this.alpha = alpha() }
             // The panel's own width (C4: it follows the trailer's shape) less the label start, glyph and gap.
             .layout { measurable, constraints ->
@@ -629,7 +643,7 @@ private fun PanelLabels(candidate: TrailerPreviewCandidate, rect: () -> Rect, pa
             text = candidate.title,
             style = NuvioTheme.textStyles.heroTitleCompact.copy(
                 fontSize = 30.sp, lineHeight = 36.sp, letterSpacing = (-0.3).sp, shadow = textShadow
-            ),
+            ).forContent(),
             color = NuvioPrimitives.white,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -645,7 +659,7 @@ private fun PanelLabels(candidate: TrailerPreviewCandidate, rect: () -> Rect, pa
         muted = false,
         size = PANEL_GLYPH,
         modifier = Modifier
-            .placeAgainst(rect) { r, w, h -> IntOffset(r.right.roundToInt() - glyphEnd - w, r.bottom.roundToInt() - glyphBottom - h) }
+            .placeAgainst(rect) { r, w, h, rtl -> IntOffset(r.endX(glyphEnd, w, rtl), r.bottom.roundToInt() - glyphBottom - h) }
             .graphicsLayer { this.alpha = alpha() }
     )
 }

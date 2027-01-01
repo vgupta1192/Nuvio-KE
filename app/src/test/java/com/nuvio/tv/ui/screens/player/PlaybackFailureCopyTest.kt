@@ -6,6 +6,9 @@ import com.nuvio.tv.core.player.PlaybackFailure
 import com.nuvio.tv.core.player.PlayerStartupWatchdogPolicy
 import com.nuvio.tv.core.player.ServerResponseFinding
 import com.nuvio.tv.core.stream.FailureCause
+import com.nuvio.tv.core.util.RealUiStrings
+import com.nuvio.tv.core.util.UiStrings
+import com.nuvio.tv.core.util.contextUiStrings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -14,7 +17,7 @@ import org.junit.Test
 /** Spec 75 S4: the approved copy picked per cause, and the Details lines (D4). */
 class PlaybackFailureCopyTest {
 
-    private val strings: FailureStrings = RealFailureStrings
+    private val strings: UiStrings = RealUiStrings
 
     private fun s(id: Int, vararg args: Any) = strings.get(id, *args)
 
@@ -22,6 +25,17 @@ class PlaybackFailureCopyTest {
         PlaybackFailureCopy.of(PlaybackFailure(cause, message, facts = facts), strings)
 
     private fun text(line: List<DetailSpan>) = line.joinToString(" ") { it.text }
+
+    // Spec 163 U3c (D28): a Usenet refusal's approved words are the title, whatever its failure-store cause.
+    @Test
+    fun usenetRefusalIsTheTitleWithPickAnother() {
+        val message = s(R.string.player_usenet_error_disabled)
+        val c = copy(FailureCause.LOGIN, message = message)
+        assertEquals(message, c.title)
+        assertEquals(s(R.string.failure_body_pick_another), c.body)
+        // Any other message keeps the cause's copy.
+        assertEquals(s(R.string.failure_title_login), copy(FailureCause.LOGIN, message = "raw").title)
+    }
 
     @Test
     fun expiredNamesTheDebridServiceFromTheStreamName() {
@@ -228,7 +242,7 @@ class PlaybackFailureCopyTest {
         io.mockk.every { context.getString(R.string.unit_size_gb) } returns "%1\$s GB"
         io.mockk.every { context.getString(R.string.unit_size_mb) } returns "%1\$s MB"
         io.mockk.every { context.getString(R.string.failure_time_minutes, 40) } returns "40 min"
-        val s = contextFailureStrings(context)
+        val s = contextUiStrings(context)
         assertEquals("%1\$s GB", s.get(R.string.unit_size_gb))
         assertEquals("40 min", s.get(R.string.failure_time_minutes, 40))
         assertEquals("6.1 GB", PlaybackFailureCopy.size(6_550_000_000L, s))

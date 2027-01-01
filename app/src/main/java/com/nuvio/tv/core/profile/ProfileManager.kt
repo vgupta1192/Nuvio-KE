@@ -2,10 +2,16 @@ package com.nuvio.tv.core.profile
 
 import android.content.Context
 import com.nuvio.tv.R
+import com.nuvio.tv.core.calendar.CalendarCacheStore
+import com.nuvio.tv.core.recommendations.WatchNextRowMemory
+import com.nuvio.tv.core.tracking.deleteTrackerSyncFiles
+import com.nuvio.tv.core.util.appLanguageContext
+import com.nuvio.tv.data.local.ArtworkPickStore
 import com.nuvio.tv.data.local.ContinueWatchingEnrichmentCache
 import com.nuvio.tv.data.local.ProfileContentFilterStore
 import com.nuvio.tv.data.local.ProfileDataStore
 import com.nuvio.tv.data.local.ProfileDataStoreFactory
+import com.nuvio.tv.data.local.deletePhoneSubtitlesOf
 import com.nuvio.tv.domain.model.UserProfile
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -25,8 +31,23 @@ class ProfileManager @Inject constructor(
     private val profileDataStore: ProfileDataStore,
     private val factory: ProfileDataStoreFactory,
     @param:ApplicationContext private val context: Context,
-    private val contentFilterStore: ProfileContentFilterStore
+    private val contentFilterStore: ProfileContentFilterStore,
+    private val calendarCacheStore: CalendarCacheStore,
+    private val artworkPickStore: ArtworkPickStore
 ) {
+    internal constructor(
+        profileDataStore: ProfileDataStore,
+        factory: ProfileDataStoreFactory,
+        context: Context,
+        contentFilterStore: ProfileContentFilterStore
+    ) : this(
+        profileDataStore = profileDataStore,
+        factory = factory,
+        context = context,
+        contentFilterStore = contentFilterStore,
+        calendarCacheStore = CalendarCacheStore(context),
+        artworkPickStore = ArtworkPickStore(factory)
+    )
     companion object {
         const val MAX_PROFILES = 6
         const val PIN_LENGTH = 4
@@ -74,7 +95,7 @@ class ProfileManager @Inject constructor(
 
     val profiles: StateFlow<List<UserProfile>> = profileDataStore.profilesList
         .stateIn(scope, SharingStarted.Eagerly, listOf(
-            UserProfile(id = 1, name = context.getString(R.string.profile_default_name, 1), avatarColorHex = "#1E88E5")
+            UserProfile(id = 1, name = context.appLanguageContext().getString(R.string.profile_default_name, 1), avatarColorHex = "#1E88E5")
         ))
 
     val activeProfile: UserProfile?
@@ -87,11 +108,11 @@ class ProfileManager @Inject constructor(
     val canCreateProfile: Boolean
         get() = profiles.value.size < MAX_PROFILES
 
-    suspend fun setActiveProfile(id: Int) {
-        val exists = profiles.value.any { it.id == id }
-        if (exists) {
-            profileDataStore.setActiveProfile(id)
-        }
+    /** Whether [id] is now the active profile; false, with nothing written, when it is not in the list (removed). */
+    suspend fun setActiveProfile(id: Int): Boolean {
+        if (profiles.value.none { it.id == id }) return false
+        profileDataStore.setActiveProfile(id)
+        return true
     }
 
     suspend fun setRememberLastProfileEnabled(enabled: Boolean) {
@@ -113,11 +134,14 @@ class ProfileManager @Inject constructor(
 
         val profile = UserProfile(
             id = nextId,
-            name = name.trim().ifEmpty { context.getString(R.string.profile_default_name, nextId) },
+            name = name.trim().ifEmpty { context.appLanguageContext().getString(R.string.profile_default_name, nextId) },
             avatarColorHex = avatarColorHex,
             usesPrimaryAddons = usesPrimaryAddons,
             avatarId = avatarId
         )
+        // Before the profile is listed: a pick saved while the slot's last profile was being deleted is not its own.
+        artworkPickStore.clear(nextId)
+        withContext(Dispatchers.IO) { deletePhoneSubtitlesOf(context.filesDir, nextId) }
         profileDataStore.upsertProfile(profile)
         return profile
     }
@@ -147,6 +171,17 @@ class ProfileManager @Inject constructor(
         // this a future profile that reuses the id would show this profile's row.
         ContinueWatchingEnrichmentCache.nextUpCacheFile(context.filesDir, profileId).delete()
         ContinueWatchingEnrichmentCache.inProgressCacheFile(context.filesDir, profileId).delete()
+
+        // The Episode Calendar snapshot cache is keyed by profile id too; removing the file and
+        // bumping the invalidation generation stops a future profile that reuses the id from
+        // inheriting it, even if a fetch was in flight when the profile was deleted.
+        calendarCacheStore.delete(profileId)
+        // Its tracker sign-ins go with the stores above; so do the history snapshots pulled with them.
+        deleteTrackerSyncFiles(context.filesDir, profileId, weTrakr = true)
+        // Spec 222 X3-09: the subtitle files it sent from a phone, though every profile could use them.
+        deletePhoneSubtitlesOf(context.filesDir, profileId)
+        // Spec 228: rows removed in the launcher are not kept by profile, so all are forgotten.
+        WatchNextRowMemory.clear(context.filesDir)
 
         val suffixWithExtension = "_p${profileId}.preferences_pb"
         // Shadow copies follow ProfileDataStoreFactory.writeShadowCopy's

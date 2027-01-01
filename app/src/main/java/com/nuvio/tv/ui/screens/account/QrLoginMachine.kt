@@ -9,6 +9,8 @@ import com.nuvio.tv.R
  * exchange. Rules:
  * - Exchange is emitted only on the Showing -> Exchanging transition (poll said "approved").
  * - ExchangeFailed -> Failed with no effects: Refresh is the only way out (no retry loop).
+ * - SessionRefused -> Failed once the session is being or has been imported: the server took the code but not the
+ *   session it gave (no email, or its check refused it). It can arrive before ExchangeOk, which is then ignored.
  * - The server's `expired` is authoritative; a local clock past expiresAt only changes the display
  *   ([qrCodeExpired]: dimmed code, "Expired", the expired copy) and polling continues. Nothing
  *   regenerates a code on its own.
@@ -44,6 +46,7 @@ sealed interface QrEvent {
     data class PollFailed(val code: String, val message: String) : QrEvent
     data class ExchangeOk(val code: String) : QrEvent
     data class ExchangeFailed(val code: String, val message: String) : QrEvent
+    data class SessionRefused(val message: String) : QrEvent
     data object Clear : QrEvent
 }
 
@@ -126,6 +129,12 @@ fun reduceQrLogin(state: QrLogin, event: QrEvent): Pair<QrLogin, List<QrEffect>>
         is QrEvent.ExchangeFailed -> {
             if (state !is QrLogin.Exchanging || state.code != event.code) return unchanged
             QrLogin.Failed(code = state.code, message = event.message) to emptyList()
+        }
+
+        is QrEvent.SessionRefused -> when (state) {
+            is QrLogin.Exchanging -> QrLogin.Failed(code = state.code, message = event.message) to emptyList()
+            QrLogin.SignedIn -> QrLogin.Failed(code = null, message = event.message) to emptyList()
+            else -> unchanged
         }
 
         QrEvent.Clear -> QrLogin.Idle to listOf(QrEffect.CancelPoll)

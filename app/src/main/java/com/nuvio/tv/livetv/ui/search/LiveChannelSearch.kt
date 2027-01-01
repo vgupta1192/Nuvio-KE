@@ -5,23 +5,25 @@ import java.util.Locale
 
 /**
  * Spec 111 S1: live channel search by number and name. Case, accents and compatibility forms
- * (superscript or full-width letters) are ignored, and every whitespace run counts as one space.
+ * (superscript or full-width letters) are ignored, Arabic, Persian and Urdu keyboards' look-alike letters
+ * count as one, and every whitespace run counts as one space.
  * Ranking (D9, mockup stage 3): a digits-only query first finds the channel with exactly that number,
  * then numbers starting with it; then, for any query, names that start with it, then a word in the
- * name that does, then the query anywhere in the name. Ties keep the order of the list searched
+ * name that does, then the query anywhere in the name, then a name in another script (Spec 220 X3-07:
+ * "الجزيرة" finds Al Jazeera). Ties keep the order of the list searched
  * (number order). Which channels are searched (D8) is [LiveChannelSearchIndex]'s.
  */
 object LiveChannelSearch {
 
-    /** How a channel matched, best first; [onNumber] tiers matched its number, the rest its name. */
+    /** How a channel matched, best first; [onNumber] tiers matched its number, [NATIVE_NAME] a name the row does not show, the rest its shown name. */
     enum class Tier(val onNumber: Boolean) {
-        NUMBER_EXACT(true), NUMBER_PREFIX(true), PREFIX(false), WORD_START(false), SUBSTRING(false)
+        NUMBER_EXACT(true), NUMBER_PREFIX(true), PREFIX(false), WORD_START(false), SUBSTRING(false), NATIVE_NAME(false)
     }
 
     /**
      * One result: [item], its [tier], and where the query sits: in the number from 0 for a number
      * tier, else in the folded name ([foldedStart], [foldedLength]; [highlight] maps that to the
-     * original name's chars for the rows shown).
+     * original name's chars for the rows shown). Both 0 for [Tier.NATIVE_NAME]: nothing shown matched.
      */
     data class Hit<T>(val item: T, val tier: Tier, val foldedStart: Int, val foldedLength: Int)
 
@@ -33,15 +35,33 @@ object LiveChannelSearch {
 
     fun prepare(name: String): PreparedName = PreparedName(fold(name, map = null))
 
+    /** Those of a channel's other names (iptv-org's, the guide's) that hold a letter of a script other than Latin. */
+    fun prepareNative(altNames: List<String>): List<PreparedName> = altNames.filter(::hasNonLatinLetter).map(::prepare)
+
+    private fun hasNonLatinLetter(name: String): Boolean = name.codePoints().anyMatch {
+        it >= ASCII_END && Character.isLetter(it) && when (Character.UnicodeScript.of(it)) {
+            Character.UnicodeScript.LATIN, Character.UnicodeScript.COMMON, Character.UnicodeScript.INHERITED -> false
+            else -> true
+        }
+    }
+
     /**
-     * [items] whose [number] or [name] matches [query], best tier first (a channel counts once, at
-     * its best tier); within a tier, in [items]' order.
+     * [items] whose [number], [name] or (for a query with a non-Latin letter) one of the [native] names
+     * matches [query], best tier first (a channel counts once, at its best tier); within a tier, in [items]' order.
      */
-    fun <T> search(items: List<T>, query: String, name: (T) -> PreparedName, number: (T) -> String?): List<Hit<T>> {
+    fun <T> search(
+        items: List<T>,
+        query: String,
+        name: (T) -> PreparedName,
+        native: (T) -> List<PreparedName>,
+        number: (T) -> String?
+    ): List<Hit<T>> {
         val folded = fold(query, map = null)
         if (folded.isEmpty()) return emptyList()
         // Only a digits-only query matches numbers ("tv9", "70 6" do not).
         val numeric = folded.all { it in '0'..'9' }
+        // Native names answer only a query written in such a script: "tv" or "9" would match words no row shows.
+        val nonLatin = hasNonLatinLetter(folded)
         // One bucket per tier, filled in list order: stable without a sort.
         val buckets = Tier.entries.map { ArrayList<Hit<T>>() }
         for (item in items) {
@@ -50,8 +70,13 @@ object LiveChannelSearch {
                 buckets[numberTier.ordinal] += Hit(item, numberTier, 0, folded.length)
                 continue
             }
-            val (tier, at) = match(name(item).folded, folded) ?: continue
-            buckets[tier.ordinal] += Hit(item, tier, at, folded.length)
+            val byName = match(name(item).folded, folded)
+            if (byName != null) {
+                val (tier, at) = byName
+                buckets[tier.ordinal] += Hit(item, tier, at, folded.length)
+            } else if (nonLatin && native(item).any { folded in it.folded }) {
+                buckets[Tier.NATIVE_NAME.ordinal] += Hit(item, Tier.NATIVE_NAME, 0, 0)
+            }
         }
         return buckets.flatten()
     }
@@ -70,6 +95,7 @@ object LiveChannelSearch {
      */
     fun highlight(name: String, hit: Hit<*>): IntRange {
         require(!hit.tier.onNumber) { "a number match highlights the number" }
+        if (hit.tier == Tier.NATIVE_NAME) return IntRange.EMPTY
         val map = IntArray(2 * MAX_FOLD * name.length)
         fold(name, map)
         val last = hit.foldedStart + hit.foldedLength - 1
@@ -136,9 +162,26 @@ object LiveChannelSearch {
      * so such queries can over-match (Spec 111 S1: accepted, search errs towards finding).
      */
     private fun foldCodePoint(codePoint: String): String =
-        Normalizer.normalize(codePoint, Normalizer.Form.NFKD)
-            .lowercase(Locale.ROOT)
-            .filterNot { Character.getType(it) == Character.NON_SPACING_MARK.toInt() }
+        buildString {
+            for (c in Normalizer.normalize(codePoint, Normalizer.Form.NFKD).lowercase(Locale.ROOT)) {
+                if (Character.getType(c) != Character.NON_SPACING_MARK.toInt() && c !in UNWRITTEN) append(lookAlike(c))
+            }
+        }
+
+    /** Kashida (a stretched join) and the zero-width joiners Persian and Urdu type inside words. */
+    private const val UNWRITTEN = "\u0640\u200C\u200D"
+
+    /**
+     * One letter for those that Arabic, Persian and Urdu keyboards type differently in the same word: yeh and
+     * alef maksura, kaf, and the heh and teh marbuta forms. Hamza carriers are already bare (NFKD drops the
+     * mark). Languages that tell some of these apart (Uyghur, Kurdish, Sindhi) can over-match, as above.
+     */
+    private fun lookAlike(c: Char): Char = when (c) {
+        '\u064A', '\u0649' -> '\u06CC'
+        '\u0643' -> '\u06A9'
+        '\u0629', '\u06C1', '\u06C3', '\u06BE', '\u06D5' -> '\u0647'
+        else -> c
+    }
 
     private const val ASCII_END = 0x80
 

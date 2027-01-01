@@ -114,6 +114,20 @@ class LegacyFeatureDataCleanupTest {
     }
 
     @Test
+    fun `Spec 163 built-in Usenet stores are never swept`() {
+        for (feature in listOf("builtin_sources", "usenet_accounts")) {
+            assertNull(legacySecretStoreFor("$feature.preferences_pb"))
+            assertNull(legacySecretStoreFor("${feature}_p2.preferences_pb"))
+            assertFalse(feature in LEGACY_SECRET_KEYS)
+        }
+        // Their entry names are none of the legacy keys either.
+        val legacyKeys = LEGACY_SECRET_KEYS.values.flatten()
+        for (name in listOf("usenet", "accounts")) {
+            assertFalse(name, name in legacyKeys)
+        }
+    }
+
+    @Test
     fun `secret store parsing rejects anything but exact factory names`() {
         listOf(
             "debrid_settings.preferences_pb.bak",

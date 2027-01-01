@@ -68,9 +68,9 @@ sealed interface AvatarTile {
         override val memberOnly: Boolean get() = item.memberOnly
     }
 
-    data class Creature(val creature: BundledCreature) : AvatarTile {
+    /** A bundled creature; [displayName] is its [BundledCreature.nameRes], resolved by the host. */
+    data class Creature(val creature: BundledCreature, override val displayName: String) : AvatarTile {
         override val key: String get() = creatureKey(creature.slug)
-        override val displayName: String get() = creature.displayName
         override val category: String get() = CREATURES_CATEGORY
         override val art: AvatarArt get() = AvatarArt.Creature(creature)
         override val colorHex: String get() = creature.colorHex
@@ -99,7 +99,9 @@ sealed interface AvatarTile {
  * leaves composition), so the editor preview falls back to the selection. Holding OK or MENU on
  * a My photo tile calls [onPhotoLongPress] (the Use / Remove panel, stage 7). With
  * [onAddFromPhone], an Add from phone tile leads All and My photos (Spec 44 stage 2; My photos then
- * shows even while empty); [onAddFromPhoneFocused] follows its focus.
+ * shows even while empty); [onAddFromPhoneFocused] follows its focus. [returnFocus] is attached to the
+ * tile of photo [returnPhotoId], or to Add from phone when that is null: the editor requests it
+ * directly after the photo panel closes (Spec 144 F20; a request through the restorers was redirected).
  */
 @Composable
 fun AvatarPickerGrid(
@@ -110,8 +112,11 @@ fun AvatarPickerGrid(
     modifier: Modifier = Modifier,
     onPhotoLongPress: (AvatarTile.Photo) -> Unit = {},
     onAddFromPhone: (() -> Unit)? = null,
-    onAddFromPhoneFocused: (Boolean) -> Unit = {}
+    onAddFromPhoneFocused: (Boolean) -> Unit = {},
+    returnFocus: FocusRequester? = null,
+    returnPhotoId: String? = null
 ) {
+    val returnTo = { match: Boolean -> if (match && returnFocus != null) Modifier.focusRequester(returnFocus) else Modifier }
     val tokens = NuvioTheme.marquee.profiles
     val hasAddTile = onAddFromPhone != null
     val categories = remember(tiles, hasAddTile) {
@@ -216,8 +221,8 @@ fun AvatarPickerGrid(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = tokens.pickerChipGap)
-                // Re-entry (Up then Down, or the editor's return after the My photo panel, 117) lands
-                // on the last focused tile; applies to the grid's own scroll focus target.
+                // D-pad re-entry (Up then Down) lands on the last focused tile; applies to the grid's own
+                // scroll focus target. The My photo panel's return requests its tile directly (144 F20).
                 .focusRestorer()
                 // Moving between tiles keeps focus inside the grid; leaving it clears the preview.
                 .onFocusChanged { if (!it.hasFocus) latestOnTileFocused?.invoke(null) }
@@ -231,7 +236,8 @@ fun AvatarPickerGrid(
                             latestOnAddFocused(focused)
                             if (focused) latestOnTileFocused?.invoke(null)
                         },
-                        onClick = onAddFromPhone
+                        onClick = onAddFromPhone,
+                        modifier = returnTo(returnPhotoId == null)
                     )
                 }
             }
@@ -243,7 +249,8 @@ fun AvatarPickerGrid(
                     upFocusRequester = if (index + tileIndexOffset < tokens.pickerColumns) selectedCategoryRequester else null,
                     onFocused = { latestOnTileFocused?.invoke(tile) },
                     onClick = { onTileSelected(tile) },
-                    onLongPress = (tile as? AvatarTile.Photo)?.let { photo -> { onPhotoLongPress(photo) } }
+                    onLongPress = (tile as? AvatarTile.Photo)?.let { photo -> { onPhotoLongPress(photo) } },
+                    modifier = returnTo(tile is AvatarTile.Photo && tile.photo.id == returnPhotoId)
                 )
             }
         }
@@ -260,7 +267,8 @@ private fun AvatarGridItem(
     upFocusRequester: FocusRequester?,
     onFocused: () -> Unit,
     onClick: () -> Unit,
-    onLongPress: (() -> Unit)?
+    onLongPress: (() -> Unit)?,
+    modifier: Modifier = Modifier
 ) {
     val marquee = NuvioTheme.marquee
     val tokens = marquee.profiles
@@ -287,7 +295,7 @@ private fun AvatarGridItem(
         glowColor = if (isFocused) avatarColor.copy(alpha = marquee.glowCardAlpha) else Color.Transparent,
         // The card is the cell's root (centred, not stretched to the cell) so its focus zIndex
         // lifts the scaled ring and glow above the neighbouring cells.
-        modifier = Modifier
+        modifier = modifier
             .wrapContentSize()
             .focusRequester(focusRequester)
             .then(
@@ -319,7 +327,8 @@ private fun AddFromPhoneGridItem(
     focusRequester: FocusRequester,
     upFocusRequester: FocusRequester?,
     onFocusChanged: (Boolean) -> Unit,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val tokens = NuvioTheme.marquee.profiles
     var isFocused by remember { mutableStateOf(false) }
@@ -335,7 +344,7 @@ private fun AddFromPhoneGridItem(
         edge = restingRing,
         containerColor = Color.White.copy(alpha = if (isFocused) ADD_FILL_FOCUSED_ALPHA else ADD_FILL_ALPHA),
         focusedScale = tokens.pickerFocusScale,
-        modifier = Modifier
+        modifier = modifier
             .wrapContentSize()
             .focusRequester(focusRequester)
             .then(

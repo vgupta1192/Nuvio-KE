@@ -10,7 +10,9 @@ import kotlinx.serialization.json.JsonPrimitive
 // log line runs through here first. Moved out of the removed auth-diagnostics uploader.
 private const val EXCLUDED_CREDENTIAL = "[excluded-credential]"
 private val credentialKeyRegex = Regex("(authorization|cookie|token|secret|password|apikey|api_key|accesskey|session|refresh|bearer)", RegexOption.IGNORE_CASE)
-private val credentialJsonValueRegex = Regex("(\"[^\"]*(?:authorization|cookie|token|secret|password|apikey|api_key|accesskey|session|refresh|bearer)[^\"]*\"\\s*:\\s*)(\"(?:\\\\.|[^\"])*\"|[^,}\\]]+)", setOf(RegexOption.IGNORE_CASE))
+// Quoted values as one character class: a repeated group recurses per repetition in java.util.regex and overflows
+// the stack on long escaped values (Spec 162 S7); credentials carry no quotes.
+private val credentialJsonValueRegex = Regex("(\"[^\"]*(?:authorization|cookie|token|secret|password|apikey|api_key|accesskey|session|refresh|bearer)[^\"]*\"\\s*:\\s*)(\"[^\"]*\"|[^,}\\]]+)", setOf(RegexOption.IGNORE_CASE))
 private val redactionJson = Json { ignoreUnknownKeys = true }
 
 /** Replaces credential-named JSON values; non-JSON bodies fall back to a regex pass. */

@@ -37,7 +37,9 @@ internal class StreamSearchSessionCache(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val completedTtlMs: Long = DEFAULT_COMPLETED_TTL_MS,
-    private val maxEntries: Int = DEFAULT_MAX_ENTRIES
+    private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
+    /** The error shown when a search fails with no message, in the app language (the repository resolves it). */
+    private val fetchFailedText: () -> String
 ) {
     private data class Snapshot(
         val result: NetworkResult<List<AddonStreams>>,
@@ -135,7 +137,7 @@ internal class StreamSearchSessionCache(
             } catch (error: Throwable) {
                 session.state.update { current ->
                     Snapshot(
-                        result = NetworkResult.Error(error.message ?: "Failed to fetch streams"),
+                        result = NetworkResult.Error(error.message ?: fetchFailedText()),
                         version = current.version + 1,
                         isComplete = false
                     )

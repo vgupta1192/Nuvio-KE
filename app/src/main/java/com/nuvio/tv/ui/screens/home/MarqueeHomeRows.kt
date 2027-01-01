@@ -74,6 +74,7 @@ import com.nuvio.tv.domain.model.ContinueWatchingCardStyle
 import com.nuvio.tv.domain.model.ContinueWatchingItem
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.isPlaceholder
+import com.nuvio.tv.ui.artwork.LocalArtworkPicks
 import com.nuvio.tv.ui.components.NuvioScrollDefaults
 import com.nuvio.tv.ui.components.marquee.MarqueeActionTile
 import com.nuvio.tv.ui.theme.NuvioTheme
@@ -81,6 +82,7 @@ import com.nuvio.tv.ui.util.StableList
 import com.nuvio.tv.ui.util.StableRef
 import com.nuvio.tv.ui.util.dpadVerticalFastScroll
 import com.nuvio.tv.ui.util.recompositionHighlighter
+import com.nuvio.tv.ui.util.rememberFocusRestorerTarget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -256,8 +258,10 @@ internal fun MarqueeHomeRowsList(
     val latestRowsForPrefetch = rememberUpdatedState(carouselRows)
     // Spec 114 P0-4: a key, so items skipped while the rating-poster setting loads are warmed once it settles.
     val ratingPosters by RatingPosters.state.collectAsState()
+    // Spec 211: the same picks as the cards, so a prefetch warms the picture the card asks for.
+    val picks = LocalArtworkPicks.current
 
-    LaunchedEffect(imageLoader, verticalRowListState, density, useLandscapePosters, continueWatchingPoster, useEpisodeThumbnails, blurUnwatchedEpisodes, ratingPosters) {
+    LaunchedEffect(imageLoader, verticalRowListState, density, useLandscapePosters, continueWatchingPoster, useEpisodeThumbnails, blurUnwatchedEpisodes, ratingPosters, picks.drawn) {
         snapshotFlow {
             val visible = verticalRowListState.layoutInfo.visibleItemsInfo
             (visible.firstOrNull()?.index ?: -1) to (visible.lastOrNull()?.index ?: -1)
@@ -271,7 +275,8 @@ internal fun MarqueeHomeRowsList(
                         val landscapeRow = row.usesLandscapeCards(useLandscapePosters)
                         for (i in 0 until minOf(VERTICAL_POSTER_PREFETCH_ITEMS_PER_ROW, row.items.list.size)) {
                             val spec = row.items.list[i].marqueeImageRequestSpec(
-                                landscapeRow, continueWatchingPoster, useEpisodeThumbnails, blurUnwatchedEpisodes, home, ratingPosters
+                                landscapeRow, continueWatchingPoster, useEpisodeThumbnails, blurUnwatchedEpisodes, home, ratingPosters,
+                                picks = picks
                             ) ?: continue
                             enqueueMarqueeImage(imageLoader, context, density, spec)
                         }
@@ -311,31 +316,32 @@ internal fun MarqueeHomeRowsList(
         LocalFastScrollActive provides focus.isFastScrolling,
         LocalVerticalRowsScrolling provides isVerticalRowsScrollingState
     ) {
+        val columnRestorerTarget = rememberFocusRestorerTarget {
+            // Down from the top bar returns to the last card (TopBarScaffold requests
+            // contentFocusRequester): Compose UI 1.11 restores one level, so the column
+            // picks the active row and the row restorer picks the card.
+            // Item keys are composite "<row.key>_<index>"; only a composed row resolves.
+            val plainKey = activeRowKey.value
+            val compositeKey = plainKey?.let { key ->
+                carouselRows.list.indexOfFirst { it.key == key }
+                    .takeIf { it >= 0 }
+                    ?.let { "${key}_$it" }
+            }
+            if (compositeKey != null &&
+                verticalRowListState.layoutInfo.visibleItemsInfo.any { it.key == compositeKey }
+            ) {
+                rowFocusRequesters[plainKey] ?: FocusRequester.Default
+            } else {
+                FocusRequester.Default
+            }
+        }
         LazyColumn(
             state = verticalRowListState,
             modifier = modifier
                 .fillMaxSize()
                 .recompositionHighlighter()
                 .focusRequester(contentFocusRequester)
-                .focusRestorer(run {
-                    // Down from the top bar returns to the last card (TopBarScaffold requests
-                    // contentFocusRequester): Compose UI 1.11 restores one level, so the column
-                    // picks the active row and the row restorer picks the card.
-                    // Item keys are composite "<row.key>_<index>"; only a composed row resolves.
-                    val plainKey = activeRowKey.value
-                    val compositeKey = plainKey?.let { key ->
-                        carouselRows.list.indexOfFirst { it.key == key }
-                            .takeIf { it >= 0 }
-                            ?.let { "${key}_$it" }
-                    }
-                    if (compositeKey != null &&
-                        verticalRowListState.layoutInfo.visibleItemsInfo.any { it.key == compositeKey }
-                    ) {
-                        rowFocusRequesters[plainKey] ?: FocusRequester.Default
-                    } else {
-                        FocusRequester.Default
-                    }
-                })
+                .focusRestorer(columnRestorerTarget)
                 .dpadVerticalFastScroll(
                     scrollableState = verticalRowListState,
                     verticalVelocityDpPerSec = 2000f,
@@ -615,7 +621,8 @@ internal fun MarqueeRowSection(
         val rowItemCount = row.items.list.size
         // Spec 114 P0-4: a key, as in the vertical prefetcher.
         val ratingPosters by RatingPosters.state.collectAsState()
-        LaunchedEffect(rowKey, rowItemCount, landscapeRow, continueWatchingPoster, useEpisodeThumbnails, blurUnwatchedEpisodes, ratingPosters) {
+        val picks = LocalArtworkPicks.current
+        LaunchedEffect(rowKey, rowItemCount, landscapeRow, continueWatchingPoster, useEpisodeThumbnails, blurUnwatchedEpisodes, ratingPosters, picks.drawn) {
             // Arms whenever this row becomes the focused one and the vertical scroll has stopped.
             snapshotFlow { isActiveRow() && !isVerticalRowsScrollingState.value }
                 .distinctUntilChanged()
@@ -624,7 +631,8 @@ internal fun MarqueeRowSection(
                     delay(150) // Survive rapid vertical D-pad travel before spending image requests.
                     fun enqueueIfNeeded(item: ModernCarouselItem) {
                         item.marqueeImageRequestSpec(
-                            landscapeRow, continueWatchingPoster, useEpisodeThumbnails, blurUnwatchedEpisodes, home, ratingPosters
+                            landscapeRow, continueWatchingPoster, useEpisodeThumbnails, blurUnwatchedEpisodes, home, ratingPosters,
+                            picks = picks
                         )?.let { enqueueMarqueeImage(imageLoader, context, density, it) }
                     }
                     val items = currentRowState.value.items.list
@@ -662,18 +670,21 @@ internal fun MarqueeRowSection(
         }
 
         CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalBringIntoViewSpec) {
+            val rowRestorerTarget = rememberFocusRestorerTarget {
+                // Index-keyed requesters resolve only while composed. Clamped like isFocusTarget: a row that shrank
+                // while away sends focus to its new last card, not to card 1 (Spec 207 R6).
+                val visible = rowListState.layoutInfo.visibleItemsInfo
+                val idx = rowFocusedIndex.value.coerceAtMost(lastFocusTarget.value).takeIf { i -> visible.any { it.index == i } }
+                    ?: 0.takeIf { visible.any { it.index == 0 } }
+                idx?.let { requesters[it] } ?: FocusRequester.Default
+            }
             LazyRow(
                 state = rowListState,
                 modifier = Modifier
                     .recompositionHighlighter()
                     .focusOverflow(ROW_FOCUS_OVERFLOW_TOP, ROW_FOCUS_OVERFLOW_BOTTOM)
                     .focusRequester(rowFocusRequester)
-                    .focusRestorer(run {
-                        // Index-keyed requesters resolve only while composed.
-                        val visibleIdx = rowListState.layoutInfo.visibleItemsInfo.map { it.index }.toSet()
-                        val idx = rowFocusedIndex.value.takeIf { it in visibleIdx } ?: 0.takeIf { it in visibleIdx }
-                        idx?.let { requesters[it] } ?: FocusRequester.Default
-                    })
+                    .focusRestorer(rowRestorerTarget)
                     .focusGroup(),
                 contentPadding = PaddingValues(
                     start = rowStartPadding,
@@ -834,13 +845,14 @@ internal fun MarqueeRowTitle(row: HeroCarouselRow, active: () -> Boolean) {
             }
         }
     }
-    if (!row.mdbList) {
+    val trackerLogo = row.trackerLogo
+    if (trackerLogo == null) {
         titleAndSuffix(titleModifier)
     } else {
-        // Spec 105 D1 (sandbox spec-105-mdblist v3): MDBList's glyph before the title.
+        // Spec 105 D1 (sandbox spec-105-mdblist v3), Spec 166 G2: the tracker's glyph before the title.
         Row(modifier = titleModifier, verticalAlignment = Alignment.CenterVertically) {
             Image(
-                painter = painterResource(R.drawable.ic_tracker_mdblist),
+                painter = painterResource(trackerLogo),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.size(MDBLIST_ROW_GLYPH).clip(RoundedCornerShape(MDBLIST_ROW_GLYPH_RADIUS))

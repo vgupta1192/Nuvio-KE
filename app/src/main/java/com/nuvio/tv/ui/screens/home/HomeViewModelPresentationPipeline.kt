@@ -2,17 +2,16 @@ package com.nuvio.tv.ui.screens.home
 
 import androidx.lifecycle.viewModelScope
 import com.nuvio.tv.core.network.NetworkResult
+import com.nuvio.tv.core.tmdb.metaLookupId
 import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.MetaPreview
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
@@ -21,12 +20,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-@OptIn(FlowPreview::class)
 internal fun HomeViewModel.observeLayoutPreferencesPipeline() {
     viewModelScope.launch {
         layoutPreferenceDataStore.layoutUiPrefsFlow()
             .distinctUntilChanged()
-            .debounce(300)
+            .debounceAfterFirst(300)
             .collectLatest { prefs ->
                 val previousState = _uiState.value
                 val shouldRefreshCatalogPresentation =
@@ -40,7 +38,6 @@ internal fun HomeViewModel.observeLayoutPreferencesPipeline() {
     }
 }
 
-@OptIn(FlowPreview::class)
 internal fun HomeViewModel.observeModernHomePresentationPipeline() {
     viewModelScope.launch {
         combine(uiState, _currentLocaleTag) { state, localeTag ->
@@ -75,13 +72,12 @@ internal fun HomeViewModel.observeModernHomePresentationPipeline() {
                     && old.heroItems == new.heroItems
                     && old.scoutPicks == new.scoutPicks
             }
-            .debounce {
-                // Use a longer debounce while catalogs are still loading to
-                // avoid repeated expensive presentation builds during the
-                // initial burst of catalog arrivals.
-                if (catalogsLoadInProgress) 300L else 80L
+            .coalesce { drawn ->
+                // Once catalog rows are drawn, the rest of a load's arrivals are batched harder: each
+                // presentation build is expensive. Nothing drawn yet means the skeleton is waiting.
+                if (catalogsLoadInProgress && drawn.catalogRows.any { it.items.isNotEmpty() }) 300L else 80L
             }
-            .collectLatest { input ->
+            .collect { input ->
                 val shouldWarmStart = _modernHomePresentation.value.rows.list.isEmpty()
                 val visibleCatalogRowCount = input.catalogRows.count { it.items.isNotEmpty() }
                 val warmStartCatalogRowCount = if (input.continueWatchingItems.isNotEmpty()) 2 else 3
@@ -122,9 +118,6 @@ internal fun HomeViewModel.observeExternalMetaPrefetchPreferencePipeline() {
                 // External meta is the only hero-enrichment source since the TMDB
                 // enrichment cut (formerly published from the TMDB settings observer).
                 _uiState.update { it.copy(heroEnrichmentEnabled = enabled) }
-                if (!enabled) {
-                    externalMetaPrefetchInFlightIds.clear()
-                }
             }
     }
 }
@@ -283,7 +276,8 @@ internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
                 if (_enrichingItemId.value == item.id) setEnrichingItemId(null)
                 return@launch
             }
-            if (willEnrich) setEnrichingItemId(item.id)
+            // A retry after a failed request keeps the addon data already shown while it runs.
+            if (willEnrich && item.id !in _enrichedPreviews.value) setEnrichingItemId(item.id)
             if (item.id in prefetchedExternalMetaIds) {
                 if (_enrichingItemId.value == item.id) setEnrichingItemId(null)
                 // Still prefetch full meta in background for instant detail screen.
@@ -293,7 +287,8 @@ internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
 
             fetchAndApplyExternalMeta(item)
 
-            // Always prefetch full meta in background for instant detail screen loading.
+            // Always, also after a failed hero lookup: this one asks for Details' id and passes no source
+            // addon, so it can still find a meta.
             prefetchFullMeta(item)
 
             // Warm up watch progress pipeline so detail screen reads are fast.
@@ -352,46 +347,50 @@ internal fun HomeViewModel.preloadAdjacentItemPipeline(item: MetaPreview) {
 }
 
 /**
- * Fetches external meta for [item] when enabled and not already fetched or in flight
- * (one claim shared by the focus and adjacent pipelines), then publishes on Main: the
- * catalog/trailer state [updateCatalogItemWithMeta] mutates is Main-owned (plain sets,
- * pending id, trailer job), and both pipelines run on IO. The item is marked
- * prefetched only once published, so a job cancelled before publishing leaves it retryable.
+ * Fetches external meta for [item] when enabled, then publishes on Main: the catalog/trailer
+ * state [updateCatalogItemWithMeta] mutates is Main-owned (plain sets, pending id, trailer job),
+ * and both pipelines (focus, adjacent) run on IO. The item is marked prefetched only once a final
+ * answer is published ([isFinalMetaAnswer]), so a cancelled job or a failed request leaves it
+ * retryable. Two jobs for one item both wait for the one request the repository shares.
  */
 private suspend fun HomeViewModel.fetchAndApplyExternalMeta(item: MetaPreview) {
-    val claimed = externalMetaPrefetchEnabled &&
-        item.id !in prefetchedExternalMetaIds &&
-        externalMetaPrefetchInFlightIds.add(item.id)
-    val externalMeta = if (claimed) {
-        try {
-            val result = metaRepository.getMetaFromAllAddons(item.apiType, item.id, item.sourceAddonBaseUrl)
-                .first { it is NetworkResult.Success || it is NetworkResult.Error }
-            if (result is NetworkResult.Success) result.data else null
-        } finally {
-            externalMetaPrefetchInFlightIds.remove(item.id)
-        }
+    val askedAddons = addonsCache
+    val result = if (externalMetaPrefetchEnabled) {
+        metaRepository.getMetaFromAllAddons(item.apiType, item.id, item.sourceAddonBaseUrl)
+            .first { it !is NetworkResult.Loading }
     } else {
         null
     }
+    val failed = result != null && !result.isFinalMetaAnswer()
     withContext(Dispatchers.Main) {
-        if (externalMeta != null) {
-            updateCatalogItemWithMeta(item.id, externalMeta)
-        } else {
-            // Nothing produced: mark enrichment in previews so the UI
-            // doesn't keep showing the spinner.
+        if (result is NetworkResult.Success) {
+            updateCatalogItemWithMeta(item.id, result.data)
+        } else if (!failed || item.id !in _enrichedPreviews.value) {
+            // Nothing produced: publish the item itself so the UI doesn't keep showing the spinner, over an
+            // older copy too (the row may hold newer data). Only a failed request keeps what is shown.
             addEnrichedPreview(item.id, item)
         }
-        if (claimed) prefetchedExternalMetaIds.add(item.id)
+        // An addon list that changed meanwhile may answer differently.
+        if (result != null && !failed && addonsCache === askedAddons) prefetchedExternalMetaIds.add(item.id)
     }
 }
 
-/** Warms the full-meta cache once per item so the detail screen opens instantly. */
+/** Whether asking again would change nothing: the meta, or every addon's word that it has none (not a failed request). */
+internal fun NetworkResult<Meta>.isFinalMetaAnswer(): Boolean = when (this) {
+    is NetworkResult.Success -> true
+    is NetworkResult.Error -> code == NetworkResult.META_NOT_FOUND_CODE || code == NetworkResult.SOURCE_SUFFICIENT_CODE
+    NetworkResult.Loading -> false
+}
+
+/**
+ * Warms the full-meta cache under the id Details asks for, so the detail screen opens instantly. Asked on every
+ * settle: the repository answers a warm title from its cache, and only it knows when that cache was dropped.
+ */
 private fun HomeViewModel.prefetchFullMeta(item: MetaPreview) {
-    if (!backgroundMetaPrefetchedIds.add(item.id)) return
     viewModelScope.launch {
         metaRepository.getMetaFromAllAddons(
             type = item.apiType,
-            id = item.id
+            id = tmdbService.metaLookupId(item.id, item.apiType)
         ).first { it !is NetworkResult.Loading }
     }
 }

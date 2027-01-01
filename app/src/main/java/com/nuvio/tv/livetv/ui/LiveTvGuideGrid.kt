@@ -1,5 +1,6 @@
 package com.nuvio.tv.livetv.ui
 
+import com.nuvio.tv.livetv.data.GuideShift
 import com.nuvio.tv.livetv.data.localDayStartMs
 import com.nuvio.tv.livetv.model.Channel
 import com.nuvio.tv.livetv.model.EpgRef
@@ -43,6 +44,9 @@ sealed interface GuideCell {
  */
 data class GuideFocus(val slotStartMs: Long?, val cursorMs: Long)
 
+/** What OK does in the grid ([LiveTvGuideGrid.okDoes]). */
+enum class GuideOk { WATCH, REMIND }
+
 /** A move's result: the strip's new start and the focus. */
 data class GuideMove(val stripStartMs: Long, val focus: GuideFocus)
 
@@ -50,14 +54,55 @@ data class GuideMove(val stripStartMs: Long, val focus: GuideFocus)
 data class GuideRow(val guideId: String, val slots: List<GuideSlot>)
 
 /**
- * The grid's rows for the shown filter (Spec 67 G3b): [bounds] and each channel's [layout][LiveTvGuideGrid.layout]
- * by channel key, holding only rows with something to draw; [row] is empty for the rest (no guide).
+ * The grid's rows for the shown filter (Spec 67 G3b): [bounds] and each shown channel's
+ * [layout][LiveTvGuideGrid.layout] by channel key ([layoutOf]: null when it has nothing to draw); [row] is empty
+ * for the rest (no guide). Rows are laid out when first read and the last [MAX_CACHED] kept (Spec 179 P217): the
+ * grid reads the rows on screen, where every shown channel (up to 41k) used to be laid out before the first drew.
+ * [dayData] answers the day chips (Q6) without a layout. Equality is identity: one instance per layout inputs.
  */
-data class GuideRows(val bounds: GuideBounds, private val rows: Map<String, GuideRow>) {
-    fun row(key: String): List<GuideSlot> = rows[key]?.slots.orEmpty()
+class GuideRows(
+    val bounds: GuideBounds,
+    private val layoutOf: (String) -> GuideRow?,
+    private val hasDataIn: (startMs: Long, endMs: Long) -> Boolean
+) {
+    /** Rows already laid out ([rows]' values); tests and small inputs. */
+    constructor(bounds: GuideBounds, rows: Map<String, GuideRow>) : this(
+        bounds, rows::get, { s, e -> LiveTvGuideGrid.hasData(rows.values.map { it.slots }, s, e) }
+    )
+
+    // Access order: the least recently read row goes first. NONE marks a row with nothing to draw.
+    private val cache = object : LinkedHashMap<String, GuideRow>(MAX_CACHED, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, GuideRow>?): Boolean = size > MAX_CACHED
+    }
+
+    private fun cached(key: String): GuideRow? = synchronized(cache) {
+        cache.getOrPut(key) { layoutOf(key) ?: NONE }
+    }.takeUnless { it === NONE }
+
+    fun row(key: String): List<GuideSlot> = cached(key)?.slots.orEmpty()
 
     /** The guide [key]'s row comes from (its guide-end cell names it); null without one. */
-    fun guideId(key: String): String? = rows[key]?.guideId
+    fun guideId(key: String): String? = cached(key)?.guideId
+
+    @Volatile
+    private var days: Pair<Long, Pair<Boolean, Boolean>>? = null
+
+    /**
+     * Whether any shown row has a programme today ([bounds] start to [tomorrowStartMs]) and tomorrow (to the
+     * bounds' end): the day chips (Q6). Kept for the last [tomorrowStartMs]; the view model asks first, off the
+     * main thread.
+     */
+    fun dayData(tomorrowStartMs: Long): Pair<Boolean, Boolean> {
+        days?.let { (at, data) -> if (at == tomorrowStartMs) return data }
+        val data = hasDataIn(bounds.startMs, tomorrowStartMs) to hasDataIn(tomorrowStartMs, bounds.endMs)
+        days = tomorrowStartMs to data
+        return data
+    }
+
+    private companion object {
+        const val MAX_CACHED = 256
+        val NONE = GuideRow("", emptyList())
+    }
 }
 
 /**
@@ -112,23 +157,58 @@ object LiveTvGuideGrid {
     }
 
     /**
-     * Every one of [channels]' rows laid out for [bounds], reading each channel's programmes where the
-     * day schedule does (`EpgSnapshot.programmesOf`, moved by the channel's guide shift).
+     * [channels]' rows laid out for [bounds] as read, each from the channel's programmes where the day schedule
+     * reads them (`EpgSnapshot.programmesOf`, moved by the channel's guide shift). A channel not shown has no row.
      */
     fun rows(
         channels: List<Channel>,
         refs: Map<String, EpgRef>,
         guides: Map<String, EpgSnapshot>,
         bounds: GuideBounds
+    ): GuideRows = rows(ShownChannels(channels), refs, guides, bounds)
+
+    fun rows(
+        channels: ShownChannels,
+        refs: Map<String, EpgRef>,
+        guides: Map<String, EpgSnapshot>,
+        bounds: GuideBounds
     ): GuideRows {
-        val rows = HashMap<String, GuideRow>()
-        for (ch in channels) {
-            val ref = refs[ch.key] ?: continue
-            val programmes = guides[ref.epgSourceId]?.programmesOf(ref.epgChannelId, ch.guideShiftMs) ?: continue
-            layout(programmes, bounds).takeIf { it.isNotEmpty() }?.let { rows[ch.key] = GuideRow(ref.epgSourceId, it) }
-        }
-        return GuideRows(bounds, rows)
+        return GuideRows(
+            bounds,
+            layoutOf = { key ->
+                val ch = channels[key]
+                val laid = ch?.let { programmes(it, refs, guides) }?.let { layout(it, bounds) }
+                if (laid.isNullOrEmpty()) null else GuideRow(refs.getValue(key).epgSourceId, laid)
+            },
+            hasDataIn = { startMs, endMs ->
+                channels.list.any { ch ->
+                    val ref = refs[ch.key] ?: return@any false
+                    val guide = guides[ref.epgSourceId] ?: return@any false
+                    val list = guide.programmes[ref.epgChannelId] ?: return@any false
+                    val shift = GuideShift.forGuide(ch, guide, ref.epgChannelId)
+                    programmesHaveData(list, startMs - shift, endMs - shift)
+                }
+            }
+        )
     }
+
+    /** [ch]'s guide programmes, moved by its guide shift; null without a guide. */
+    fun programmes(ch: Channel, refs: Map<String, EpgRef>, guides: Map<String, EpgSnapshot>): List<EpgProgramme>? {
+        val ref = refs[ch.key] ?: return null
+        val guide = guides[ref.epgSourceId] ?: return null
+        return guide.programmesOf(ref.epgChannelId, GuideShift.forGuide(ch, guide, ref.epgChannelId))
+    }
+
+    /**
+     * Whether [programmes] laid out ([layout]) would put a slot in [startMs, endMs), a range inside the bounds,
+     * without laying them out: slots cover exactly what the cleaned programmes cover from the bounds' start (a
+     * programme dropped as covered, or pushed past the bounds' end, lies under the slots before it), so one
+     * proper programme that is not "No Data" overlapping the range decides it (Spec 179 P217).
+     */
+    internal fun programmesHaveData(programmes: List<EpgProgramme>, startMs: Long, endMs: Long): Boolean =
+        programmes.any { p ->
+            p.stopMs > p.startMs && p.stopMs > startMs && p.startMs < endMs && !LiveTvSchedule.isNoData(p)
+        }
 
     /** The cells [row] draws in the strip starting at [stripStartMs], at [nowMs] (past dims, airing lighter). */
     fun cells(row: List<GuideSlot>, stripStartMs: Long, nowMs: Long): List<GuideCell> {
@@ -158,11 +238,11 @@ object LiveTvGuideGrid {
     }
 
     /**
-     * Left ([step] -1) or Right (+1) from [focus] (Q4): to the previous or next programme, the strip
-     * stepping by half hours so the new programme's start is in view, within [bounds]. With no programme
-     * that way the strip steps one half hour while the focused programme stays in view (the rest of a
-     * long one, the guide-end cell); on a row focus (no guide, or nothing in the strip) it just steps.
-     * Null at the edge (focus stays, the key is still consumed).
+     * Earlier ([step] -1) or later (+1) from [focus] (Q4; Left/Right, swapped in RTL, Spec 192 D13): to
+     * the previous or next programme, the strip stepping by half hours so the new programme's start is in
+     * view, within [bounds]. With no programme that way the strip steps one half hour while the focused
+     * programme stays in view (the rest of a long one, the guide-end cell); on a row focus (no guide, or
+     * nothing in the strip) it just steps. Null at the edge (focus stays, the key is still consumed).
      */
     fun horizontal(row: List<GuideSlot>, focus: GuideFocus, stripStartMs: Long, step: Int, bounds: GuideBounds): GuideMove? {
         require(step == 1 || step == -1) { "step is -1 or 1" }
@@ -213,8 +293,16 @@ object LiveTvGuideGrid {
 
     fun airing(slot: GuideSlot, nowMs: Long): Boolean = slot.startMs <= nowMs && nowMs < slot.endMs
 
-    /** OK watches (Q3) on the airing programme or a row focus ([slot] null); past and later programmes do nothing. */
-    fun okWatches(slot: GuideSlot?, nowMs: Long): Boolean = slot == null || airing(slot, nowMs)
+    /**
+     * What OK does on [slot] (null = a row focus): the airing programme or a row focus watches (Q3), one still to
+     * come sets or removes its reminder (Spec 225 D4), a past one does nothing (null). A slot pushed back by an
+     * overlap may be later than its programme's start: that one has started.
+     */
+    fun okDoes(slot: GuideSlot?, nowMs: Long): GuideOk? = when {
+        slot == null || airing(slot, nowMs) -> GuideOk.WATCH
+        slot.programme.startMs > nowMs -> GuideOk.REMIND
+        else -> null
+    }
 
     /** Whether [move] on [row] is where Back returns to (Q5): the strip at now and the row's airing programme. */
     fun atNow(row: List<GuideSlot>, move: GuideMove, nowMs: Long, bounds: GuideBounds): Boolean {

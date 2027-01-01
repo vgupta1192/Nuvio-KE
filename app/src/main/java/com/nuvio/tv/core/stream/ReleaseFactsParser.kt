@@ -27,7 +27,8 @@ object ReleaseFactsParser {
     private val NON_ALNUM_PLUS_REGEX = Regex("[^a-z0-9+]")
 
     /**
-     * Resolution passes, each in ladder order; first match wins. "NNNp" heights come first:
+     * Resolution passes, each in ladder order; first match wins. "NNNp" heights (also "1080i",
+     * "1080p60", "1920x1080") come first:
      * "UHD BluRay 1080p" is a 1080p encode of a UHD source (B10). Then the named aliases, then
      * bare numbers (a bare "720" may be a seeder count, so it must not beat "4K"), and "hd"/"sd"
      * last ("hd" is also the HD of "DTS-HD", so it must not beat a bare "1080").
@@ -42,7 +43,9 @@ object ReleaseFactsParser {
         "360" to ReleaseResolution.P360
     )
     private val RESOLUTION_HEIGHT_PATTERNS: List<Pair<Regex, ReleaseResolution>> =
-        RESOLUTION_HEIGHTS.map { (height, resolution) -> tokenRegex("${height}p") to resolution }
+        RESOLUTION_HEIGHTS.map { (height, resolution) ->
+            tokenRegex("${height}[pi]((24|25|30|50|60)(fps)?)?", "\\d{3,4}[x×]$height[pi]?") to resolution
+        }
     private val RESOLUTION_BARE_HEIGHT_PATTERNS: List<Pair<Regex, ReleaseResolution>> =
         RESOLUTION_HEIGHTS.map { (height, resolution) -> tokenRegex(height) to resolution }
     private val RESOLUTION_ALIAS_PATTERNS: List<Pair<Regex, ReleaseResolution>> = listOf(
@@ -75,7 +78,53 @@ object ReleaseFactsParser {
      */
     private val DD_PLUS_TEXT_REGEX = Regex("dd\\+|ddp|dolby digital ?(plus|\\+)|e-?ac-?3")
     private val DD_TEXT_REGEX = Regex("(?<![a-z0-9])dd(?![a-z+])|(?<!e)(?<!e-)ac3|dolby digital(?! ?(plus|\\+))")
-    private val HDR_TEXT_REGEX = Regex("(^|[^a-z0-9])(hdr|hdr10|hdr10plus|hdr10\\+|hlg)([^a-z0-9]|$)")
+    private val HDR_TEXT_REGEX = Regex("(^|[^a-z0-9])(hdr|hdr10|hdr10p(lus)?|hdr10\\+|hlg)([^a-z0-9]|$)")
+    private val HDR10_PLUS_TEXT_REGEX = Regex("hdr10(\\+|plus|p(?![a-z0-9]))")
+
+    private val WEB_DL_REGEX = Regex("web[ ._-]?dl")
+    private val WEB_RIP_REGEX = Regex("web[ ._-]?rip")
+
+    /** A "WEB" that ends a title: a year or a season follows ("Madame.Web.2024"). */
+    private const val TITLE_WEB_TAIL = "[ ._(\\[-]{1,3}((19|20)\\d{2}|s\\d{1,4}(e\\d{1,4})?)(?![a-z0-9])"
+    private val TITLE_WEB_REGEX = Regex("(?<![a-z0-9])(?<!//)web$TITLE_WEB_TAIL")
+
+    /** A bare "WEB" source tag, as scene names write it; not a title's word, nor a host ("https://web."). */
+    private val WEB_TOKEN_REGEX = Regex("(?<![a-z0-9])(?<!//)web(?![a-z0-9])(?!$TITLE_WEB_TAIL)")
+
+    /** Cam, telesync and telecine spellings beyond the bare cam/ts/tc tags. */
+    private const val CAM_SPELLINGS = "h[dq][ ._-]?cam(rip)?|cam[ ._-]?rip|" +
+        "telesynch?|hd[ ._-]?ts(rip)?|ts[ ._-]?rip|telecine|hd[ ._-]?tc"
+    private val PIRATE_TOKEN_REGEX = Regex("(?<![a-z0-9])(cam|ts|tc|scr|screener|$CAM_SPELLINGS)(?![a-z0-9])")
+
+    /**
+     * DTS variants with any separator ("DTS-HD.MA", "DTS-HD-MA"). The right-hand guards keep out
+     * "DTS.HDR", "DTS-HDTV" and groups ("DTS-HDChina", "DTS-HDMaNiAcS"), and for DTS:X an x264/x265
+     * codec ("DTS-x264", "DTS.X.264"); the left-hand one keeps out "HDTS HD".
+     */
+    private val DTS_HD_MA_REGEX = Regex("(?<![a-z])dts[ ._-]?hd[ ._-]?(ma|master)(?![a-z])")
+    private val DTS_HD_REGEX = Regex("(?<![a-z])dts[ ._-]?hd([ ._-]?(ma|master|hra?))?(?![a-z])")
+    private val DTS_X_REGEX = Regex("(?<![a-z])dts[ ._:-]?x(?![a-z]|[ ._-]?26[45])")
+
+    /** Codecs that names glue to their channels ("AAC2.0", "DTS5.1"): a digit may follow. */
+    private val DTS_REGEX = audioCodecRegex("dts")
+    private val OPUS_REGEX = audioCodecRegex("opus")
+    private val FLAC_REGEX = audioCodecRegex("flac")
+    private val AAC_REGEX = audioCodecRegex("aac")
+
+    /**
+     * Channel layouts, which names glue to the codec ("DDP5.1"), in display order. Not part of a
+     * longer number, a version ("v2.0"), a size or a bitrate ("5.1 GB", "5.1 Mbps").
+     */
+    private val CHANNEL_PATTERNS: List<Pair<Regex, ReleaseAudioChannel>> = listOf(
+        channelRegex("7\\.1") to ReleaseAudioChannel.CH_7_1,
+        channelRegex("6\\.1") to ReleaseAudioChannel.CH_6_1,
+        channelRegex("5\\.1|(?<![a-z])6ch(?![a-z])") to ReleaseAudioChannel.CH_5_1,
+        channelRegex("2\\.0") to ReleaseAudioChannel.CH_2_0
+    )
+
+    private val HEVC_REGEX = tokenRegex("hevc", "[hx][ ._-]?265")
+    private val AVC_REGEX = tokenRegex("avc", "[hx][ ._-]?264")
+
     private const val CONTAINER_EXTENSIONS = "mkv|mp4|m4v|avi|ts|m2ts|webm|mov"
     private val CONTAINER_EXTENSION_REGEX = Regex("\\.($CONTAINER_EXTENSIONS)$", RegexOption.IGNORE_CASE)
     private val LEADING_GROUP_TOKEN_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._]{0,23}")
@@ -94,8 +143,7 @@ object ReleaseFactsParser {
      */
     private val JUNK_TEXT_REGEX = Regex(
         "(?<![a-z0-9])(" +
-            "h[dq][ ._-]?cam(rip)?|cam[ ._-]?rip|(?<!['\u2019])s[ ._-]+print|" +
-            "telesynch?|hd[ ._-]?ts(rip)?|ts[ ._-]?rip|telecine|hd[ ._-]?tc|" +
+            "$CAM_SPELLINGS|(?<!['\u2019])s[ ._-]+print|" +
             "screener|(dvd|bd|br|web|hd)[ ._-]?scr|p(re)?dvd(rip)?|workprint|r5|" +
             "upscaled?|up[ ._-]?rez|ai[ ._-]?(upscaled?|enhanced?)" +
             ")(?![a-z0-9])"
@@ -167,17 +215,27 @@ object ReleaseFactsParser {
         preferences: ReleaseRankPreferences = ReleaseRankPreferences.DEFAULT
     ): Boolean = facts.passesExclusions(preferences)
 
+    /** Under the default ladders (every caller's), read through [ReleaseFactsMemo]: one parse per stream. */
     fun factsFor(
         stream: Stream,
         preferences: ReleaseRankPreferences = ReleaseRankPreferences.DEFAULT
-    ): ReleaseFacts = streamFacts(stream, preferences)
+    ): ReleaseFacts =
+        if (preferences == ReleaseRankPreferences.DEFAULT) ReleaseFactsMemo.entryFor(stream).facts
+        else streamFacts(stream, preferences)
+
+    /** [factsFor] without the memo: [ReleaseFactsMemo]'s parse. */
+    internal fun parseFacts(stream: Stream): ReleaseFacts = streamFacts(stream, ReleaseRankPreferences.DEFAULT)
 
     /**
-     * Only the resolution of [stream], as [factsFor] reads it (Spec 58 F3's resolution limit): the
-     * stream's search text is built only when the AIOStreams parse names no resolution, so a list
-     * check stays far cheaper than full facts.
+     * Only the resolution of [stream], as [factsFor] reads it (Spec 58 F3's resolution limit): a
+     * memoized parse's when there is one, else the stream's search text is built only when the
+     * AIOStreams parse names no resolution, so a list check stays far cheaper than full facts.
      */
     fun resolutionOf(stream: Stream): ReleaseResolution =
+        ReleaseFactsMemo.cachedFacts(stream)?.resolution ?: parseResolution(stream)
+
+    /** [resolutionOf]'s cheap path, without the memo. */
+    internal fun parseResolution(stream: Stream): ReleaseResolution =
         resolutionFrom(stream, stream.streamData?.parsedFile, stream.clientResolve?.stream?.raw?.parsed) {
             streamSearchText(stream).lowercase()
         }
@@ -365,18 +423,31 @@ object ReleaseFactsParser {
         return when {
             text.contains("remux") -> ReleaseQuality.BLURAY_REMUX
             text.contains("blu-ray") || text.contains("bluray") || text.contains("bdrip") || text.contains("brrip") -> ReleaseQuality.BLURAY
-            text.contains("web-dl") || text.contains("webdl") -> ReleaseQuality.WEB_DL
-            text.contains("webrip") || text.contains("web-rip") -> ReleaseQuality.WEBRIP
+            WEB_DL_REGEX.containsMatchIn(text) -> ReleaseQuality.WEB_DL
+            WEB_RIP_REGEX.containsMatchIn(text) -> ReleaseQuality.WEBRIP
             text.contains("hdrip") -> ReleaseQuality.HDRIP
             text.contains("hd-rip") || text.contains("hcrip") -> ReleaseQuality.HD_RIP
             text.contains("dvdrip") -> ReleaseQuality.DVDRIP
             text.contains("hdtv") -> ReleaseQuality.HDTV
+            namesWebSource(text) -> ReleaseQuality.WEB_DL
             text.hasToken("cam") -> ReleaseQuality.CAM
             text.hasToken("ts") -> ReleaseQuality.TS
             text.hasToken("tc") -> ReleaseQuality.TC
             text.hasToken("scr") -> ReleaseQuality.SCR
             else -> ReleaseQuality.UNKNOWN
         }
+    }
+
+    /**
+     * Whether a bare "WEB" names the source of [text] (lowercase, every field joined). CAM, TS, TC and
+     * SCR rows are excluded by default, so such a tag wins when it follows the last "WEB" ("Dark.Web.CAM")
+     * or stands anywhere while the title itself has the word. Before it, it is a title ("Cam.2018.WEB").
+     */
+    private fun namesWebSource(text: String): Boolean {
+        val tags = JUNK_BLANK_REGEX.replace(text, " ")
+        val web = WEB_TOKEN_REGEX.findAll(tags).lastOrNull() ?: return false
+        val from = if (TITLE_WEB_REGEX.containsMatchIn(tags)) 0 else web.range.last + 1
+        return !PIRATE_TOKEN_REGEX.containsMatchIn(tags.substring(from))
     }
 
     /** Takes the original-case text: the 3D check reads case (B9), everything else lowercase. */
@@ -387,7 +458,7 @@ object ReleaseFactsParser {
         val hasDv = parsedHdr.any { it.isDolbyVisionToken() } || DV_TEXT_REGEX.containsMatchIn(searchText)
         val hasHdr = parsedHdr.any { it.isHdrToken() } || HDR_TEXT_REGEX.containsMatchIn(searchText)
         dvHdrCombination(hasDv, hasHdr)?.let { tags += it }
-        if (text.contains("hdr10+") || text.contains("hdr10plus")) tags += ReleaseVisualTag.HDR10_PLUS
+        if (HDR10_PLUS_TEXT_REGEX.containsMatchIn(text)) tags += ReleaseVisualTag.HDR10_PLUS
         if (text.contains("hdr10")) tags += ReleaseVisualTag.HDR10
         if (hasDv) tags += ReleaseVisualTag.DV
         if (hasHdr) tags += ReleaseVisualTag.HDR
@@ -411,34 +482,31 @@ object ReleaseFactsParser {
         if (text.hasToken("atmos")) tags += ReleaseAudioTag.ATMOS
         if (DD_PLUS_TEXT_REGEX.containsMatchIn(text)) tags += ReleaseAudioTag.DD_PLUS
         if (DD_TEXT_REGEX.containsMatchIn(text)) tags += ReleaseAudioTag.DD
-        if (text.contains("dts:x") || text.contains("dtsx")) tags += ReleaseAudioTag.DTS_X
-        if (text.contains("dts-hd ma") || text.contains("dtshd ma")) tags += ReleaseAudioTag.DTS_HD_MA
-        if (text.contains("dts-hd") || text.contains("dtshd")) tags += ReleaseAudioTag.DTS_HD
+        if (DTS_X_REGEX.containsMatchIn(text)) tags += ReleaseAudioTag.DTS_X
+        if (DTS_HD_MA_REGEX.containsMatchIn(text)) tags += ReleaseAudioTag.DTS_HD_MA
+        if (DTS_HD_REGEX.containsMatchIn(text)) tags += ReleaseAudioTag.DTS_HD
         if (text.contains("dts-es") || text.contains("dtses")) tags += ReleaseAudioTag.DTS_ES
-        if (text.hasToken("dts")) tags += ReleaseAudioTag.DTS
+        if (DTS_REGEX.containsMatchIn(text)) tags += ReleaseAudioTag.DTS
         if (text.contains("truehd") || text.contains("true hd")) tags += ReleaseAudioTag.TRUEHD
-        if (text.hasToken("opus")) tags += ReleaseAudioTag.OPUS
-        if (text.hasToken("flac")) tags += ReleaseAudioTag.FLAC
-        if (text.hasToken("aac")) tags += ReleaseAudioTag.AAC
+        if (OPUS_REGEX.containsMatchIn(text)) tags += ReleaseAudioTag.OPUS
+        if (FLAC_REGEX.containsMatchIn(text)) tags += ReleaseAudioTag.FLAC
+        if (AAC_REGEX.containsMatchIn(text)) tags += ReleaseAudioTag.AAC
         return tags.distinct().ifEmpty { listOf(ReleaseAudioTag.UNKNOWN) }
     }
 
     private fun streamAudioChannels(parsedChannels: List<String>, searchText: String): List<ReleaseAudioChannel> {
         val text = (parsedChannels + searchText).joinToString(" ").lowercase()
-        val channels = mutableListOf<ReleaseAudioChannel>()
-        if (text.hasToken("7.1")) channels += ReleaseAudioChannel.CH_7_1
-        if (text.hasToken("6.1")) channels += ReleaseAudioChannel.CH_6_1
-        if (text.hasToken("5.1") || text.hasToken("6ch")) channels += ReleaseAudioChannel.CH_5_1
-        if (text.hasToken("2.0")) channels += ReleaseAudioChannel.CH_2_0
-        return channels.distinct().ifEmpty { listOf(ReleaseAudioChannel.UNKNOWN) }
+        return CHANNEL_PATTERNS.filter { (regex, _) -> regex.containsMatchIn(text) }
+            .map { (_, channel) -> channel }
+            .ifEmpty { listOf(ReleaseAudioChannel.UNKNOWN) }
     }
 
     private fun streamEncode(parsedCodec: String?, searchText: String): ReleaseEncode {
         val text = listOfNotNull(parsedCodec, searchText).joinToString(" ").lowercase()
         return when {
             text.hasToken("av1") -> ReleaseEncode.AV1
-            text.hasToken("hevc") || text.hasToken("h265") || text.hasToken("x265") -> ReleaseEncode.HEVC
-            text.hasToken("avc") || text.hasToken("h264") || text.hasToken("x264") -> ReleaseEncode.AVC
+            HEVC_REGEX.containsMatchIn(text) -> ReleaseEncode.HEVC
+            AVC_REGEX.containsMatchIn(text) -> ReleaseEncode.AVC
             text.hasToken("xvid") -> ReleaseEncode.XVID
             text.hasToken("divx") -> ReleaseEncode.DIVX
             else -> ReleaseEncode.UNKNOWN
@@ -554,6 +622,11 @@ object ReleaseFactsParser {
     internal fun tokenRegex(vararg patterns: String): Regex =
         Regex("(^|[^a-z0-9])(${patterns.joinToString("|")})([^a-z0-9]|\$)")
 
+    private fun audioCodecRegex(codec: String): Regex = Regex("(?<![a-z0-9])$codec(?![a-z])")
+
+    private fun channelRegex(layout: String): Regex =
+        Regex("(?<![0-9])(?<![^a-z0-9]v)($layout)(?![0-9]|\\s*[kmgt]i?b(ps|its?)?(?![a-z0-9]))")
+
     /**
      * Receiver must already be lowercase (every caller lowercases its joined
      * text once); [token] is a lowercase literal.
@@ -576,6 +649,7 @@ object ReleaseFactsParser {
             normalized == "hdr10" ||
             normalized == "hdr10+" ||
             normalized == "hdr10plus" ||
+            normalized == "hdr10p" ||
             normalized == "hlg"
     }
 

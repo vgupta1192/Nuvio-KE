@@ -7,9 +7,7 @@ import org.junit.Test
 
 /**
  * Spec 48 P4 (upstream NM 9099b47ba): when the SeekHead places Tracks after the first Cluster
- * and no track is known yet, the extractor reads Tracks first. A whole-file extraction test is
- * not possible here: the extractor keeps its tracks in android.util.SparseArray, a no-op stub in
- * JVM unit tests (isReturnDefaultValues, no Robolectric).
+ * and no track is known yet, the extractor reads Tracks first.
  */
 class MatroskaTracksAfterClustersTest {
 

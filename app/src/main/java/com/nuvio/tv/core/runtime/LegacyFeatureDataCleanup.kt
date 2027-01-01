@@ -28,7 +28,9 @@ private const val PRE_X7_HTTP_CACHE_DIR = "http_cache"
 
 // Stale secrets of cut services, removed key-by-key; the stores themselves stay
 // (they are profile-settings blob passthroughs). MDBList's API key left this list in Spec 104
-// S1 (trackers return); a key left on disk from before the cut is never read and never pushed. Every key here must be excluded by
+// S1 (trackers return); a key left on disk from before the cut is never read and never pushed. Spec 163's built-in
+// Usenet lives in other stores (builtin_sources, usenet_accounts) that this never matches: never list their keys
+// here. Every key here must be excluded by
 // ProfileSettingsSyncService.shouldExcludePreferenceFromProfileSettingsSync so the
 // removal never changes the synced blob, its signature, or triggers a push (pinned by
 // LegacyFeatureDataCleanupTest).

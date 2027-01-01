@@ -29,10 +29,13 @@ import com.nuvio.tv.data.local.FrameRateMatchingMode
 import com.nuvio.tv.data.local.InternalPlayerEngine
 import com.nuvio.tv.data.local.MpvHardwareDecodeMode
 import com.nuvio.tv.data.local.NextEpisodeThresholdMode
+import com.nuvio.tv.data.local.OsdControlsLayout
 import com.nuvio.tv.data.local.PlayerSettings
 import com.nuvio.tv.data.local.StreamAutoPlayMode
 import com.nuvio.tv.data.local.StreamAutoPlaySource
+import com.nuvio.tv.data.local.SubtitleBoxCorners
 import com.nuvio.tv.data.local.SubtitleEdgeStyle
+import com.nuvio.tv.data.local.SubtitleStylePreset
 import com.nuvio.tv.ui.util.findActivity
 
 /** The pane's chips (stages playback-streams / -video / -subs), in order. */
@@ -51,6 +54,9 @@ internal fun shownPlaybackSection(selected: PlaybackSection, visible: List<Playb
     if (selected in visible) selected else PlaybackSection.GENERAL
 
 private const val GROUP_GENERAL = "playback_general"
+
+// The section opens with the last reading instead of Unknown, so its rows do not change size a frame later.
+private var lastDisplayCapabilities = DisplayCapabilities.Snapshot.Unknown
 
 /**
  * Spec 31, Playback pane (sandbox u11-settings-marquee v6, stages playback-streams / -picker /
@@ -107,6 +113,9 @@ internal fun PlaybackSettingsSections(
     onSetPauseOverlayEnabled: (Boolean) -> Unit,
     onSetResumeRewindSeconds: (Int) -> Unit,
     onSetOsdClockEnabled: (Boolean) -> Unit,
+    onSetOsdControlsLayout: (OsdControlsLayout) -> Unit,
+    onSetOsdTitleLogo: (Boolean) -> Unit,
+    onSetConfirmExitPlayer: (Boolean) -> Unit,
     onSetSkipIntroEnabled: (Boolean) -> Unit,
     onSetParentalGuideEnabled: (Boolean) -> Unit,
     onSetAutoSkipSegmentTypeEnabled: (AutoSkipSegmentType, Boolean) -> Unit,
@@ -132,12 +141,16 @@ internal fun PlaybackSettingsSections(
     onSetSubtitleSize: (Int) -> Unit,
     onSetSubtitleVerticalOffset: (Int) -> Unit,
     onSetSubtitleBold: (Boolean) -> Unit,
+    onSetSubtitlePreset: (SubtitleStylePreset) -> Unit,
     onSetUseForcedSubtitles: (Boolean) -> Unit,
     onSetAddonSubtitlesEnabled: (Boolean) -> Unit,
     onSetSubtitleAutoSyncEnabled: (Boolean) -> Unit,
+    onSetSubtitlesAfterRewind: (Boolean) -> Unit,
     onSetSubtitleShowOnlyPreferredLanguages: (Boolean) -> Unit,
     onSetSubtitleStripSdh: (Boolean) -> Unit,
     onSetSubtitleEdgeStyle: (SubtitleEdgeStyle) -> Unit,
+    onSetSubtitleBoxCorners: (SubtitleBoxCorners) -> Unit,
+    onSetSubtitleOutlineWidth: (Int) -> Unit,
     onSetSubtitleHdrStyleEnabled: (Boolean) -> Unit,
     onSetSubtitleHdrTextColor: (Int) -> Unit,
     onSetSubtitleHdrBrightness: (Int) -> Unit,
@@ -187,7 +200,7 @@ internal fun PlaybackSettingsSections(
     val frameRateFocus = remember { FocusRequester() }
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
-    var displayCapabilities by remember { mutableStateOf(DisplayCapabilities.Snapshot.Unknown) }
+    var displayCapabilities by remember { mutableStateOf(lastDisplayCapabilities) }
     val audioVideoShown = section == PlaybackSection.AUDIO_VIDEO
     LaunchedEffect(activity, audioVideoShown) {
         if (!audioVideoShown) return@LaunchedEffect
@@ -197,7 +210,8 @@ internal fun PlaybackSettingsSections(
         }
         val snapshot = DisplayCapabilities.detect(activity)
         displayCapabilities = snapshot
-        DisplayCapabilities.logSummary(snapshot)
+        if (snapshot != lastDisplayCapabilities) DisplayCapabilities.logSummary(snapshot)
+        lastDisplayCapabilities = snapshot
     }
     SettingsPane(
         title = title,
@@ -216,7 +230,12 @@ internal fun PlaybackSettingsSections(
             if (section == PlaybackSection.SUBTITLES) {
                 val style = playerSettings.subtitleStyle
                 val hdrPreview = hdrRowFocused && style.hdrStyleEnabled
-                SubtitlePreview(style = style, hdr = hdrPreview)
+                // Libmpv can't round the box, so with it set the preview keeps the corners sharp (Spec 213).
+                val mpvOnly = !playerSettings.internalPlayerEngine.usesExoPlayer
+                SubtitlePreview(
+                    style = if (mpvOnly) style.copy(boxCorners = SubtitleBoxCorners.SHARP) else style,
+                    hdr = hdrPreview
+                )
             }
         }
     ) {
@@ -230,6 +249,9 @@ internal fun PlaybackSettingsSections(
                 onSetPauseOverlayEnabled = onSetPauseOverlayEnabled,
                 onSetResumeRewindSeconds = onSetResumeRewindSeconds,
                 onSetOsdClockEnabled = onSetOsdClockEnabled,
+                onSetOsdControlsLayout = onSetOsdControlsLayout,
+                onSetOsdTitleLogo = onSetOsdTitleLogo,
+                onSetConfirmExitPlayer = onSetConfirmExitPlayer,
                 onSetSkipIntroEnabled = onSetSkipIntroEnabled,
                 onSetParentalGuideEnabled = onSetParentalGuideEnabled,
                 onSetAutoSkipSegmentTypeEnabled = onSetAutoSkipSegmentTypeEnabled,
@@ -299,11 +321,15 @@ internal fun PlaybackSettingsSections(
                 onSetUseForcedSubtitles = onSetUseForcedSubtitles,
                 onSetAddonSubtitlesEnabled = onSetAddonSubtitlesEnabled,
                 onSetSubtitleAutoSyncEnabled = onSetSubtitleAutoSyncEnabled,
+                onSetSubtitlesAfterRewind = onSetSubtitlesAfterRewind,
                 onSetSize = onSetSubtitleSize,
                 onSetVerticalOffset = onSetSubtitleVerticalOffset,
                 onSetBold = onSetSubtitleBold,
+                onSetPreset = onSetSubtitlePreset,
                 fontsViewModel = subtitleFonts,
                 onSetEdgeStyle = onSetSubtitleEdgeStyle,
+                onSetBoxCorners = onSetSubtitleBoxCorners,
+                onSetOutlineWidth = onSetSubtitleOutlineWidth,
                 onSetHdrStyleEnabled = onSetSubtitleHdrStyleEnabled,
                 onSetHdrBrightness = onSetSubtitleHdrBrightness,
                 onSetHdrDimPlayerControls = onSetSubtitleHdrDimPlayerControls,
@@ -418,6 +444,9 @@ private fun LazyListScope.generalItems(
     onSetPauseOverlayEnabled: (Boolean) -> Unit,
     onSetResumeRewindSeconds: (Int) -> Unit,
     onSetOsdClockEnabled: (Boolean) -> Unit,
+    onSetOsdControlsLayout: (OsdControlsLayout) -> Unit,
+    onSetOsdTitleLogo: (Boolean) -> Unit,
+    onSetConfirmExitPlayer: (Boolean) -> Unit,
     onSetSkipIntroEnabled: (Boolean) -> Unit,
     onSetParentalGuideEnabled: (Boolean) -> Unit,
     onSetAutoSkipSegmentTypeEnabled: (AutoSkipSegmentType, Boolean) -> Unit,
@@ -463,6 +492,42 @@ private fun LazyListScope.generalItems(
             subtitle = stringResource(R.string.playback_show_clock_sub),
             checked = playerSettings.osdClockEnabled,
             onCheckedChange = onSetOsdClockEnabled
+        )
+    }
+    // Spec 173 D5-D7: the OSD's layout and title, under OSD Clock.
+    item(key = "general_osd_controls_layout") {
+        SettingsSegmentRow(
+            title = stringResource(R.string.playback_osd_controls_layout),
+            subtitle = stringResource(R.string.playback_osd_controls_layout_sub),
+            options = OsdControlsLayout.entries.map { layout ->
+                when (layout) {
+                    OsdControlsLayout.CENTRED -> stringResource(R.string.playback_osd_controls_layout_centred)
+                    OsdControlsLayout.MINIMAL -> stringResource(R.string.playback_osd_controls_layout_minimal)
+                }
+            },
+            selectedIndex = OsdControlsLayout.entries.indexOf(playerSettings.osdControlsLayout),
+            onSelect = { index -> onSetOsdControlsLayout(OsdControlsLayout.entries[index]) }
+        )
+    }
+    item(key = "general_osd_title_logo") {
+        SettingsSegmentRow(
+            title = stringResource(R.string.playback_osd_title),
+            subtitle = stringResource(R.string.playback_osd_title_sub),
+            options = listOf(
+                stringResource(R.string.playback_osd_title_logo),
+                stringResource(R.string.playback_osd_title_text)
+            ),
+            selectedIndex = if (playerSettings.osdTitleLogo) 0 else 1,
+            onSelect = { index -> onSetOsdTitleLogo(index == 0) }
+        )
+    }
+    // Spec 173 D18: Back-only exit confirmation, under the OSD rows.
+    item(key = "general_confirm_exit_player") {
+        SettingsSwitchRow(
+            title = stringResource(R.string.playback_confirm_exit),
+            subtitle = stringResource(R.string.playback_confirm_exit_sub),
+            checked = playerSettings.confirmExitPlayer,
+            onCheckedChange = onSetConfirmExitPlayer
         )
     }
     item(key = "general_skip_intro") {

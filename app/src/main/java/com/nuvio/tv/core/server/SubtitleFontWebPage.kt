@@ -2,6 +2,7 @@ package com.nuvio.tv.core.server
 
 import android.content.Context
 import com.nuvio.tv.R
+import com.nuvio.tv.core.util.withAppLocale
 import com.nuvio.tv.data.local.UserSubtitleFontStore
 
 /**
@@ -20,7 +21,7 @@ object SubtitleFontWebPage {
         val maxMb = UserSubtitleFontStore.MAX_BYTES / (1024 * 1024)
         return """
 <!DOCTYPE html>
-<html>
+<html ${context.htmlLangDir()}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -46,7 +47,7 @@ object SubtitleFontWebPage {
   .file b { display: block; font-size: 15px; line-height: 20px; overflow-wrap: anywhere; }
   .file span { display: block; font-size: 13px; line-height: 18px; color: rgba(255,255,255,.5); }
   .sample { border-radius: 16px; background: linear-gradient(160deg, #2a3440, #101418); min-height: 110px; position: relative; display: flex; align-items: flex-end; justify-content: center; padding: 28px 14px 16px; }
-  .sample small { position: absolute; left: 12px; top: 9px; font-size: 10px; line-height: 13px; font-weight: 600; letter-spacing: 1.4px; color: rgba(255,255,255,.75); text-transform: uppercase; }
+  .sample small { position: absolute; inset-inline-start: 12px; top: 9px; font-size: 10px; line-height: 13px; font-weight: 600; letter-spacing: 1.4px; color: rgba(255,255,255,.75); text-transform: uppercase; }
   .sample p { font-family: UserFont, sans-serif; font-size: 22px; line-height: 28px; text-align: center; text-shadow: 0 0 2px #000, 0 0 3px #000; overflow-wrap: anywhere; }
   .conn { display: flex; align-items: center; gap: 8px; font-size: 13px; color: rgba(255,255,255,.5); }
   .conn i { width: 8px; height: 8px; border-radius: 50%; background: #4CAF50; }

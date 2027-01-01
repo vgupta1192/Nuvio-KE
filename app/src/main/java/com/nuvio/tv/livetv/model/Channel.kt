@@ -56,6 +56,11 @@ data class Channel(
      * ...); null when none. Later feeds' differing values are not kept, like their names and logos.
      */
     val attrs: Map<String, String>? = null,
+    /**
+     * True when the source itself marks it adult (Xtream `is_adult`): `ChannelEnricher` sets [nsfw] from
+     * it. Null when not, so an unmarked channel's cache entry gains no bytes.
+     */
+    val adult: Boolean? = null,
     // Filled in memory from iptv-org metadata (`ChannelEnricher`), never by a source or the cache.
     /** iptv-org category ids (`sports`, `news`, ...). */
     @Transient val categories: List<String> = emptyList(),
@@ -67,7 +72,15 @@ data class Channel(
      * Its guide's times move by this much (Spec 94 T2, `tvg-shift`); filled in memory by
      * `LiveTvModel.lineup` (`GuideShift`), 0 for none.
      */
-    @Transient val guideShiftMs: Long = 0L
+    @Transient val guideShiftMs: Long = 0L,
+    /**
+     * Provider-id tokens learned from the streams its addon resolved at play time (Spec 176 G1), as
+     * `ChannelIdentity` writes them (`plu-<24 hex>`), so the guide matcher and Sources' preset
+     * suggestions know them from the next match on. Filled in memory by `ChannelRepository` from its
+     * own small file, never by a source or the cache: one recorded there would rewrite the cache whole
+     * (Spec 115: 221 MiB allocated at 41k channels).
+     */
+    @Transient val learnedProviderIds: List<String>? = null
 ) {
     /** Its source stopped listing it (D16 "Source lost"): listed in Favorites/Recents only, never tuned. */
     val lost: Boolean get() = lostAtMs != null

@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -55,10 +54,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Border
@@ -72,6 +73,9 @@ import com.nuvio.tv.ui.components.marquee.FACT_SEPARATOR
 import com.nuvio.tv.ui.components.marquee.MarqueeEyebrow
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
+import com.nuvio.tv.ui.util.bidiIsolate
+import com.nuvio.tv.ui.util.isSelectKey
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -105,9 +109,11 @@ private val PANEL_FADE = Brush.verticalGradient(listOf(Color.Transparent, NuvioP
  * Full screen over the shared picture (the screen draws [LiveTvPlayerView] under this). The OSD
  * shows on entry and on any key, for [OSD_MS]; Up/Down and CH +/- zap within the shown filter
  * ([LiveTvViewModel.zap]) and show the zap banner for [BANNER_MS]; OK opens the list overlay
- * ([LIST_MS] without a key); Back closes the overlay, else leaves through [onExit]; holding Back
+ * ([LIST_MS] without a key); holding OK opens the channel's options ([onOptions]; [optionsOpen] while they are up,
+ * in their own window with nothing else drawn; Spec 225 D3); Back closes the overlay, else leaves through [onExit]; holding Back
  * swaps to the last channel (Arshad 2026-10-20: a press always leaves, so repeated Backs no longer
- * ping-pong between two channels). Left/Right only show the OSD. Tuning and unavailable
+ * ping-pong between two channels). A quick run of zaps tunes its first channel and the one it stops on, the banner
+ * following each press (Spec 161 D1). Left/Right only show the OSD. Tuning and unavailable
  * reuse the preview's veil and box; Retry takes focus while the channel is unavailable. Open search
  * (Spec 111 D15) keeps the list overlay up until it closes, and zaps move within its results.
  */
@@ -118,6 +124,8 @@ internal fun LiveTvFullScreen(
     tune: LiveTuneState,
     info: LiveRow?,
     timeFormat: DateFormat,
+    optionsOpen: Boolean,
+    onOptions: (LiveRow) -> Unit,
     onExit: () -> Unit
 ) {
     val live = NuvioTheme.marquee.liveTv
@@ -147,12 +155,18 @@ internal fun LiveTvFullScreen(
     val listOpen = chrome == LiveTvChrome.LIST
     // OK pressed on the root: the overlay opens on its key-up, so no stray key-up reaches a row.
     var okArmed by remember { mutableStateOf(false) }
+    // OK is down since a fresh press and has not opened the options yet: a repeat does.
+    var okHoldable by remember { mutableStateOf(false) }
+    // OK is held: its key-up, should it still land here, must press nothing.
+    var okHeld by remember { mutableStateOf(false) }
+    // Bumped by each hold: Retry is made again, as one that never sees the key-up would stay pressed.
+    var holds by remember { mutableIntStateOf(0) }
     // Back held past the key-repeat timeout swapped channels: its key-up (BackHandler) must not also leave.
     var backHeld by remember { mutableStateOf(false) }
 
     // Focus: the overlay's own rows while it is open, else Retry while the channel is unavailable, else the root.
-    LaunchedEffect(listOpen, unavailable != null) {
-        if (listOpen) return@LaunchedEffect
+    LaunchedEffect(listOpen, optionsOpen, holds, unavailable != null) {
+        if (listOpen || optionsOpen) return@LaunchedEffect
         if (unavailable != null) retryRequester.requestFocusAfterFrames() else rootRequester.requestFocusAfterFrames()
     }
 
@@ -162,7 +176,10 @@ internal fun LiveTvFullScreen(
         when {
             listOpen -> chrome = LiveTvChrome.NONE
             backHeld -> backHeld = false
-            else -> onExit()
+            else -> {
+                viewModel.settleZap()
+                onExit()
+            }
         }
     }
 
@@ -195,14 +212,47 @@ internal fun LiveTvFullScreen(
                     if (key.action == KeyEvent.ACTION_DOWN) poke++
                     return@onPreviewKeyEvent false
                 }
+                if (isSelectKey(key.keyCode)) {
+                    // Before the focused child: Retry holds focus while the channel is unavailable.
+                    val down = key.action == KeyEvent.ACTION_DOWN
+                    return@onPreviewKeyEvent when {
+                        down && key.repeatCount == 0 -> {
+                            okHoldable = true
+                            okHeld = false
+                            false
+                        }
+                        down && okHoldable -> {
+                            if (!okHeld) {
+                                okHeld = true
+                                okArmed = false
+                                holds++
+                                viewModel.settleZap() // the options are those of the channel a zap run stopped on
+                            }
+                            // Just after a zap the row may trail the tuned channel: the next repeat finds it.
+                            val row = info?.takeIf { it.channel.key == viewModel.player.state.value.channel?.key }
+                            if (row != null) {
+                                okHoldable = false
+                                chrome = LiveTvChrome.NONE
+                                onOptions(row)
+                            }
+                            true
+                        }
+                        down -> true
+                        else -> okHeld.also {
+                            okHoldable = false
+                            okHeld = false
+                        }
+                    }
+                }
                 val step = when (key.keyCode) {
                     KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_UP -> 1
                     KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_DOWN -> -1
                     else -> return@onPreviewKeyEvent false
                 }
                 // One zap per press: a held key would start a tune per repeat. Nothing to zap to: the OSD.
+                // A quick run of presses moves the banner and tunes where it stops (Spec 161 D1).
                 if (key.action == KeyEvent.ACTION_DOWN && key.repeatCount == 0) {
-                    show(if (viewModel.zap(step) != null) LiveTvChrome.BANNER else LiveTvChrome.OSD)
+                    show(if (viewModel.zap(step, atRest = true) != null) LiveTvChrome.BANNER else LiveTvChrome.OSD)
                 }
                 true
             }
@@ -211,16 +261,17 @@ internal fun LiveTvFullScreen(
                 if (listOpen) return@onKeyEvent false
                 val key = event.nativeKeyEvent
                 val down = key.action == KeyEvent.ACTION_DOWN
-                when (key.keyCode) {
-                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                when {
+                    isSelectKey(key.keyCode) -> {
                         if (down && key.repeatCount == 0) okArmed = true
                         if (!down && okArmed) {
                             okArmed = false
+                            viewModel.settleZap() // the list opens on the channel a zap run stopped on
                             show(LiveTvChrome.LIST)
                         }
                         true
                     }
-                    KeyEvent.KEYCODE_BACK -> false
+                    key.keyCode == KeyEvent.KEYCODE_BACK -> false
                     // Any other key shows the OSD and goes on: volume and media keys, and Left/Right
                     // between Retry and Next channel (the root has no horizontal neighbour).
                     else -> {
@@ -229,11 +280,14 @@ internal fun LiveTvFullScreen(
                     }
                 }
             }
+            // Not focusable under the open list: an unconsumed Back is Compose's focus Exit, which moved
+            // focus from the search field (or a row) up to this root and spent the press (Spec 144 F24).
+            .focusProperties { canFocus = !listOpen }
             .focusable()
     ) {
         if (tune is LiveTuneState.Tuning) LiveTvTuning(tune, viewModel.number(tune.channel.key))
         // Not under the open list: its Retry would stay focusable beside the rows.
-        if (unavailable != null && !listOpen) {
+        if (unavailable != null && !listOpen) key(holds) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -305,7 +359,7 @@ private fun LiveTvFactsLine(row: LiveRow) {
     val facts = LiveTvModel.facts(row)
     if (facts.isEmpty()) return
     Text(
-        text = facts.joinToString(FACT_SEPARATOR),
+        text = facts.joinToString(FACT_SEPARATOR, transform = ::bidiIsolate),
         style = NuvioTheme.textStyles.caption,
         color = NuvioTheme.marquee.onImage2,
         maxLines = 1
@@ -349,11 +403,11 @@ private fun LiveTvOsd(row: LiveRow, nowMs: Long, timeFormat: DateFormat, clock: 
             color = NuvioPrimitives.white,
             maxLines = 1
         )
-        LiveTvChannelTile(channel = row.channel, size = live.logoSize, radius = live.logoRadius)
+        LiveTvChannelTile(channel = row.channel, size = live.logoSize, radius = live.logoRadius, name = row.shownName)
         Column {
             Text(
-                text = row.channel.shownName,
-                style = NuvioTheme.textStyles.episodeName,
+                text = row.shownName,
+                style = NuvioTheme.textStyles.episodeName.forContent(),
                 color = NuvioPrimitives.white,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -370,7 +424,7 @@ private fun LiveTvOsd(row: LiveRow, nowMs: Long, timeFormat: DateFormat, clock: 
             if (now != null) {
                 val category = LiveTvModel.categoryLabel(row)
                 val eyebrow = listOfNotNull(category, now.category?.takeUnless { it.equals(category, ignoreCase = true) })
-                    .joinToString(FACT_SEPARATOR)
+                    .joinToString(FACT_SEPARATOR, transform = ::bidiIsolate)
                 if (row.live || eyebrow.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (row.live) LiveTvLiveBadge()
@@ -379,7 +433,7 @@ private fun LiveTvOsd(row: LiveRow, nowMs: Long, timeFormat: DateFormat, clock: 
                 }
                 Text(
                     text = now.title,
-                    style = NuvioTheme.textStyles.blockTitle,
+                    style = NuvioTheme.textStyles.blockTitle.forContent(),
                     color = NuvioPrimitives.white,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -399,6 +453,7 @@ private fun LiveTvOsd(row: LiveRow, nowMs: Long, timeFormat: DateFormat, clock: 
                     stringResource(R.string.live_tv_hint_change_channel)
                 )
                 LiveTvKeyHint(listOf(stringResource(R.string.live_tv_hint_ok)), stringResource(R.string.live_tv_hint_channel_list))
+                LiveTvKeyHint(listOf(stringResource(R.string.live_tv_hint_hold_ok)), stringResource(R.string.live_tv_hint_options))
                 LiveTvKeyHint(listOf(stringResource(R.string.live_tv_hint_back)), stringResource(R.string.nav_live_tv))
             }
         }
@@ -435,10 +490,10 @@ private fun LiveTvZapBanner(row: LiveRow, last: String?, nowMs: Long, timeFormat
                     maxLines = 1,
                     modifier = Modifier.widthIn(min = 30.dp)
                 )
-                LiveTvChannelTile(channel = row.channel, size = live.bannerLogoSize, radius = live.logoRadius)
+                LiveTvChannelTile(channel = row.channel, size = live.bannerLogoSize, radius = live.logoRadius, name = row.shownName)
                 Text(
-                    text = row.channel.shownName,
-                    style = NuvioTheme.textStyles.episodeName,
+                    text = row.shownName,
+                    style = NuvioTheme.textStyles.episodeName.forContent(),
                     color = NuvioPrimitives.white,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -449,7 +504,7 @@ private fun LiveTvZapBanner(row: LiveRow, last: String?, nowMs: Long, timeFormat
             if (now != null) {
                 Text(
                     text = now.title,
-                    style = NuvioTheme.textStyles.osdTime,
+                    style = NuvioTheme.textStyles.osdTime.forContent(),
                     color = NuvioPrimitives.white,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -469,7 +524,7 @@ private fun LiveTvZapBanner(row: LiveRow, last: String?, nowMs: Long, timeFormat
                     )
                     LiveTvKeyHint(
                         listOf(stringResource(R.string.live_tv_hint_hold_back)),
-                        stringResource(R.string.live_tv_last_channel, last)
+                        stringResource(R.string.live_tv_last_channel, bidiIsolate(last))
                     )
                 }
             }
@@ -520,7 +575,7 @@ private fun LiveTvListOverlay(
     // Opens on the tuned row; else the selected chip (the field while searching) when the rows do not
     // list it (a focused row would start tuning another channel after the rest).
     val focusTunedRow = suspend {
-        val index = rows.indexOfFirst { it.channel.key == tunedKey }
+        val index = rows.indexOfKey(tunedKey)
         if (index < 0) {
             (if (search != null) fieldRequester else chipRequester).requestFocusAfterFrames()
         } else {
@@ -579,7 +634,14 @@ private fun LiveTvListOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.horizontalGradient(0f to live.overlayShade, 0.55f to Color.Transparent))
+            // The shade sits under the list, at the start edge: the right in RTL (Spec 192 D13).
+            .background(
+                if (LocalLayoutDirection.current == LayoutDirection.Rtl) {
+                    Brush.horizontalGradient(0.45f to Color.Transparent, 1f to live.overlayShade)
+                } else {
+                    Brush.horizontalGradient(0f to live.overlayShade, 0.55f to Color.Transparent)
+                }
+            )
     )
     LiveTvClock(clock)
     Box(
@@ -671,7 +733,8 @@ private fun LiveTvListOverlay(
                 contentPadding = PaddingValues(bottom = live.fadeHeight),
                 verticalArrangement = Arrangement.spacedBy(live.rowGap)
             ) {
-                items(rows, key = { it.channel.key }, contentType = { "live_row" }) { row ->
+                items(rows.size, key = rows::keyAt, contentType = { "live_row" }) { index ->
+                    val row = rows[index]
                     val rowKey = row.channel.key
                     LiveTvRow(
                         row = row,
@@ -679,7 +742,7 @@ private fun LiveTvListOverlay(
                         playing = rowKey == playingKey,
                         muted = rowKey == unavailableKey,
                         timeFormat = timeFormat,
-                        sourceName = sourceNames[row.channel.sourceId],
+                        sourceName = sourceNames[row.channel.sourceId]?.let { sourceNameText(row.channel.sourceId, it) },
                         // A lost channel's row does nothing (L8-D4). A result closes search too (stage 10).
                         onClick = {
                             if (viewModel.tuneNow(row.channel)) {

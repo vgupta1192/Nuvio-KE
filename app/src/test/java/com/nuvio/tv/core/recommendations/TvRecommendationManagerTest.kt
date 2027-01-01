@@ -28,10 +28,10 @@ class TvRecommendationManagerTest {
     private val removals = mutableListOf<(String) -> Boolean>()
     private val programBuilder = mockk<ProgramBuilder> {
         every { removeWatchNextRows(capture(removals)) } just Runs
-        every { buildWatchNextProgram(any()) } returns mockk()
-        every { upsertWatchNextProgram(any(), any()) } just Runs
+        every { buildWatchNextProgram(any(), any(), any()) } returns mockk()
+        every { upsertWatchNextProgram(any(), any(), any()) } just Runs
     }
-    private val manager = TvRecommendationManager(context, programBuilder)
+    private val manager = TvRecommendationManager(context, programBuilder, artworkPicks = mockk())
 
     @Test
     fun `a new episode prunes the title's other rows before its upsert`() = runTest {
@@ -39,7 +39,7 @@ class TvRecommendationManagerTest {
 
         verifyOrder {
             programBuilder.removeWatchNextRows(any())
-            programBuilder.upsertWatchNextProgram(any(), "wn_tt1_s1e2")
+            programBuilder.upsertWatchNextProgram(any(), "wn_tt1_s1e2", restoreRemoved = true)
         }
         val prune = removals.single()
         assertTrue(prune("wn_tt1_s1e1"))
@@ -55,7 +55,7 @@ class TvRecommendationManagerTest {
         // Same position as the first save: only a dropped fingerprint lets it upsert again.
         manager.updateSingleWatchNextProgram(progress(season = 1, episode = 1))
 
-        verify(exactly = 2) { programBuilder.upsertWatchNextProgram(any(), "wn_tt1_s1e1") }
+        verify(exactly = 2) { programBuilder.upsertWatchNextProgram(any(), "wn_tt1_s1e1", restoreRemoved = true) }
     }
 
     @Test
@@ -76,7 +76,7 @@ class TvRecommendationManagerTest {
         manager.onProgressRemoved("tt1", season = 1, episode = 3)
         manager.updateSingleWatchNextProgram(progress(season = 2, episode = 5))
 
-        verify(exactly = 1) { programBuilder.upsertWatchNextProgram(any(), "wn_tt1_s2e5") }
+        verify(exactly = 1) { programBuilder.upsertWatchNextProgram(any(), "wn_tt1_s2e5", restoreRemoved = true) }
     }
 
     @Test
@@ -85,7 +85,7 @@ class TvRecommendationManagerTest {
         manager.onProgressRemoved("tt1", season = 2, episode = 5)
         manager.updateSingleWatchNextProgram(progress(season = 2, episode = 5))
 
-        verify(exactly = 2) { programBuilder.upsertWatchNextProgram(any(), "wn_tt1_s2e5") }
+        verify(exactly = 2) { programBuilder.upsertWatchNextProgram(any(), "wn_tt1_s2e5", restoreRemoved = true) }
     }
 
     @Test
@@ -125,7 +125,7 @@ class TvRecommendationManagerTest {
         manager.updateSingleWatchNextProgram(progress(season = 1, episode = 2, position = 10_000L))
         manager.updateSingleWatchNextProgram(progress(season = 1, episode = 2, position = 11_500L))
 
-        verify(exactly = 1) { programBuilder.upsertWatchNextProgram(any(), any()) }
+        verify(exactly = 1) { programBuilder.upsertWatchNextProgram(any(), any(), any()) }
         verify(exactly = 1) { programBuilder.removeWatchNextRows(any()) }
     }
 

@@ -2,8 +2,14 @@ package com.nuvio.tv.core.player
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.CharBuffer
 import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.text.Normalizer
 
 class SubtitleCharsetDetectorTest {
 
@@ -66,6 +72,26 @@ class SubtitleCharsetDetectorTest {
 
         val decoded = SubtitleCharsetDetector.decode(rawBytes, languageHint = "heb")
         assertEquals(utf8Text, decoded)
+    }
+
+    private val arabicLine = "مرحبا كيف حالك اليوم\n"
+
+    @Test
+    fun aUtf8FileCutInsideACharacterStaysUtf8() {
+        val whole = arabicLine.repeat(10).trimEnd()
+        val cut = whole.toByteArray(Charsets.UTF_8).dropLast(1).toByteArray()
+
+        for (hint in listOf("ara", null)) {
+            assertEquals(whole.dropLast(1) + "\uFFFD", SubtitleCharsetDetector.decode(cut, languageHint = hint))
+        }
+    }
+
+    @Test
+    fun oneLatin1ByteDoesNotGarbleAUtf8File() {
+        val lines = arabicLine.repeat(10)
+        val bytes = "Traduit par Zo".toByteArray() + 0xEB.toByte() + "\n".toByteArray() + lines.toByteArray(Charsets.UTF_8)
+
+        assertEquals("Traduit par Zo\uFFFD\n$lines", SubtitleCharsetDetector.decode(bytes, languageHint = "ara"))
     }
 
     @Test
@@ -134,8 +160,9 @@ class SubtitleCharsetDetectorTest {
     private fun doubleEncoded(text: String, realCharset: Charset): String =
         String(text.toByteArray(realCharset), Charset.forName("windows-1252"))
 
-    private fun nfd(text: String): String =
-        java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFD)
+    private fun nfd(text: String): String = Normalizer.normalize(text, Normalizer.Form.NFD)
+
+    private fun nfc(text: String): String = Normalizer.normalize(text, Normalizer.Form.NFC)
 
     @Test
     fun repairsDoubleEncodedTurkishUtf8WithLanguageHint() {
@@ -635,6 +662,30 @@ class SubtitleCharsetDetectorTest {
     }
 
     @Test
+    fun persianAndUrduHintsUseWindows1256AndItsRepair() {
+        // Spec 136 item 6: fas/per/fa/persian and urd/ur/urdu map to cp1256, also the double-encoding repair target.
+        // The short line decodes wrong without a hint (fa-short), so only the mapping can get it right.
+        val line = committedCases().single { it.id == "fa-short" }.text
+        val cp1256 = Charset.forName("windows-1256")
+        for (hint in listOf("fas", "per", "fa", "persian", "urd", "ur", "urdu")) {
+            assertEquals(hint, line, SubtitleCharsetDetector.decode(line.toByteArray(cp1256), languageHint = hint))
+            // Correct UTF-8 Persian is left alone (no letter of it comes out of a cp1252 read).
+            assertEquals(hint, line, SubtitleCharsetDetector.decode(line.toByteArray(Charsets.UTF_8), languageHint = hint))
+        }
+        // Double-encoded: the cp1256 bytes were read as cp1252 and saved as UTF-8. cp1252 has no character at
+        // 0x81 پ, 0x8D چ, 0x8F, 0x90 گ, 0x9D ZWNJ: the reader stored U+FFFD for them, and the repair re-encodes
+        // through cp1252, so they cannot come back. The rest is restored; those letters become the encoder's
+        // substitute ('?' on the JVM, 0x1A on Android, a box on screen). Known limit, Spec 136 R3.
+        val persian = committedCases().single { it.id == "fa-para" }.text
+        val bytes = persian.toByteArray(cp1256)
+        val mojibake = String(bytes, Charset.forName("windows-1252"))
+        val lost = setOf(0x81, 0x8D, 0x8F, 0x90, 0x9D)
+        val expected = String(ByteArray(bytes.size) { i -> if ((bytes[i].toInt() and 0xFF) in lost) '?'.code.toByte() else bytes[i] }, cp1256)
+        assertEquals(expected, SubtitleCharsetDetector.repairDoubleEncodedUtf8IfNeeded(mojibake, "fas"))
+        assertEquals(mojibake, SubtitleCharsetDetector.repairDoubleEncodedUtf8IfNeeded(mojibake, "und"))
+    }
+
+    @Test
     fun keepsCorrectUtf8VietnameseUnderVietnameseHint() {
         // Spec 135 / GitHub #2: the W3-C4 repair re-encoded correct Vietnamese as cp1252 (losing ộ ơ đ ư) and
         // decoded it as cp1258; D2 guard (a) must leave it alone, NFC and NFD alike.
@@ -651,5 +702,207 @@ class SubtitleCharsetDetectorTest {
         val mojibake = doubleEncoded(paragraphs[9].second.replace("\u200F", ""), Charset.forName("windows-1255"))
         assertEquals(mojibake, SubtitleCharsetDetector.repairDoubleEncodedUtf8IfNeeded(mojibake, "und"))
         assertTrue(SubtitleCharsetDetector.repairDoubleEncodedUtf8IfNeeded(mojibake, null).contains("אנחנו חייבים"))
+    }
+
+    // Spec 136 R1: the charset corpus and its pass matrix. Committed rows live in
+    // src/test/resources/subtitle-charset/cases.txt; OPUS OpenSubtitles excerpts stay local (gitignored opus/,
+    // no open licence) and add rows only where present. Format and workflow: subtitle-charset/README.md.
+    private data class CorpusCase(val id: String, val charset: String, val kind: String, val hint: String?, val text: String)
+
+    private fun corpusResource(path: String): String? =
+        javaClass.classLoader?.getResource("subtitle-charset/$path")?.readText()
+
+    private fun committedCases(): List<CorpusCase> {
+        val raw = corpusResource("cases.txt") ?: error("subtitle-charset/cases.txt missing")
+        return raw.split(Regex("(?m)^(?=#case )")).filter { it.isNotBlank() }.map { block ->
+            val header = block.substringBefore('\n')
+            val meta = header.removePrefix("#case ").split(' ').associate { it.substringBefore('=') to it.substringAfter('=') }
+            val text = block.substringAfter('\n').trimEnd('\n')
+                .replace(Regex("\\\\u([0-9A-Fa-f]{4})")) { it.groupValues[1].toInt(16).toChar().toString() }
+            CorpusCase(meta.getValue("id"), meta.getValue("charset"), meta.getValue("kind"), meta["hint"], text)
+        }
+    }
+
+    private val opusCharsets = listOf(
+        "ru" to "windows-1251", "uk" to "windows-1251", "bg" to "windows-1251", "sr" to "windows-1251",
+        "mk" to "windows-1251", "el" to "windows-1253", "he" to "windows-1255", "ar" to "windows-1256",
+        "fa" to "windows-1256",
+    )
+
+    /** Per language: one SRT of 80 two-line cues, then 20 chunks of 8 consecutive lines (real-chunk). */
+    private fun opusCases(): List<CorpusCase> = opusCharsets.flatMap { (lang, charsetName) ->
+        val raw = corpusResource("opus/$lang.txt") ?: return@flatMap emptyList()
+        // Every charset a row of this language is encoded in (ru also feeds the KOI8-R SRT copy).
+        val charsets = listOf(charsetName).plus(if (lang == "ru") listOf("KOI8-R") else emptyList()).map(Charset::forName)
+        // Legacy Persian files spell ye as Arabic ي (cp1256 0xED); Persian ی (U+06CC) has no cp1256 byte.
+        val lines = raw.lines().map { if (lang == "fa") it.replace('\u06CC', '\u064A') else it }
+            .filter { line -> line.isNotBlank() && charsets.all { encodeStrictly(line, it) != null } }
+        val srtLines = lines.take(160)
+        val srt = srtLines.chunked(2).mapIndexed { i, cue ->
+            val start = "00:%02d:%02d,000".format(i * 3 / 60, i * 3 % 60)
+            val end = "00:%02d:%02d,500".format((i * 3 + 2) / 60, (i * 3 + 2) % 60)
+            "${i + 1}\n$start --> $end\n${cue.joinToString("\n")}"
+        }.joinToString("\n\n")
+        val chunks = lines.drop(160).chunked(8).take(20).mapIndexed { i, chunk ->
+            CorpusCase("opus-$lang-c%02d".format(i), charsetName, "real-chunk", null, chunk.joinToString("\n"))
+        }
+        val koi8 = if (lang == "ru") listOf(CorpusCase("opus-ru-koi8-srt", "KOI8-R", "real-srt", null, srt)) else emptyList()
+        listOf(CorpusCase("opus-$lang-srt", charsetName, "real-srt", null, srt)) + koi8 + chunks
+    }
+
+    private fun encodeStrictly(text: String, charset: Charset): ByteArray? = try {
+        val buffer = charset.newEncoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .encode(CharBuffer.wrap(text))
+        ByteArray(buffer.remaining()).also { buffer.get(it) }
+    } catch (_: java.nio.charset.CharacterCodingException) {
+        null
+    }
+
+    /**
+     * Vietnamese as a legacy cp1258 file spells it: a letter cp1258 has precomposed stays precomposed
+     * (â ê ô ă ơ ư, and toned á à é ...), any remaining tone mark follows as a combining byte (ộ = ô + 0xF2).
+     * The JVM encoder alone turns ộ ở ... into '?'.
+     */
+    private fun encodeCp1258(text: String): ByteArray {
+        val cp1258 = Charset.forName("windows-1258")
+        val encoder = cp1258.newEncoder()
+        val out = ByteArrayOutputStream()
+        val decomposed = nfd(text)
+        var i = 0
+        while (i < decomposed.length) {
+            var base = decomposed[i++].toString()
+            val tones = StringBuilder()
+            while (i < decomposed.length && Character.getType(decomposed[i]) == Character.NON_SPACING_MARK.toInt()) {
+                val composed = nfc(base + decomposed[i])
+                if (composed.length == 1 && encoder.canEncode(composed)) base = composed else tones.append(decomposed[i])
+                i++
+            }
+            out.write(encodeStrictly(base + tones, cp1258) ?: error("not cp1258: ${base + tones}"))
+        }
+        return out.toByteArray()
+    }
+
+    private data class CorpusResult(val case: CorpusCase, val pass: Boolean, val detected: String, val scores: String)
+
+    private fun evaluate(case: CorpusCase): CorpusResult {
+        val (bytes, expected) = when (case.charset) {
+            "UTF-8" -> case.text.toByteArray(Charsets.UTF_8) to case.text
+            "UTF-8-NFD" -> nfd(case.text).toByteArray(Charsets.UTF_8) to nfd(case.text)
+            "windows-1258" -> encodeCp1258(case.text) to case.text
+            else -> (encodeStrictly(case.text, Charset.forName(case.charset))
+                ?: error("${case.id}: text not encodable in ${case.charset}")) to case.text
+        }
+        if (case.kind == "paragraph") assertTrue("${case.id}: paragraph under 300 bytes", bytes.size >= 300)
+        assertIcuParity(case.id, bytes)
+        val decoded = SubtitleCharsetDetector.decode(bytes, languageHint = case.hint)
+        val pass = if (case.charset == "windows-1258") nfc(decoded) == nfc(expected) else decoded == expected
+        val detection = if (case.hint == null && !case.charset.startsWith("UTF-8")) {
+            SubtitleCharsetDetector.detectHintless(bytes, 0, bytes.size)
+        } else {
+            null
+        }
+        val detected = detection?.let { "${it.charset.name()}/${it.stage}" } ?: "-"
+        val scores = detection?.scores?.joinToString(" ") { (model, score) -> "${model.name}=$score" }?.ifEmpty { null } ?: "-"
+        return CorpusResult(case, pass, detected, scores)
+    }
+
+    private fun matrixTsv(results: List<CorpusResult>): String = buildString {
+        append("id\tkind\tcharset\thint\tpass\tdetected\tscores\n")
+        for (r in results) {
+            append("${r.case.id}\t${r.case.kind}\t${r.case.charset}\t${r.case.hint ?: "-"}\t${if (r.pass) "yes" else "no"}\t${r.detected}\t${r.scores}\n")
+        }
+    }
+
+    /** Rows D5 got wrong that the n-gram scorer must get right (Spec 136 acceptance gate), beside every srt/ass/bilingual row. */
+    private val gateFlips = setOf(
+        "sr-para", "mk-para", "sr-srt", "el-8859-7-para", "opus-sr-srt", "opus-mk-srt", "ar-dialogue-chunk", "el-1253-pilcrow",
+        "sr-dialogue-chunk", "el-8859-7-apostrophe", "el-1253-pilcrow-plain",
+    )
+    private val gateKinds = setOf("srt", "ass", "bilingual", "real-srt", "hinted")
+
+    @Test
+    fun dialogueChunksNeedTheUndefinedByteVeto() {
+        // Spec 136 D9: on short dialogue ICU's Hebrew model outscores the right one (its 8859-8 map turns cp1256
+        // letters 0xC1..0xD8 and cp1251 ђ љ њ ћ џ 0x80..0x9F into spaces). cp1255 leaves ع ف ق (0xD9..0xDF) and its
+        // C1 gaps undefined, which rules it out; the Serbian chunk holds only gap bytes (Android decodes those).
+        for ((id, model) in listOf(
+            "ar-dialogue-chunk" to SubtitleNgramScorer.Model.WINDOWS_1256,
+            "sr-dialogue-chunk" to SubtitleNgramScorer.Model.WINDOWS_1251,
+        )) {
+            val case = committedCases().single { it.id == id }
+            val bytes = case.text.toByteArray(Charset.forName(model.charsetName))
+            val hebrew = SubtitleNgramScorer.highByteScore(SubtitleNgramScorer.Model.WINDOWS_1255, bytes, 0, bytes.size)
+            val right = SubtitleNgramScorer.highByteScore(model, bytes, 0, bytes.size)
+            assertTrue("$id hebrew=$hebrew right=$right", hebrew > right)
+            val detection = SubtitleCharsetDetector.detectHintless(bytes, 0, bytes.size)
+            assertTrue(id, detection.scores.none { it.first == SubtitleNgramScorer.Model.WINDOWS_1255 })
+            assertEquals(id, case.text, SubtitleCharsetDetector.decode(bytes))
+        }
+    }
+
+    @Test
+    fun vetoBytesAreExactlyTheJdkUndefinedBytes() {
+        // The veto's explicit lists (unicode.org vendor tables) must equal what the JDK leaves undefined, so the
+        // tests measure what the device does (Android's converters decode these gaps, Spec 136 D9).
+        for (model in SubtitleNgramScorer.Model.entries) {
+            val decoder = Charset.forName(model.charsetName).newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            for (b in 0x80..0xFF) {
+                val jvmUndefined = try {
+                    decoder.reset().decode(java.nio.ByteBuffer.wrap(byteArrayOf(b.toByte())))
+                    false
+                } catch (_: java.nio.charset.CharacterCodingException) {
+                    true
+                }
+                assertEquals("${model.name} 0x%02X".format(b), jvmUndefined, SubtitleCharsetDetector.isUndefined(model, b))
+            }
+        }
+    }
+
+    /**
+     * Writes each group's matrix to app/build/subtitle-charset/ and checks it against the baselines (Spec 136
+     * acceptance gate): every non-short row D5 (baseline-d5.tsv) or the n-gram scorer at R2 (baseline-d7.tsv)
+     * decoded right still does, the gate's flip rows and whole-file rows pass, every D5 row still exists, and the
+     * rows (id, kind, charset, hint) match baseline-d7.tsv. Every row's bytes also score as ICU scores them
+     * ([assertIcuParity]). Short lines are known limits: recorded, never asserted. A missing baseline fails the
+     * test; review the written matrix before copying it in. D5's detector is gone, so a row added later has no
+     * D5 entry; only baseline-d7.tsv gains it.
+     */
+    @Test
+    fun charsetCorpusKeepsEveryD5Pass() {
+        val outDir = File("build/subtitle-charset").apply { mkdirs() }
+        val problems = mutableListOf<String>()
+        for ((prefix, cases) in listOf("" to committedCases(), "opus/" to opusCases())) {
+            if (cases.isEmpty()) continue
+            val ids = cases.map { it.id }.toSet()
+            gateFlips.filter { it.startsWith("opus-") == prefix.isNotEmpty() && it !in ids }
+                .forEach { problems += "gate row $it does not exist" }
+            assertEquals("duplicate ids in $prefix", cases.size, cases.map { it.id }.toSet().size)
+            val results = cases.map(::evaluate)
+            val label = prefix.ifEmpty { "committed/" }.trimEnd('/')
+            File(outDir, "$label-matrix.tsv").writeText(matrixTsv(results))
+            val d5 = corpusResource("${prefix}baseline-d5.tsv")
+            val d7 = corpusResource("${prefix}baseline-d7.tsv")
+            if (d5 == null || d7 == null) {
+                problems += "$label: baseline-d5.tsv or baseline-d7.tsv missing (matrix in app/build/subtitle-charset/$label-matrix.tsv)"
+                continue
+            }
+            // Columns: id, kind, charset, hint, pass, detected[, scores]. The first four identify a row.
+            fun rowsOf(tsv: String) = tsv.lines().drop(1).filter { it.isNotBlank() }.map { it.split('\t') }
+            val d5Rows = rowsOf(d5)
+            val d7Rows = rowsOf(d7)
+            val currentRows = results.map { listOf(it.case.id, it.case.kind, it.case.charset, it.case.hint ?: "-") }.toSet()
+            if (d7Rows.map { it.take(4) }.toSet() != currentRows) problems += "$label: rows differ from baseline-d7.tsv"
+            if (!currentRows.containsAll(d5Rows.map { it.take(4) })) problems += "$label: a baseline-d5.tsv row is gone or changed"
+            val earlierPasses = (d5Rows + d7Rows).filter { it[1] != "short" && it[4] == "yes" }.map { it[0] }.toSet()
+            results.filter { it.case.id in earlierPasses && !it.pass }
+                .forEach { problems += "$label: ${it.case.id} regressed (now ${it.detected})" }
+            results.filter { (it.case.id in gateFlips || it.case.kind in gateKinds) && !it.pass }
+                .forEach { problems += "$label: ${it.case.id} must pass (gate; now ${it.detected})" }
+        }
+        if (problems.isNotEmpty()) fail(problems.joinToString("\n"))
     }
 }

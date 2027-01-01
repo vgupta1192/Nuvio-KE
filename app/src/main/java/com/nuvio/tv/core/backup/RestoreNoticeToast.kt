@@ -5,10 +5,12 @@ import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
 import com.nuvio.tv.R
-import com.nuvio.tv.core.server.withAppLocale
+import com.nuvio.tv.core.util.withAppLocale
+import com.nuvio.tv.data.local.MyPhotosStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import com.nuvio.tv.core.util.appDirectionParagraph
 
 /**
  * Spec 101 D47 (Arshad, escalation 1f1f2d0d): the restore's result as a long system toast at the first
@@ -21,7 +23,7 @@ object RestoreNoticeToast {
         CoroutineScope(Dispatchers.IO).launch {
             val notice = takeRestoreNotice(app.filesDir) ?: return@launch
             val text = notice.message(app.withAppLocale())
-            Handler(Looper.getMainLooper()).post { Toast.makeText(app, text, Toast.LENGTH_LONG).show() }
+            Handler(Looper.getMainLooper()).post { Toast.makeText(app, appDirectionParagraph(text), Toast.LENGTH_LONG).show() }
         }
     }
 
@@ -33,6 +35,13 @@ object RestoreNoticeToast {
             }
             if (photosSkipped > 0) {
                 append(' ').append(context.resources.getQuantityString(R.plurals.restore_notice_photos_skipped, photosSkipped, photosSkipped))
+            }
+            if (posterPhotosSkipped > 0) {
+                append(' ').append(
+                    context.resources.getQuantityString(
+                        R.plurals.restore_notice_poster_photos_skipped, posterPhotosSkipped, posterPhotosSkipped, MyPhotosStore.CAP
+                    )
+                )
             }
         }
         RestoreNotice.StoppedPartWay -> context.getString(R.string.restore_notice_stopped)

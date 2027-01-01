@@ -1,6 +1,7 @@
 package com.nuvio.tv.core.torrent
 
 import android.util.Log
+import com.nuvio.tv.core.util.appLanguageContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -108,7 +109,7 @@ class TorrentService @Inject constructor(
         var serverMayBeUp = false
         try {
             if (!torrentSettings.settings.first().p2pEnabled) {
-                throw TorrentException(appContext.getString(com.nuvio.tv.R.string.torrent_error_p2p_disabled))
+                throw TorrentException(appContext.appLanguageContext().getString(com.nuvio.tv.R.string.torrent_error_p2p_disabled))
             }
             val magnetLink = buildMagnetUri(infoHash, trackers)
             startMutex.withLock {
@@ -130,7 +131,7 @@ class TorrentService @Inject constructor(
                 // below and drops what TorrServer added (bounded by the HTTP timeouts).
                 withContext(NonCancellable) {
                     val added = api.addTorrent(magnetLink)
-                        ?: throw TorrentException(appContext.getString(com.nuvio.tv.R.string.torrent_error_add_failed))
+                        ?: throw TorrentException(appContext.appLanguageContext().getString(com.nuvio.tv.R.string.torrent_error_add_failed))
                     synchronized(lock) {
                         if (openSession != session) {
                             // Superseded or stopped while starting: drop our own torrent;
@@ -250,7 +251,7 @@ class TorrentService @Inject constructor(
     // tracker so neither can inject extra magnet parameters.
     private fun buildMagnetUri(infoHash: String, extraTrackers: List<String>): String {
         if (!INFO_HASH.matches(infoHash)) {
-            throw TorrentException(appContext.getString(com.nuvio.tv.R.string.torrent_error_invalid_info_hash))
+            throw TorrentException(appContext.appLanguageContext().getString(com.nuvio.tv.R.string.torrent_error_invalid_info_hash))
         }
         val trackers = (DEFAULT_TRACKERS + extraTrackers).distinct()
         val trackerParams = trackers.joinToString("") { "&tr=${URLEncoder.encode(it, "UTF-8")}" }

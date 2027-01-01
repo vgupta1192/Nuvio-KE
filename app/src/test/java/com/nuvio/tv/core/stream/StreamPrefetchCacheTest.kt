@@ -1,8 +1,10 @@
 package com.nuvio.tv.core.stream
 
 import com.nuvio.tv.core.network.NetworkResult
+import com.nuvio.tv.core.player.PrefetchedSelection
 import com.nuvio.tv.domain.model.AddonStreams
 import com.nuvio.tv.domain.repository.StreamRepository
+import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -20,6 +22,7 @@ import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.util.Collections
@@ -356,6 +359,84 @@ class StreamPrefetchCacheTest {
         withTimeout(WAIT_MS) { emissions.await() }
         assertNull(withTimeoutOrNull(GRACE_MS) { sawEmpty.await() })
         assertEquals(listOf(warmed), pools.toList())
+    }
+
+    @Test
+    fun `a refresh drops the pool prefetched before it (L15-02)`() = runBlocking {
+        val old = groups("old")
+        val fresh = groups("fresh")
+        val repo = FakeRepo { _, call -> flowOf(NetworkResult.Success(if (call == 0) old else fresh)) }
+        val winner = mockk<PrefetchedSelection>()
+        StreamPrefetchCache.prefetch(
+            repo, "movie", "refresh-a", null, null, source = "details_hero", rank = { winner }
+        )
+        // The pool is stored, not just ranked.
+        withTimeout(WAIT_MS) {
+            while (StreamPrefetchCache.selectionFor("movie", "refresh-a", null, null) == null) delay(5)
+        }
+
+        StreamPrefetchCache.drop("movie", "refresh-a", null, null)
+        val reopened = withTimeout(WAIT_MS) {
+            StreamPrefetchCache.streamsFor(repo, "movie", "refresh-a", null, null).toList()
+        }
+        assertEquals(NetworkResult.Success(fresh), reopened.last())
+    }
+
+    @Test
+    fun `invalidate can leave the running prefetch alone (L15-01)`() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val scraping = CompletableDeferred<Unit>()
+        val repo = FakeRepo { _, _ ->
+            flow {
+                scraping.complete(Unit)
+                gate.await()
+                emit(NetworkResult.Success(groups("loaded")))
+            }
+        }
+        val winner = mockk<PrefetchedSelection>()
+        StreamPrefetchCache.prefetch(
+            repo, "movie", "cold-a", null, null, source = "details_hero", rank = { winner }
+        )
+        withTimeout(WAIT_MS) { scraping.await() }
+        StreamPrefetchCache.invalidate(keepRunning = true)
+        gate.complete(Unit)
+        withTimeout(WAIT_MS) {
+            while (StreamPrefetchCache.selectionFor("movie", "cold-a", null, null) == null) delay(5)
+        }
+
+        StreamPrefetchCache.invalidate(keepRunning = true)
+        assertNull(StreamPrefetchCache.selectionFor("movie", "cold-a", null, null))
+    }
+
+    @Test
+    fun `a prefetch still running at a refresh or a source change keeps nothing (L15-01, L15-02)`() = runBlocking {
+        val repo = FakeRepo { _, call -> flowOf(NetworkResult.Success(groups(if (call == 0) "old" else "fresh"))) }
+        val refresh: () -> Unit = { StreamPrefetchCache.drop("movie", "stale-refresh", null, null) }
+        val sourceChange: () -> Unit = { StreamPrefetchCache.invalidate() }
+        for ((id, change) in listOf("stale-refresh" to refresh, "stale-sources" to sourceChange)) {
+            val returned = CompletableDeferred<Unit>()
+            StreamPrefetchCache.prefetch(
+                repo, "movie", id, null, null, source = "details_hero", republishOnDedup = true,
+                // Lands while the rank runs, which does not suspend: a cancel alone would not stop the store.
+                rank = { pool ->
+                    if (pool.isNotEmpty()) {
+                        change()
+                        returned.complete(Unit)
+                    }
+                    null
+                }
+            )
+            withTimeout(WAIT_MS) { returned.await() }
+            val reopened = withTimeout(WAIT_MS) {
+                StreamPrefetchCache.streamsFor(repo, "movie", id, null, null).toList()
+            }
+            // A join onto the ending job may still hand over its pool; the open after it may not.
+            val next = withTimeout(WAIT_MS) {
+                StreamPrefetchCache.streamsFor(repo, "movie", id, null, null).toList()
+            }
+            assertEquals(id, NetworkResult.Success(groups("fresh")), next.last())
+            assertTrue(reopened.last() is NetworkResult.Success)
+        }
     }
 
     @Test

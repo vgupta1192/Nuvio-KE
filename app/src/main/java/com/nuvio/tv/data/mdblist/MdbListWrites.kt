@@ -1,5 +1,6 @@
 package com.nuvio.tv.data.mdblist
 
+import android.util.Log
 import com.nuvio.tv.core.tracking.TrackingExternalIds
 import com.nuvio.tv.core.tracking.TrackingHistoryItem
 import com.nuvio.tv.core.tracking.TrackingHistoryWriter
@@ -11,10 +12,10 @@ import com.nuvio.tv.core.tracking.TrackingScrobbleAction
 import com.nuvio.tv.core.tracking.TrackingScrobbleEvent
 import com.nuvio.tv.core.tracking.TrackingScrobbler
 import java.time.Instant
+import kotlin.math.floor
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -105,36 +106,54 @@ internal fun TrackingMediaReference.toMdbListTarget(): MdbListTarget? {
 }
 
 /**
- * Plays to MDBList (`/scrobble/start|pause|stop`) for the active profile. A start replaces the session (no
+ * Plays to MDBList (`/scrobble/start|pause|stop`). A start replaces the session (no
  * stop/restart on seek). Leaving while paused sends a stop: the position may have moved since the pause (a seek while
  * paused sends nothing), and a stop under 80% saves it as the paused session. A pause or stop at 80% or more marks
- * the item watched there.
+ * the item watched there. Progress goes with two decimals (MDBList refuses more than 5 digits), rounded down so a play
+ * under 80% is never sent as 80. A refusal is logged with MDBList's reason (Spec 201 A1), then thrown.
  */
 class MdbListScrobbler(
     private val session: MdbListSession,
     private val configuration: MdbListApiConfiguration,
-    private val activeProfileId: StateFlow<Int>,
     private val numbering: MdbListNumbering,
-    private val nowEpochMs: () -> Long = System::currentTimeMillis
+    private val nowEpochMs: () -> Long = System::currentTimeMillis,
+    private val logRefused: (String) -> Unit = { Log.w(TAG, it) }
 ) : TrackingScrobbler {
     override val providerId = TrackingProviderId.MDBLIST
     override val stopsWhenLeftPaused = true
 
-    override suspend fun scrobble(action: TrackingScrobbleAction, event: TrackingScrobbleEvent) {
+    override suspend fun scrobble(profileId: Int, action: TrackingScrobbleAction, event: TrackingScrobbleEvent) {
         if (!event.progressPercent.isFinite()) return
-        val profileId = activeProfileId.value
         val numbered = numbering(profileId, event.media, nowEpochMs()) ?: return
         val target = numbered.reference.toMdbListTarget() ?: return
         val body = target.scrobbleBody {
-            put("progress", event.progressPercent.coerceIn(0.0, 100.0))
+            put("progress", floor(event.progressPercent.coerceIn(0.0, 100.0) * 100.0) / 100.0)
             put("app_name", MDBLIST_APP_LABEL)
             put("app_version", configuration.appVersion)
         }
-        session.call(
-            profileId,
-            MdbListRequest(MdbListHttpMethod.POST, "/scrobble/${action.wireValue}", jsonBody = body.toString())
-        )
+        try {
+            session.call(
+                profileId,
+                MdbListRequest(MdbListHttpMethod.POST, "/scrobble/${action.wireValue}", jsonBody = body.toString())
+            )
+        } catch (failure: MdbListException) {
+            // A refused key comes as signed out, with the answer as its cause.
+            (failure as? MdbListApiException ?: failure.cause as? MdbListApiException)?.let { refusal ->
+                // Cut last, so no part of a name is left at the end.
+                val reason = refusal.reason?.let { withoutWord(it, session.accountName(profileId)).take(MAX_REASON_CHARS) }
+                    ?: "no reason given"
+                logRefused("MDBList refused scrobble ${action.wireValue}: HTTP ${refusal.status}, $reason")
+            }
+            throw failure
+        }
         numbered.onSent()
+    }
+
+    private companion object {
+        const val TAG = "MdbListWrites"
+
+        /** Enough for a sentence. */
+        const val MAX_REASON_CHARS = 160
     }
 }
 

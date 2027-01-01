@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,7 +17,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -26,6 +30,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -42,17 +47,22 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
 import com.nuvio.tv.core.contentfilter.OwnTagSearchResult
+import com.nuvio.tv.domain.contentfilter.HiddenTitle
 import com.nuvio.tv.domain.contentfilter.OwnPack
 import com.nuvio.tv.domain.contentfilter.OwnTag
 import com.nuvio.tv.ui.components.marquee.MarqueeNameField
@@ -72,12 +82,22 @@ private val BUTTON_HEIGHT = 30.dp
 private val BUTTON_PADDING_H = 12.dp
 private const val GENRE_COLUMNS = 3
 
+// Sandbox spec-167-rating-trust stages c-list (`.cfc span.hid`) and c-empty (`.s167empty`, `.kbd`).
+private val HIDDEN_CHIP_FILL = Color(0x24FF8A80)
+private val HIDDEN_CHIP_TEXT = Color(0xFFFFCDC7)
+private val EMPTY_FILL = Color.White.copy(alpha = 0.04f)
+private val EMPTY_RADIUS = 14.dp
+private val EMPTY_PADDING_H = 18.dp
+private val EMPTY_PADDING_V = 16.dp
+private val HIDE_PILL_HEIGHT = 24.dp
+private val HIDE_PILL_ICON = 14.dp
+
 // A typed line may hold several comma-separated words; each is cut at FILTER_WORD_MAX when added.
 private const val ADD_LINE_MAX = 300
 
 /**
  * The frame of an editable pane (stages 3, 4, 4b): the pane's box, its [content] scrolled to
- * whatever holds focus, and [foot] pinned at its bottom. Left out of it returns to [backTo] (the list
+ * whatever holds focus ([scrolls] false: the content holds its own list), and [foot] pinned at its bottom. Left out of it returns to [backTo] (the list
  * row); Up / Down / Right past its edges stay in it. [onFocusChanged] reports whether focus is inside
  * (Back then returns to the row).
  */
@@ -86,9 +106,13 @@ internal fun EditablePane(
     backTo: FocusRequester,
     onFocusChanged: (Boolean) -> Unit,
     foot: @Composable () -> Unit,
+    scrolls: Boolean = true,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val shape = RoundedCornerShape(PANE_RADIUS)
+    // The rows sit at the pane's start side: Left reaches them, Right in RTL (Spec 192 D13).
+    val toRows = if (LocalLayoutDirection.current == LayoutDirection.Rtl) FocusDirection.Right else FocusDirection.Left
+    val away = if (toRows == FocusDirection.Left) FocusDirection.Right else FocusDirection.Left
     Column(
         modifier = Modifier
             .padding(start = PANE_START, top = BODY_TOP, end = PAGE_END, bottom = PANE_BOTTOM)
@@ -101,8 +125,8 @@ internal fun EditablePane(
                 // Only D-pad moves are held in; a programmatic request (Back, Create, Delete) reports Enter.
                 onExit = {
                     when (requestedFocusDirection) {
-                        FocusDirection.Left -> backTo.requestFocus()
-                        FocusDirection.Up, FocusDirection.Down, FocusDirection.Right -> cancelFocusChange()
+                        toRows -> backTo.requestFocus()
+                        FocusDirection.Up, FocusDirection.Down, away -> cancelFocusChange()
                         else -> Unit
                     }
                 }
@@ -114,7 +138,7 @@ internal fun EditablePane(
         // The content takes all the height the foot leaves (a weighted spacer beside it would halve
         // it: 117 F10, the preview picker showed only Off) and pins the foot at the bottom.
         Column(
-            modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+            modifier = Modifier.weight(1f).then(if (scrolls) Modifier.verticalScroll(rememberScrollState()) else Modifier),
             verticalArrangement = Arrangement.spacedBy(PANE_GAP),
             content = content
         )
@@ -171,6 +195,7 @@ internal fun PaneText(text: String, foot: Boolean = false) {
  * ends in "×" and OK removes it; true: outlined, "+ name", OK adds it. Then [trailing] (an add chip).
  * After an OK takes an entry away, focus goes to the chip now in its place, else the one before,
  * else [fallback]; so the host stays composed with [entries] empty (nothing shown but [trailing]).
+ * [hidden]: the hidden titles' red chips (Spec 167 M1 stage c-list).
  */
 @Composable
 internal fun <T> ActionChips(
@@ -180,7 +205,8 @@ internal fun <T> ActionChips(
     adds: Boolean,
     onClick: (T) -> Unit,
     fallback: FocusRequester?,
-    trailing: (@Composable () -> Unit)? = null
+    trailing: (@Composable () -> Unit)? = null,
+    hidden: Boolean = false
 ) {
     val requesters = remember { HashMap<Any, FocusRequester>() }
     // A new holder per OK, so a second OK at the same index restarts the effect.
@@ -201,6 +227,7 @@ internal fun <T> ActionChips(
                 text = if (adds) "+ ${label(entry)}" else label(entry),
                 removes = !adds,
                 outlined = adds,
+                hidden = hidden,
                 modifier = Modifier.focusRequester(requesters.getOrPut(key(entry)) { FocusRequester() }),
                 onClick = {
                     refocus = Refocus(index)
@@ -213,7 +240,14 @@ internal fun <T> ActionChips(
 }
 
 @Composable
-private fun FocusChip(text: String, removes: Boolean, outlined: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun FocusChip(
+    text: String,
+    removes: Boolean,
+    outlined: Boolean,
+    modifier: Modifier,
+    onClick: () -> Unit,
+    hidden: Boolean = false
+) {
     val marquee = NuvioTheme.marquee
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(CHIP_HEIGHT / 2)
@@ -225,6 +259,7 @@ private fun FocusChip(text: String, removes: Boolean, outlined: Boolean, modifie
                 when {
                     focused -> NuvioPrimitives.white
                     outlined -> Color.Transparent
+                    hidden -> HIDDEN_CHIP_FILL
                     else -> CHIP_FILL
                 }
             )
@@ -235,7 +270,12 @@ private fun FocusChip(text: String, removes: Boolean, outlined: Boolean, modifie
         verticalAlignment = Alignment.CenterVertically
     ) {
         val style = NuvioTheme.textStyles.caption
-        Text(text = text, style = style, color = if (focused) NuvioPrimitives.black else marquee.onImage2, maxLines = 1)
+        val ink = when {
+            focused -> NuvioPrimitives.black
+            hidden -> HIDDEN_CHIP_TEXT
+            else -> marquee.onImage2
+        }
+        Text(text = text, style = style, color = ink, maxLines = 1)
         if (removes) {
             Text(
                 text = "\u00D7",
@@ -364,6 +404,122 @@ internal fun MyWordsPane(
             fallback = entryFocus,
             trailing = { AddChip(stringResource(R.string.content_filters_add_word), onAdd, entryFocus) }
         )
+    }
+}
+
+/**
+ * Spec 167 C, M1 stages c-list and c-empty: the profile's hidden titles as red chips, each "Name (year)";
+ * OK on one hands it to [onUnhide] (written at once, outside the editor's Save). [onUnhide] null (a
+ * profile not saved yet, or its filters unreadable) shows the chips without the remove action. With
+ * none hidden: where to hide one.
+ */
+@Composable
+internal fun HiddenTitlesPane(
+    profileName: String,
+    titles: List<HiddenTitle>,
+    backTo: FocusRequester,
+    entryFocus: FocusRequester,
+    onFocusChanged: (Boolean) -> Unit,
+    onUnhide: ((HiddenTitle) -> Unit)?
+) {
+    // A chip leaves at once on OK (ActionChips refocuses two frames later; the store's emission comes
+    // later still). A write that fails keeps it out until the pane opens again; the stored list is unchanged.
+    val removed = remember { mutableStateListOf<List<String>>() }
+    val shown = titles.filterNot { it.keys in removed }
+    val empty = shown.isEmpty()
+    EditablePane(
+        backTo = backTo,
+        onFocusChanged = onFocusChanged,
+        foot = {
+            PaneText(
+                if (empty) stringResource(R.string.content_filters_hidden_empty_foot)
+                else stringResource(R.string.content_filters_hidden_foot, profileName),
+                foot = true
+            )
+        }
+    ) {
+        PaneTitle(stringResource(R.string.content_filters_hidden_titles))
+        if (empty) {
+            PaneText(stringResource(R.string.content_filters_hidden_empty_explainer, profileName))
+            HiddenTitlesEmpty(profileName, entryFocus)
+        } else {
+            PaneText(stringResource(R.string.content_filters_hidden_explainer, profileName))
+            GroupHeading(pluralStringResource(R.plurals.content_filters_title_count, shown.size, shown.size))
+        }
+        // Composed while empty too, so its refocus after the last OK lands on the empty card ([entryFocus]);
+        // last, so its empty row's gap falls below everything. A request on the group focuses its first chip.
+        Box(modifier = if (empty) Modifier else Modifier.focusRequester(entryFocus).focusGroup()) {
+            ActionChips(
+                entries = shown,
+                label = ::hiddenTitleLabel,
+                key = { it.keys },
+                adds = false,
+                onClick = { title ->
+                    onUnhide?.let { unhide ->
+                        removed += title.keys
+                        unhide(title)
+                    }
+                },
+                fallback = entryFocus,
+                hidden = true
+            )
+        }
+    }
+}
+
+/** A hidden title's chip text: "Cosmos Laundromat (2015)", the name alone without a year. */
+internal fun hiddenTitleLabel(title: HiddenTitle): String = title.year?.let { "${title.name} ($it)" } ?: title.name
+
+/** `.s167empty`: "Nothing hidden yet" and where to hide one, the Hide button drawn inline. Takes [entryFocus] (the pane has nothing else to focus). */
+@Composable
+private fun HiddenTitlesEmpty(profileName: String, entryFocus: FocusRequester) {
+    val marquee = NuvioTheme.marquee
+    val body = NuvioTheme.textStyles.panelBody
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp)
+            .clip(RoundedCornerShape(EMPTY_RADIUS))
+            .background(EMPTY_FILL)
+            .focusRequester(entryFocus)
+            .focusable()
+            .padding(horizontal = EMPTY_PADDING_H, vertical = EMPTY_PADDING_V),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.content_filters_hidden_none_title),
+            style = NuvioTheme.textStyles.meta.copy(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold),
+            color = NuvioPrimitives.white
+        )
+        FlowRow(
+            verticalArrangement = Arrangement.Center,
+            itemVerticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(text = stringResource(R.string.content_filters_hidden_none_before), style = body, color = marquee.onImage2)
+            Row(
+                modifier = Modifier
+                    .padding(horizontal = 4.dp)
+                    .height(HIDE_PILL_HEIGHT)
+                    .clip(RoundedCornerShape(HIDE_PILL_HEIGHT / 2))
+                    .background(marquee.glassFill)
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Filled.Block, contentDescription = null, tint = NuvioPrimitives.white, modifier = Modifier.size(HIDE_PILL_ICON))
+                Text(
+                    text = stringResource(R.string.detail_hide),
+                    style = NuvioTheme.textStyles.caption.copy(fontWeight = FontWeight.SemiBold),
+                    color = NuvioPrimitives.white,
+                    maxLines = 1
+                )
+            }
+            Text(
+                text = stringResource(R.string.content_filters_hidden_none_after, profileName),
+                style = body,
+                color = marquee.onImage2
+            )
+        }
     }
 }
 

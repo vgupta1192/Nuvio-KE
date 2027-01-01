@@ -3,6 +3,7 @@ package com.nuvio.tv.ui.screens.settings
 import android.graphics.Typeface
 import com.nuvio.tv.MainDispatcherRule
 import com.nuvio.tv.core.server.SubtitleFontServer
+import com.nuvio.tv.data.local.BuiltInSubtitleFont
 import com.nuvio.tv.data.local.TestPreferencesDataStore
 import com.nuvio.tv.data.local.UserSubtitleFont
 import com.nuvio.tv.data.local.UserSubtitleFontAddResult
@@ -202,6 +203,19 @@ class SubtitleFontsViewModelTest {
         vm.pick(null)
         idle()
         assertNull(chosenId())
+    }
+
+    @Test
+    fun `a built-in pick stores its id and libass family and closes the panel`() {
+        val vm = viewModel()
+        vm.openPanel()
+        idle()
+        vm.pickBuiltIn(BuiltInSubtitleFont.DM_SANS)
+        idle()
+        assertFalse(vm.panelOpen.value)
+        val style = runBlocking { settings.playerSettings.first().subtitleStyle }
+        assertEquals("builtin-dm-sans", style.fontId)
+        assertEquals("DM Sans 9pt", style.fontName)
     }
 
     @Test

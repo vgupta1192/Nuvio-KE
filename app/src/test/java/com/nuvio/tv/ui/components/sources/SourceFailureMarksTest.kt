@@ -7,9 +7,9 @@ import com.nuvio.tv.core.stream.FailureCause
 import com.nuvio.tv.core.stream.FailureMark
 import com.nuvio.tv.core.stream.FailureReason
 import com.nuvio.tv.core.stream.RecentFailures
+import com.nuvio.tv.core.util.RealUiStrings
+import com.nuvio.tv.core.util.UiStrings
 import com.nuvio.tv.domain.model.Stream
-import com.nuvio.tv.ui.screens.player.FailureStrings
-import com.nuvio.tv.ui.screens.player.RealFailureStrings
 import kotlin.time.Clock
 import kotlin.time.Instant
 import org.junit.Assert.assertEquals
@@ -19,7 +19,7 @@ import org.junit.Test
 /** Spec 75 S6 (mockup stages 9-10): a Sources row's failure mark, its reason and age. */
 class SourceFailureMarksTest {
 
-    private val s: FailureStrings = RealFailureStrings
+    private val s: UiStrings = RealUiStrings
 
     private class MemoryStorage(var value: String? = null) : FailedReleaseStorage {
         override fun load(): String? = value

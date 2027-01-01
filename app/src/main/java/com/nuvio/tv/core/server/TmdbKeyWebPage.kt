@@ -3,6 +3,7 @@ package com.nuvio.tv.core.server
 import android.content.Context
 import com.nuvio.tv.R
 import com.nuvio.tv.core.tmdb.TMDB_KEY_LENGTH
+import com.nuvio.tv.core.util.withAppLocale
 
 /**
  * The phone page of [TmdbKeyServer] (sandbox `spec-52-public-build-ui` stage t1-phone; the Spec 44
@@ -27,13 +28,14 @@ object TmdbKeyWebPage {
         }
         return """
 <!DOCTYPE html>
-<html>
+<html ${context.htmlLangDir()}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title></title>
 <style>
+${RTL_INPUT_CSS}
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
   [hidden] { display: none !important; }
   html, body { background: #000; color: #fff; min-height: 100%; }
@@ -72,14 +74,14 @@ object TmdbKeyWebPage {
   <section id="enter">
     <div id="intro">
       <h1 data-t="title"></h1>
-      <p class="sub"><span id="introBefore"></span><b id="introPath"></b><span id="introAfter"></span></p>
+      <p class="sub"><span id="introBefore"></span><b id="introPath" dir="ltr"></b><span id="introAfter"></span></p>
     </div>
     <div id="rejected" hidden>
       <div class="res bad"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 15h2v2h-2zm0-8h2v6h-2zm.99-5C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z"/></svg></div>
       <h1 class="c" data-t="rejectedTitle"></h1>
       <p class="sub c" data-t="rejectedBody"></p>
     </div>
-    <input id="key" class="fld" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="send">
+    <input id="key" dir="ltr" class="fld" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="send">
     <a id="site" class="lnk" href="$TMDB_API_SETTINGS_URL" target="_blank" rel="noopener noreferrer"><span data-t="site"></span> &#8599;</a>
     <div class="actions">
       <div id="conn" class="conn"><i></i><span data-t="connected"></span></div>

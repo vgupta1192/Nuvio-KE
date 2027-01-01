@@ -4,23 +4,36 @@ import com.nuvio.tv.core.player.SubtitleSyncCue
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
-/** Conservative constant-delay matcher for sparse embedded subtitle timelines. */
+/**
+ * Conservative constant-delay matcher for sparse embedded subtitle timelines.
+ *
+ * The gates are strict because nothing checks the result afterwards: dialogue starts every few seconds, so a
+ * short reference fits many wrong offsets. Measured on 110 public subtitles of 6 films (216/L5-01): 8 cues over
+ * 30 s with score 0.68 and margin 0.08 shifted subtitles that were in time (35% of the applied shifts were wrong)
+ * and accepted 28% of another film's; these gates accept 0.03% of another film's.
+ */
 internal object AutoSyncSampledReferenceAligner {
     private const val MAX_OFFSET_MS = 180_000L
     private const val HISTOGRAM_BIN_MS = 250L
     private const val MATCH_TOLERANCE_MS = 1_250L
     private const val DISTINCT_OFFSET_MS = 3_000L
-    private const val MIN_MATCHED_CUES = 8
-    private const val MIN_COVERAGE = 0.68
-    private const val MIN_MARGIN = 0.08
+    private const val MIN_REFERENCE_CUES = 40
+    private const val MIN_REFERENCE_SPAN_MS = 300_000L
+    private const val MIN_COVERAGE = 0.85
+    private const val MIN_MARGIN = 0.15
     private const val REQUIRED_SEGMENTS = 3
     private const val MAX_HISTOGRAM_CANDIDATES = 12
+
+    /** Whether [reference] covers enough dialogue to tell one offset from another. */
+    fun isUsableReference(reference: List<SubtitleSyncCue>): Boolean =
+        reference.size >= MIN_REFERENCE_CUES &&
+            reference.maxOf { it.startTimeMs } - reference.minOf { it.startTimeMs } >= MIN_REFERENCE_SPAN_MS
 
     fun findDelay(
         reference: List<SubtitleSyncCue>,
         target: List<SubtitleSyncCue>,
     ): AutoSyncDelayOnlyAlignment? {
-        if (reference.size < MIN_MATCHED_CUES || target.size < MIN_MATCHED_CUES) return null
+        if (!isUsableReference(reference)) return null
         val referenceStarts = reference.map { it.startTimeMs }.sorted()
         val targetStarts = target.map { it.startTimeMs }.sorted()
         val histogram = HashMap<Long, Int>()
@@ -56,11 +69,7 @@ internal object AutoSyncSampledReferenceAligner {
         }
         val margin = best.score - (second?.score ?: 0.0)
 
-        if (best.matches < MIN_MATCHED_CUES || best.score < MIN_COVERAGE ||
-            best.segments < REQUIRED_SEGMENTS || margin < MIN_MARGIN
-        ) {
-            return null
-        }
+        if (best.score < MIN_COVERAGE || best.segments < REQUIRED_SEGMENTS || margin < MIN_MARGIN) return null
 
         return AutoSyncDelayOnlyAlignment(
             offsetMs = best.offsetMs.toDouble(),
@@ -76,7 +85,7 @@ internal object AutoSyncSampledReferenceAligner {
         target: List<Long>,
     ): Candidate {
         val initialMatches = match(seedOffsetMs, reference, target)
-        if (initialMatches.isEmpty()) return Candidate(seedOffsetMs, 0, 0.0, 0)
+        if (initialMatches.isEmpty()) return Candidate(seedOffsetMs, 0.0, 0)
         val refinedOffset = initialMatches
             .map { it.referenceMs - it.targetMs }
             .sorted()
@@ -89,7 +98,7 @@ internal object AutoSyncSampledReferenceAligner {
             .map { ((it.referenceMs - first) * 3L / (span + 1L)).toInt().coerceIn(0, 2) }
             .distinct()
             .size
-        return Candidate(refinedOffset, matches.size, score, segments)
+        return Candidate(refinedOffset, score, segments)
     }
 
     private fun match(
@@ -135,7 +144,6 @@ internal object AutoSyncSampledReferenceAligner {
 
     private data class Candidate(
         val offsetMs: Long,
-        val matches: Int,
         val score: Double,
         val segments: Int,
     )

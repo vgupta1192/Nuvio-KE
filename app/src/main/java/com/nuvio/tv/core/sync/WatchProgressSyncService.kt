@@ -4,12 +4,12 @@ import android.util.Log
 import com.nuvio.tv.BuildConfig
 import com.nuvio.tv.core.auth.AuthManager
 import com.nuvio.tv.core.auth.withJwtRefreshRetry
+import com.nuvio.tv.core.logging.forLog
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.data.local.WatchProgressPreferences
 import com.nuvio.tv.data.remote.supabase.SupabaseWatchProgress
 import com.nuvio.tv.data.remote.supabase.SupabaseWatchProgressEvent
 import com.nuvio.tv.domain.model.WatchProgress
-import com.nuvio.tv.domain.model.watchProgressKey
 import io.github.jan.supabase.postgrest.Postgrest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -29,11 +29,17 @@ private const val WATCH_PROGRESS_DELTA_PAGE_SIZE = 900
 private const val WATCH_PROGRESS_EVENT_UPSERT = "upsert"
 private const val WATCH_PROGRESS_EVENT_DELETE = "delete"
 
+private const val PROGRESS_CAP_STEP = 100
+
+/** A full reply. [cutOffAt] = its oldest row's time when older ones may have been left out, else null. */
+private data class ProgressSnapshot(val entries: Map<String, WatchProgress>, val cutOffAt: Long?)
+
 data class WatchProgressRemoteSyncResult(
     val upsertedEntries: Int,
     val deletedEntries: Int,
     val usedSnapshot: Boolean,
-    val preservedLocalItems: Boolean
+    /** False when a snapshot was empty or may have been cut off: it proves nothing about rows it lacks. */
+    val complete: Boolean = true
 )
 
 @Singleton
@@ -45,14 +51,12 @@ class WatchProgressSyncService @Inject constructor(
     private val syncClientIdentity: SyncClientIdentity,
     private val pushHealth: SyncPushHealth
 ) {
-    private val deltaSyncMutex = Mutex()
-    private val watermarkGate = PushWatermarkGate()
-
-    /** A progress push for [profileId] was skipped (e.g. during a remote apply): see [PushWatermarkGate]. */
-    fun markPushSkipped(profileId: Int) = watermarkGate.markUnconfirmed(profileId)
-
-    /** False until a full push or a clean snapshot merge confirmed [profileId] in this process. */
-    fun isPushConfirmed(profileId: Int): Boolean = watermarkGate.isConfirmed(profileId)
+    /**
+     * Held by a pull (fetch, merge, send) and by every push and delete. A push finishing between a snapshot's fetch
+     * and its merge would take the row off the unsent list while the fetched reply lacks it, and the merge would
+     * delete it (Spec 201 D8). Local saves never wait for it.
+     */
+    private val syncMutex = Mutex()
 
     private suspend fun fetchDeltaCursor(profileId: Int): Long {
         Log.d(TAG, "fetchDeltaCursor: requesting cursor for profile $profileId")
@@ -84,22 +88,24 @@ class WatchProgressSyncService @Inject constructor(
         }
     }
 
-    suspend fun deleteFromRemote(
-        keys: Collection<String>,
+    /**
+     * Sends the queued deletes of [keys], right after a removal. One played again meanwhile is off the queue, and one
+     * that cannot be sent stays on it for the next pull.
+     */
+    suspend fun sendDeletesToRemote(
+        keys: Set<String>,
         profileId: Int = profileManager.activeProfileId.value
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
-            val distinctKeys = keys
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .distinct()
-            if (distinctKeys.isEmpty()) {
-                return@withContext Result.success(Unit)
-            }
+        syncMutex.withLock { sendDeletesLocked(keys, profileId) }.recorded(profileId)
+    }
 
+    /** Sends the queued deletes of [keys] (null = all) and returns how many. A failure leaves them queued. */
+    private suspend fun sendDeletesLocked(keys: Set<String>?, profileId: Int): Result<Int> = try {
+        val deletes = watchProgressPreferences.pendingDeletes(keys, profileId)
+        if (deletes.isNotEmpty()) {
             val params = buildJsonObject {
                 put("p_keys", buildJsonArray {
-                    distinctKeys.forEach { add(it) }
+                    deletes.keys.forEach { add(it) }
                 })
                 put("p_profile_id", profileId)
                 putSyncOriginClientId(syncClientIdentity)
@@ -107,57 +113,53 @@ class WatchProgressSyncService @Inject constructor(
             authManager.withJwtRefreshRetry {
                 postgrest.rpc("sync_delete_watch_progress", params)
             }
-            Log.d(TAG, "Deleted ${distinctKeys.size} watch progress entries from remote for profile $profileId")
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to delete watch progress from remote", e)
-            Result.failure(e)
+            Log.d(TAG, "Deleted ${deletes.size} watch progress entries from remote for profile $profileId")
+            watchProgressPreferences.settleDeletes(deletes, profileId)
         }
-    }.also { pushHealth.record(SyncDomain.WATCH_PROGRESS, profileId, it) }
+        Result.success(deletes.size)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to delete watch progress from remote", e.forLog())
+        Result.failure(e)
+    }
 
     /**
-     * Push all local watch progress (canonicalized, placeholder entries dropped)
-     * to Supabase via RPC, then stamp the profile's deletion-protection watermark
-     * ([pushFullSnapshot]).
+     * Sends the entries of [keys] the server has not got yet, right after a local change. Only those: an older unsent
+     * entry waits for a pull, which first shows whether another device played the title since.
      *
      * @param profileId The profile to push data for. Captured at call-site to
      *   prevent race conditions when the active profile changes mid-operation.
      */
-    suspend fun pushToRemote(
+    suspend fun pushUnsentToRemote(
+        keys: Set<String>,
         profileId: Int = profileManager.activeProfileId.value
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
-            pushFullSnapshot(
-                profileId = profileId,
-                gate = watermarkGate,
-                readLocal = { watchProgressPreferences.getAllRawEntries(profileId) },
-                push = { rawEntries -> pushRawEntries(rawEntries, profileId) },
-                persistWatermark = { watchProgressPreferences.setLastSuccessfulPushMs(it, profileId) }
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to push watch progress to remote", e)
-            Result.failure(e)
-        }
-    }.also { pushHealth.record(SyncDomain.WATCH_PROGRESS, profileId, it) }
+        syncMutex.withLock { sendUnsentLocked(keys, profileId) }.recorded(profileId)
+    }
 
-    private suspend fun pushRawEntries(
-        rawEntries: Map<String, WatchProgress>,
-        profileId: Int
-    ): Result<Unit> {
-        val entries = canonicalizeForRemote(rawEntries).filterValues { progress ->
-            !(progress.position <= 1L && progress.duration <= 1L && progress.duration > 0L)
-        }
-        Log.d(TAG, "pushToRemote: ${rawEntries.size} local entries, ${entries.size} canonical entries to push for profile $profileId")
-        if (BuildConfig.DEBUG) {
-            entries.forEach { (key, progress) ->
-                Log.d(TAG, "  push entry: key=$key contentId=${progress.contentId} type=${progress.contentType} pos=${progress.position} dur=${progress.duration} lastWatched=${progress.lastWatched}")
-            }
-        }
+    /** Records this send right after a local change. One that found nothing to send says nothing about what waits. */
+    private fun Result<Int>.recorded(profileId: Int): Result<Unit> {
+        if (getOrNull() != 0) pushHealth.record(SyncDomain.WATCH_PROGRESS, profileId, this)
+        return map { }
+    }
 
+    /** Sends the unsent entries of [keys] (null = all) and returns how many. A failure leaves them listed for the next pull. */
+    private suspend fun sendUnsentLocked(keys: Set<String>?, profileId: Int): Result<Int> = try {
+        val entries = watchProgressPreferences.unsentEntries(keys, profileId)
+        if (entries.isNotEmpty()) {
+            sendEntries(entries, profileId)
+            watchProgressPreferences.markSent(entries, profileId)
+        }
+        Result.success(entries.size)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to push watch progress to remote", e.forLog())
+        Result.failure(e)
+    }
+
+    private suspend fun sendEntries(entries: Map<String, WatchProgress>, profileId: Int) {
         val params = buildJsonObject {
             put("p_entries", buildJsonArray {
                 entries.forEach { (key, progress) ->
@@ -180,63 +182,7 @@ class WatchProgressSyncService @Inject constructor(
         authManager.withJwtRefreshRetry {
             postgrest.rpc("sync_push_watch_progress", params)
         }
-
         Log.d(TAG, "Pushed ${entries.size} watch progress entries to remote for profile $profileId")
-        return Result.success(Unit)
-    }
-
-    
-    /**
-     * Push a single watch progress entry to Supabase via RPC; on success it advances the
-     * profile's watermark while the profile is confirmed ([PushWatermarkGate]).
-     *
-     * @param profileId The profile to push data for. Captured at call-site to
-     *   prevent race conditions when the active profile changes mid-operation.
-     */
-    suspend fun pushSingleToRemote(
-        key: String,
-        progress: WatchProgress,
-        profileId: Int = profileManager.activeProfileId.value
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
-            pushIncremental(
-                profileId = profileId,
-                gate = watermarkGate,
-                push = { sendSingle(key, progress, profileId) },
-                persistWatermark = { watchProgressPreferences.setLastSuccessfulPushMs(it, profileId) }
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to push single watch progress to remote", e)
-            Result.failure(e)
-        }
-    }.also { pushHealth.record(SyncDomain.WATCH_PROGRESS, profileId, it) }
-
-    private suspend fun sendSingle(key: String, progress: WatchProgress, profileId: Int): Result<Unit> {
-        val params = buildJsonObject {
-            put("p_entries", buildJsonArray {
-                addJsonObject {
-                    put("content_id", progress.contentId)
-                    put("content_type", progress.contentType)
-                    put("video_id", progress.videoId)
-                    progress.season?.let { put("season", it) }
-                    progress.episode?.let { put("episode", it) }
-                    put("position", progress.position)
-                    put("duration", progress.duration)
-                    put("last_watched", progress.lastWatched)
-                    put("progress_key", key)
-                }
-            })
-            put("p_profile_id", profileId)
-            putSyncOriginClientId(syncClientIdentity)
-        }
-        authManager.withJwtRefreshRetry {
-            postgrest.rpc("sync_push_watch_progress", params)
-        }
-
-        Log.d(TAG, "Pushed single watch progress entry to remote for profile $profileId (key=$key)")
-        return Result.success(Unit)
     }
 
     /**
@@ -244,31 +190,23 @@ class WatchProgressSyncService @Inject constructor(
      * Uses get_sync_owner() server-side to fetch the correct user's data,
      * bypassing RLS (which would block linked devices from reading owner data).
      * Caller is responsible for merging into local.
+     * The server's docs name a cap on the reply (200 rows, newest first), so a row count that is a round hundred may
+     * mean older rows were left out ([ProgressSnapshot.cutOffAt]).
      *
      * @param profileId The profile to pull data for. Captured at call-site to
      *   prevent race conditions when the active profile changes mid-operation.
      */
-    suspend fun pullFromRemote(
-        profileId: Int = profileManager.activeProfileId.value,
-        sinceLastWatched: Long? = null,
-        limit: Int? = null
-    ): Result<List<Pair<String, WatchProgress>>> = withContext(Dispatchers.IO) {
+    private suspend fun pullFromRemote(profileId: Int): Result<ProgressSnapshot> = withContext(Dispatchers.IO) {
         try {
             val params = buildJsonObject {
                 put("p_profile_id", profileId)
-                if (sinceLastWatched != null) {
-                    put("p_since_last_watched", sinceLastWatched)
-                }
-                if (limit != null) {
-                    put("p_limit", limit)
-                }
             }
             val response = authManager.withJwtRefreshRetry {
                 postgrest.rpc("sync_pull_watch_progress", params)
             }
             val remote = response.decodeList<SupabaseWatchProgress>()
 
-            Log.d(TAG, "pullFromRemote: fetched ${remote.size} entries from Supabase via RPC for profile $profileId sinceLastWatched=$sinceLastWatched")
+            Log.d(TAG, "pullFromRemote: fetched ${remote.size} entries from Supabase via RPC for profile $profileId")
             if (BuildConfig.DEBUG) {
                 remote.forEach { entry ->
                     Log.d(TAG, "  pull entry: key=${entry.progressKey} contentId=${entry.contentId} type=${entry.contentType} pos=${entry.position} dur=${entry.duration} lastWatched=${entry.lastWatched}")
@@ -301,53 +239,75 @@ class WatchProgressSyncService @Inject constructor(
 
             val normalized = normalizePulledEntries(pulled)
             Log.d(TAG, "pullFromRemote: normalized ${pulled.size} -> ${normalized.size} entries")
-            Result.success(normalized)
+            val cutOffAt = if (remote.size % PROGRESS_CAP_STEP == 0) remote.minOfOrNull { it.lastWatched } else null
+            Result.success(ProgressSnapshot(normalized.toMap(), cutOffAt))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to pull watch progress from remote", e)
+            Log.e(TAG, "Failed to pull watch progress from remote", e.forLog())
             Result.failure(e)
         }
     }
 
+    /** Applies the server's changes since the last pull, then sends what it has not got yet. */
     suspend fun syncDeltaFromRemote(
         profileId: Int = profileManager.activeProfileId.value
     ): Result<WatchProgressRemoteSyncResult> = withContext(Dispatchers.IO) {
-        deltaSyncMutex.withLock {
-            syncDeltaFromRemoteLocked(profileId)
+        syncMutex.withLock {
+            pullAndSendLocked(profileId) { syncDeltaFromRemoteLocked(profileId) }
         }
     }
 
+    /** As [syncDeltaFromRemote], from the server's full reply. */
     suspend fun syncSnapshotFromRemote(
         profileId: Int = profileManager.activeProfileId.value
     ): Result<WatchProgressRemoteSyncResult> = withContext(Dispatchers.IO) {
-        deltaSyncMutex.withLock {
-            try {
-                // Read before any remote fetch: see readPushWatermark.
-                val pushWatermarkMs = readPushWatermark(profileId)
-                val cursorBeforeSnapshot = try {
-                    fetchDeltaCursor(profileId)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "syncSnapshotFromRemote: delta cursor unavailable, applying snapshot without initialized cursor for profile $profileId", e)
-                    null
-                }
-                val result = pullSnapshotFromRemote(
-                    profileId,
-                    resetDeltaState = cursorBeforeSnapshot == null,
-                    pushWatermarkMs = pushWatermarkMs
-                )
-                if (cursorBeforeSnapshot != null) {
-                    watchProgressPreferences.setDeltaState(cursorBeforeSnapshot, initialized = true, profileId = profileId)
-                }
-                Result.success(result)
+        syncMutex.withLock {
+            pullAndSendLocked(profileId) { syncSnapshotFromRemoteLocked(profileId) }
+        }
+    }
+
+    /**
+     * Runs [pull], then sends all queued deletes and unsent entries. In that order: an old removal must not erase, nor
+     * an old play overwrite, what another device did since, and the pull drops those from the lists.
+     */
+    private suspend fun pullAndSendLocked(
+        profileId: Int,
+        pull: suspend () -> Result<WatchProgressRemoteSyncResult>
+    ): Result<WatchProgressRemoteSyncResult> {
+        // Read before the pull: one stored while it runs has not met the replies already fetched.
+        val titleRemovals = watchProgressPreferences.titleRemovals(profileId)
+        val result = pull()
+        result.onSuccess { pulled ->
+            // An incomplete snapshot cannot show what was used elsewhere since a removal, so those wait.
+            val deletes = if (pulled.complete) {
+                watchProgressPreferences.settleDeletes(titleRemovals, profileId)
+                sendDeletesLocked(keys = null, profileId)
+            } else {
+                null
+            }
+            val unsent = sendUnsentLocked(keys = null, profileId)
+            pushHealth.record(SyncDomain.WATCH_PROGRESS, profileId, deletes?.takeIf { it.isFailure } ?: unsent)
+        }
+        return result
+    }
+
+    private suspend fun syncSnapshotFromRemoteLocked(profileId: Int): Result<WatchProgressRemoteSyncResult> {
+        return try {
+            val cursorBeforeSnapshot = try {
+                fetchDeltaCursor(profileId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to pull watch progress snapshot from remote", e)
-                Result.failure(e)
+                Log.w(TAG, "syncSnapshotFromRemote: delta cursor unavailable, applying snapshot without initialized cursor for profile $profileId", e.forLog())
+                null
             }
+            Result.success(pullSnapshotFromRemote(profileId, cursorBeforeSnapshot))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to pull watch progress snapshot from remote", e.forLog())
+            Result.failure(e)
         }
     }
 
@@ -355,13 +315,12 @@ class WatchProgressSyncService @Inject constructor(
         profileId: Int
     ): Result<WatchProgressRemoteSyncResult> {
         return try {
-            val pushWatermarkMs = readPushWatermark(profileId)
             val deltaInitialized = watchProgressPreferences.isDeltaInitialized(profileId)
             val deltaCursor = watchProgressPreferences.getDeltaCursor(profileId)
             val localCount = watchProgressPreferences.getAllRawEntries(profileId).size
             Log.d(
                 TAG,
-                "syncDeltaFromRemote: start profile=$profileId localCount=$localCount deltaInitialized=$deltaInitialized cursor=$deltaCursor lastPush=$pushWatermarkMs"
+                "syncDeltaFromRemote: start profile=$profileId localCount=$localCount deltaInitialized=$deltaInitialized cursor=$deltaCursor"
             )
             if (!deltaInitialized) {
                 Log.d(TAG, "syncDeltaFromRemote: delta not initialized, taking one watch progress snapshot for profile $profileId")
@@ -370,29 +329,15 @@ class WatchProgressSyncService @Inject constructor(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "syncDeltaFromRemote: delta cursor unavailable, falling back to snapshot for profile $profileId", e)
-                    val fallbackResult = pullSnapshotFromRemote(profileId, resetDeltaState = true, pushWatermarkMs = pushWatermarkMs)
-                    return Result.success(fallbackResult)
+                    Log.w(TAG, "syncDeltaFromRemote: delta cursor unavailable, falling back to snapshot for profile $profileId", e.forLog())
+                    return Result.success(pullSnapshotFromRemote(profileId, cursorBeforeSnapshot = null))
                 }
-                val remoteEntries = pullFromRemote(profileId).getOrElse { throw it }
-                val hadUnsyncedProgress = mergeSnapshot(remoteEntries, pushWatermarkMs, profileId)
-                watchProgressPreferences.setDeltaState(cursorBeforeSnapshot, initialized = true, profileId = profileId)
-                val finalLocalCount = watchProgressPreferences.getAllRawEntries(profileId).size
-                Log.d(TAG, "syncDeltaFromRemote: initialized cursor $cursorBeforeSnapshot with ${remoteEntries.size} snapshot entries for profile $profileId finalLocalCount=$finalLocalCount preservedLocal=$hadUnsyncedProgress")
-                return Result.success(
-                    WatchProgressRemoteSyncResult(
-                        upsertedEntries = remoteEntries.size,
-                        deletedEntries = 0,
-                        usedSnapshot = true,
-                        preservedLocalItems = hadUnsyncedProgress
-                    )
-                )
+                return Result.success(pullSnapshotFromRemote(profileId, cursorBeforeSnapshot))
             }
 
             var cursor = deltaCursor
             var totalUpserts = 0
             var totalDeletes = 0
-            var preservedLocalItems = false
             var page = 1
 
             while (true) {
@@ -402,9 +347,8 @@ class WatchProgressSyncService @Inject constructor(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "syncDeltaFromRemote: delta pull unavailable, falling back to snapshot for profile $profileId", e)
-                    val fallbackResult = pullSnapshotFromRemote(profileId, resetDeltaState = true, pushWatermarkMs = pushWatermarkMs)
-                    return Result.success(fallbackResult)
+                    Log.w(TAG, "syncDeltaFromRemote: delta pull unavailable, falling back to snapshot for profile $profileId", e.forLog())
+                    return Result.success(pullSnapshotFromRemote(profileId, cursorBeforeSnapshot = null))
                 }
                 if (events.isEmpty()) {
                     Log.d(TAG, "syncDeltaFromRemote: no watch progress delta events for profile $profileId at cursor $cursor")
@@ -412,7 +356,8 @@ class WatchProgressSyncService @Inject constructor(
                 }
 
                 val pageChanges = linkedMapOf<String, WatchProgress?>()
-                events.forEach { event ->
+                val uploadedAt = hashMapOf<String, Long>()
+                events.sortedBy { it.eventId }.forEach { event ->
                     if (event.operation.equals(WATCH_PROGRESS_EVENT_DELETE, ignoreCase = true)) {
                         pageChanges[event.progressKey] = null
                     } else if (event.operation.equals(WATCH_PROGRESS_EVENT_UPSERT, ignoreCase = true)) {
@@ -421,7 +366,10 @@ class WatchProgressSyncService @Inject constructor(
                         // key (contentId_s1e5), which would resurrect series entries that were
                         // explicitly deleted remotely. Only apply normalization on full snapshots.
                         val progress = event.toWatchProgress()
-                        if (progress != null) pageChanges[event.progressKey] = progress
+                        if (progress != null) {
+                            pageChanges[event.progressKey] = progress
+                            uploadedAt[event.progressKey] = maxOf(uploadedAt[event.progressKey] ?: 0L, progress.lastWatched)
+                        }
                     }
                 }
 
@@ -429,13 +377,12 @@ class WatchProgressSyncService @Inject constructor(
                     progress?.let { key to it }
                 }.toMap()
                 val deletes = pageChanges.filterValues { it == null }.keys
-                val pagePreservedLocal = watchProgressPreferences.applyRemoteChanges(
+                watchProgressPreferences.applyRemoteChanges(
                     upserts = upserts,
                     deletes = deletes,
-                    lastSuccessfulPushMs = pushWatermarkMs,
+                    uploadedAt = uploadedAt,
                     profileId = profileId
                 )
-                preservedLocalItems = preservedLocalItems || pagePreservedLocal
                 cursor = maxOf(cursor, events.maxOf { it.eventId })
                 watchProgressPreferences.setDeltaState(cursor, initialized = true, profileId = profileId)
                 totalUpserts += upserts.size
@@ -447,93 +394,43 @@ class WatchProgressSyncService @Inject constructor(
             }
 
             val finalLocalCount = watchProgressPreferences.getAllRawEntries(profileId).size
-            Log.d(TAG, "syncDeltaFromRemote: finished profile=$profileId appliedUpserts=$totalUpserts appliedDeletes=$totalDeletes cursor=$cursor finalLocalCount=$finalLocalCount preservedLocal=$preservedLocalItems")
+            Log.d(TAG, "syncDeltaFromRemote: finished profile=$profileId appliedUpserts=$totalUpserts appliedDeletes=$totalDeletes cursor=$cursor finalLocalCount=$finalLocalCount")
             Result.success(
                 WatchProgressRemoteSyncResult(
                     upsertedEntries = totalUpserts,
                     deletedEntries = totalDeletes,
-                    usedSnapshot = false,
-                    preservedLocalItems = preservedLocalItems
+                    usedSnapshot = false
                 )
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to pull watch progress delta from remote", e)
+            Log.e(TAG, "Failed to pull watch progress delta from remote", e.forLog())
             Result.failure(e)
         }
     }
 
     /**
-     * The profile's persisted push watermark, read once per sync BEFORE the remote fetch:
-     * a full push completing mid-pull then cannot raise the threshold above entries the
-     * already-fetched remote snapshot predates (lower is always the safe direction).
+     * Pulls and merges the full reply. [cursorBeforeSnapshot] (read before the fetch, null = unavailable) becomes the
+     * delta cursor. An ignored empty reply or a cut-off one keeps the old cursor, so the delete events behind it are
+     * still read.
      */
-    private suspend fun readPushWatermark(profileId: Int): Long =
-        watchProgressPreferences.getLastSuccessfulPushMs(profileId)
-
-    /** Snapshot merge; returns whether local-only entries were preserved ([confirmIfNothingPreserved]). */
-    private suspend fun mergeSnapshot(
-        remoteEntries: List<Pair<String, WatchProgress>>,
-        pushWatermarkMs: Long,
-        profileId: Int
-    ): Boolean = confirmIfNothingPreserved(profileId, watermarkGate, remoteIsEmpty = remoteEntries.isEmpty()) {
-        watchProgressPreferences.mergeRemoteEntries(
-            remoteEntries.toMap(),
-            lastSuccessfulPushMs = pushWatermarkMs,
-            profileId = profileId
-        )
-    }
-
     private suspend fun pullSnapshotFromRemote(
         profileId: Int,
-        resetDeltaState: Boolean,
-        pushWatermarkMs: Long
+        cursorBeforeSnapshot: Long?
     ): WatchProgressRemoteSyncResult {
-        val remoteEntries = pullFromRemote(profileId).getOrElse { throw it }
-        val hadUnsyncedProgress = mergeSnapshot(remoteEntries, pushWatermarkMs, profileId)
-        if (resetDeltaState) {
-            watchProgressPreferences.setDeltaState(0L, initialized = false, profileId = profileId)
+        val (remoteEntries, cutOffAt) = pullFromRemote(profileId).getOrElse { throw it }
+        val applied = watchProgressPreferences.mergeRemoteEntries(remoteEntries, cutOffAt, profileId)
+        if ((applied && cutOffAt == null) || !watchProgressPreferences.isDeltaInitialized(profileId)) {
+            watchProgressPreferences.setDeltaState(cursorBeforeSnapshot ?: 0L, initialized = cursorBeforeSnapshot != null, profileId = profileId)
         }
-        val finalLocalCount = watchProgressPreferences.getAllRawEntries(profileId).size
-        Log.d(TAG, "pullSnapshotFromRemote: applied ${remoteEntries.size} snapshot entries for profile $profileId finalLocalCount=$finalLocalCount preservedLocal=$hadUnsyncedProgress resetDeltaState=$resetDeltaState")
+        Log.d(TAG, "pullSnapshotFromRemote: ${remoteEntries.size} snapshot entries for profile $profileId applied=$applied cutOffAt=$cutOffAt cursor=$cursorBeforeSnapshot")
         return WatchProgressRemoteSyncResult(
             upsertedEntries = remoteEntries.size,
             deletedEntries = 0,
             usedSnapshot = true,
-            preservedLocalItems = hadUnsyncedProgress
+            complete = remoteEntries.isNotEmpty() && cutOffAt == null
         )
-    }
-
-    private fun canonicalizeForRemote(
-        rawEntries: Map<String, WatchProgress>
-    ): Map<String, WatchProgress> {
-        if (rawEntries.isEmpty()) return rawEntries
-
-        val canonical = rawEntries.toMutableMap()
-        rawEntries.forEach { (key, progress) ->
-            val isSeriesMirrorKey = key == progress.contentId &&
-                isSeriesType(progress.contentType) &&
-                progress.season != null &&
-                progress.episode != null
-            if (!isSeriesMirrorKey) return@forEach
-
-            val season = progress.season
-            val episode = progress.episode
-            val episodeKey = watchProgressKey(progress.contentId, season, episode)
-            val episodeProgress = rawEntries[episodeKey] ?: return@forEach
-
-            val exactMirror = progress.position == episodeProgress.position &&
-                progress.duration == episodeProgress.duration &&
-                progress.lastWatched == episodeProgress.lastWatched
-            val episodeIsAtLeastAsFresh = episodeProgress.lastWatched >= progress.lastWatched - 1_000L
-
-            if (exactMirror || episodeIsAtLeastAsFresh) {
-                canonical.remove(key)
-            }
-        }
-
-        return canonical
     }
 
     private fun normalizePulledEntries(

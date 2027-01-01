@@ -6,18 +6,25 @@ import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.PLACEHOLDER_IMAGE_URL
 import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.domain.model.WatchProgress
+import com.nuvio.tv.ui.artwork.BackdropArt
 import com.nuvio.tv.ui.util.asStable
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import org.junit.Rule
+import com.nuvio.tv.DefaultLocaleRule
 
 /** P32: Details opens on the clicked title's art, never the debounced hero's. */
 class HeroBackdropHandOffTest {
 
+    @get:Rule
+    val locale = DefaultLocaleRule()
+
     @After
     fun clear() {
         HeroBackdropState.consumeAndClear()
+        HeroBackdropState.lastDisplayed = null
     }
 
     @Test
@@ -41,6 +48,20 @@ class HeroBackdropHandOffTest {
         HeroBackdropState.updateForTitle("tt1", "movie", "https://img/a.jpg")
         HeroBackdropState.update("https://img/hero.jpg")
         assertNull(HeroBackdropState.consumeForTitle("tt1", "movie"))
+    }
+
+    @Test
+    fun `the last backdrop keeps the original address and the title's ids, and an untitled write clears the ids`() {
+        HeroBackdropState.updateForTitle("tt1", "movie", "https://img/a.jpg")
+        assertEquals(BackdropArt("https://img/a.jpg", setOf("tt1")), HeroBackdropState.lastDisplayed)
+        // A card can know more ids than the route it opens.
+        HeroBackdropState.updateForTitle("tmdb:5", "movie", "https://img/a.jpg", setOf("tt1", "movie:tmdb:5"))
+        assertEquals(setOf("tt1", "movie:tmdb:5"), HeroBackdropState.lastDisplayed?.titleKeys)
+        // Nothing to show is not a backdrop.
+        HeroBackdropState.updateForTitle("tt2", "movie", null)
+        assertEquals("https://img/a.jpg", HeroBackdropState.lastDisplayed?.url)
+        HeroBackdropState.update("https://img/b.jpg")
+        assertEquals(BackdropArt("https://img/b.jpg"), HeroBackdropState.lastDisplayed)
     }
 
     @Test

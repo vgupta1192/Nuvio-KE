@@ -89,11 +89,12 @@ data class DetailMdbListRatingsUi(
  */
 internal fun formatMdbListScore(source: MdbListRatingSource, value: Double): String = when (source) {
     MdbListRatingSource.IMDB, MdbListRatingSource.LETTERBOXD, MdbListRatingSource.MAL ->
-        String.format(Locale.US, "%.1f", value)
+        String.format(Locale.getDefault(), "%.1f", value)
     MdbListRatingSource.TMDB ->
-        String.format(Locale.US, "%.1f", if (value < 10.0 && value % 1.0 != 0.0) value else value / 10.0)
-    MdbListRatingSource.TOMATOES, MdbListRatingSource.POPCORN, MdbListRatingSource.TRAKT -> "${value.roundToInt()}%"
-    MdbListRatingSource.METACRITIC -> value.roundToInt().toString()
+        String.format(Locale.getDefault(), "%.1f", if (value < 10.0 && value % 1.0 != 0.0) value else value / 10.0)
+    MdbListRatingSource.TOMATOES, MdbListRatingSource.POPCORN, MdbListRatingSource.TRAKT ->
+        String.format(Locale.getDefault(), "%d%%", value.roundToInt())
+    MdbListRatingSource.METACRITIC -> String.format(Locale.getDefault(), "%d", value.roundToInt())
 }
 
 /**

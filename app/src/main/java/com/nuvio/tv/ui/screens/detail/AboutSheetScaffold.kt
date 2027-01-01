@@ -31,6 +31,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.nuvio.tv.R
 import com.nuvio.tv.ui.components.marquee.MarqueeVeilDialog
@@ -114,7 +115,8 @@ internal fun AboutSheetScaffold(
                         .coerceAtLeast(36.dp.toPx())
                         .coerceAtMost(track)
                     val top = inset + (track - thumb) * (scrollState.value / maxScroll)
-                    val x = size.width - 2.dp.toPx()
+                    // The scroll bar sits at the end edge: the left in RTL (Spec 192 D13, AB1).
+                    val x = if (layoutDirection == LayoutDirection.Rtl) 2.dp.toPx() else size.width - 2.dp.toPx()
                     drawLine(
                         color = Color.White.copy(alpha = 0.07f),
                         start = Offset(x, inset),

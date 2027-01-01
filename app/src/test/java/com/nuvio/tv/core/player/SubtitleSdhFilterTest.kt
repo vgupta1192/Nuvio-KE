@@ -69,4 +69,16 @@ class SubtitleSdhFilterTest {
         assertFalse(SubtitleSdhFilter.isSpeakerLabel("The One Who Knocks Twice", textFollows = true))
         assertFalse(SubtitleSdhFilter.isSpeakerLabel("10", textFollows = true))
     }
+
+    /** 216/S4: Hebrew lines are wrapped in direction marks, as Arabic ones were. */
+    @Test
+    fun `sound notes and labels go from a wrapped right-to-left line too`() {
+        fun wrapped(line: String) = "\u202B\u200F$line\u202C"
+        assertEquals(null, filter(wrapped("[מוזיקה]")))
+        assertEquals(wrapped("שלום"), filter(wrapped("[דני]: שלום")))
+        assertEquals(wrapped("- שלום"), filter(wrapped("- [דני]: שלום")))
+        assertEquals(wrapped("שלום"), filter(wrapped("[דני]:") + "\n" + wrapped("שלום")))
+        assertEquals("a zero-width space is no such mark", "\u200B", filter("\u200B"))
+        assertEquals("- Hello", filter("- [Dan]: Hello\n  JOHN:\n[music]"))
+    }
 }

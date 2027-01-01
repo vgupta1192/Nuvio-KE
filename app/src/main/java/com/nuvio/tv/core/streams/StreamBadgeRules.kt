@@ -207,6 +207,8 @@ internal object StreamBadgeRulesParser {
 }
 
 internal object StreamBadgeMatcher {
+    private const val MAX_BINGE_GROUP_LENGTH = 1024
+
     fun compile(rules: StreamBadgeRules): List<CompiledStreamBadgeFilter> = checkNotNull(compileWhile(rules) { true })
 
     /**
@@ -267,8 +269,9 @@ internal object StreamBadgeMatcher {
     }
 
     /**
-     * Badges of the [filters] matching [stream], deduped by [dedupeKey] in filter order. Each
-     * match resolves to its canonical instance in the read-only [pool] when present.
+     * Badges of the [filters] matching [stream], deduped by [dedupeKey] in filter order, then
+     * reduced to the most exact DTS badge ([mostExactDts]). Each match resolves to its canonical
+     * instance in the read-only [pool] when present.
      */
     fun matchedBadges(
         stream: Stream,
@@ -307,11 +310,30 @@ internal object StreamBadgeMatcher {
         val map = matched
         val head = first
         return when {
-            map != null -> map.values.toList()
+            map != null -> mostExactDts(map.values.toList())
             head != null -> listOf(head)
             else -> emptyList()
         }
     }
+
+    /**
+     * A pack's DTS rule may also match inside "DTS-HD MA": next to a more exact DTS badge it is left out
+     * (plain DTS next to any DTS-HD/DTS:X; DTS-HD next to a Master Audio or DTS:X badge). Spec 162 S12, A8 Y3-17.
+     */
+    internal fun mostExactDts(badges: List<StreamBadge>): List<StreamBadge> {
+        if (badges.size < 2) return badges
+        fun key(b: StreamBadge) = b.name.lowercase().filter { it.isLetterOrDigit() }
+        val keys = badges.map(::key)
+        val ma = keys.any { it.startsWith("dtsx") || it.contains("dtshdma") || it.contains("masteraudio") || it == "dtsma" }
+        val hd = keys.any { it.startsWith("dtshd") || it.startsWith("dtsx") }
+        if (!ma && !hd) return badges
+        return badges.filterNot { b ->
+            val k = key(b)
+            k in PLAIN_DTS || (ma && k == "dtshd")
+        }
+    }
+
+    private val PLAIN_DTS = setOf("dts", "dtsaudio", "dtsdigitalsurround")
 
     private fun matchesAnyCandidateReusable(
         filter: CompiledStreamBadgeFilter,
@@ -355,6 +377,7 @@ internal object StreamBadgeMatcher {
             raw?.filename,
             resolve?.filename,
             stream.behaviorHints?.filename,
+            stream.behaviorHints?.bingeGroup?.takeIf { it.length <= MAX_BINGE_GROUP_LENGTH },
             raw?.torrentName,
             resolve?.torrentName,
             stream.name,

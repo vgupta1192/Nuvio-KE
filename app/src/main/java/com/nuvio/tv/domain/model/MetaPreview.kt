@@ -20,8 +20,8 @@ data class MetaPreview(
     val status: String? = null,
     val ageRating: String? = null,
     /**
-     * Spec 102: the addon's non-US ratings (country -> code), only for a title without a known US
-     * [ageRating]; read by the rating limit, never shown.
+     * Spec 102: the addon's non-US ratings (country -> code), for a title without a known US [ageRating]
+     * or beside one the boards overrule (Spec 167 A); read by the rating limit, never shown.
      */
     val nonUsRatings: Map<String, String> = emptyMap(),
     val language: String? = null,
@@ -49,6 +49,17 @@ data class MetaPreview(
      */
     val tmdbGenreIds: List<Int> = emptyList(),
     val tmdbAdult: Boolean = false,
+    /**
+     * Spec 168 H2: the addon's TMDB id for this row (AIOMetadata `_tmdbId`), so the tag lookup can skip TMDB's
+     * `find`; used only once TMDB confirms it belongs to the row's IMDb id. Null when the row carries none.
+     */
+    val tmdbId: Int? = null,
+    /**
+     * Spec 168 H1 (D4): the TMDB keyword names the addon's row carries (AIOMetadata `keywords`); while the
+     * title's own TMDB tags are not cached, a row with them and a [tmdbId] is judged on them instead of waiting.
+     * Null when the row carries none (or an unreadable list).
+     */
+    val tmdbKeywordNames: List<String>? = null,
     /**
      * Spec 122 V3: while previewing a profile's content filters, the ids of every pack that would hide
      * this title (pack order); empty when it is clean or nothing is previewed. Written by the gates only.

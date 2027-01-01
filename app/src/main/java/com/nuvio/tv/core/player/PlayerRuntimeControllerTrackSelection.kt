@@ -10,6 +10,7 @@ import com.nuvio.tv.domain.model.Subtitle
 import com.nuvio.tv.data.local.InternalPlayerEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -100,10 +101,12 @@ internal fun PlayerRuntimeController.maybeRebuildForTunneledAudioSwitch(trackInd
     // preference is somehow absent, fall back to the in-place path rather than
     // rebuild without a restorable pick.
     val preference = trackSelection.rememberedTrackPreference?.takeIf { it.audio != null } ?: return false
-    trackSelection.pendingEngineSwitchTrackPreference = PlayerRuntimeController.PendingEngineSwitchTrackPreference(
-        streamUrl = currentStreamUrl,
-        preference = preference,
-        sourceEngine = InternalPlayerEngine.EXOPLAYER
+    trackSelection.carrySeeded(
+        PlayerRuntimeController.PendingEngineSwitchTrackPreference(
+            streamUrl = currentStreamUrl,
+            preference = preference,
+            sourceEngine = InternalPlayerEngine.EXOPLAYER
+        )
     )
     val savedPosition = exoCarryPositionMs(player).takeIf { it > 0L } ?: 0L
     val paused = userPausedManually
@@ -308,7 +311,7 @@ internal fun PlayerRuntimeController.refreshActiveSubtitleTrackAfterTimingChange
 
     // Sidecar path applies delay via position offset in the render loop — force a fresh paint.
     if (isSidecarAddonSubtitleActive()) {
-        lastSidecarCueSignature = null
+        mainSidecar.lastCueSignature = null
         renderSidecarCuesAtCurrentPosition()
         return
     }
@@ -408,7 +411,8 @@ internal fun PlayerRuntimeController.toSubtitleConfiguration(subtitle: Subtitle)
         .build()
 }
 
-internal fun PlayerRuntimeController.selectAddonSubtitle(subtitle: Subtitle) {
+/** [kept]: this subtitle's cues from before it was turned off, shown on the ExoPlayer sidecar without a download. */
+internal fun PlayerRuntimeController.selectAddonSubtitle(subtitle: Subtitle, kept: KeptSubtitle.Addon? = null) {
     // nt6: any actual selection supersedes a parked auto-restore.
     deferredAutoAddonSubtitle = null
     if (isUsingMpvEngine()) {
@@ -426,6 +430,10 @@ internal fun PlayerRuntimeController.selectAddonSubtitle(subtitle: Subtitle) {
         // Spec 108: the same subtitle already loading (a track refresh or the addon fetch re-picking
         // it) keeps its download, and the AutoSync run waiting on it.
         if (mpvAddonSubtitleKeyInFlight() == addonSubtitleKey(subtitle)) return
+        if (mpvTooLargeAddonSubtitleKey == addonSubtitleKey(subtitle)) {
+            mpvAddonSubtitleSelectJob?.cancel() // the last pick wins, below too
+            return
+        }
         Log.d(PlayerRuntimeController.TAG, "Selecting ADDON subtitle lang=${subtitle.lang} id=${subtitle.id} (mpv)")
         val wasPlaying = isPlaybackCurrentlyPlaying()
         val normalizedLang = PlayerSubtitleUtils.normalizeLanguageCode(subtitle.lang)
@@ -435,7 +443,8 @@ internal fun PlayerRuntimeController.selectAddonSubtitle(subtitle: Subtitle) {
         mpvAddonSubtitleSelectJob?.cancel()
         mpvAddonSubtitleSelectKey = addonSubtitleKey(subtitle)
         mpvAddonSubtitleSelectJob = scope.launch {
-            val localPath = try {
+            // The phone's file is on this TV already, as UTF-8.
+            val localPath = subtitle.localFile ?: try {
                 val decodedBody = downloadSubtitleBody(subtitle.url, subtitle.lang, subtitle.headers)
                 withContext(Dispatchers.IO) {
                     val sanitized = SubtitleMojibakeSanitizer.sanitize(decodedBody).toString()
@@ -447,6 +456,11 @@ internal fun PlayerRuntimeController.selectAddonSubtitle(subtitle: Subtitle) {
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: SubtitleTooLargeException) {
+                // mpv would fetch the same body with no cap.
+                mpvTooLargeAddonSubtitleKey = addonSubtitleKey(subtitle)
+                Log.w(PlayerRuntimeController.TAG, "Subtitle for MPV is over the size cap id=${subtitle.id}")
+                return@launch
             } catch (e: Exception) {
                 // mpv applies the stream's http-header-fields to every fetch, sub-add included,
                 // so a URL fallback only where the credentials may go (Spec 68 X1).
@@ -488,8 +502,11 @@ internal fun PlayerRuntimeController.selectAddonSubtitle(subtitle: Subtitle) {
         if (currentlySelected?.id == subtitle.id && currentlySelected.url == subtitle.url) {
             // Re-assert sidecar paint if the same track is already selected via hot path.
             if (isSidecarAddonSubtitleActive()) {
-                lastSidecarCueSignature = null
+                mainSidecar.lastCueSignature = null
                 renderSidecarCuesAtCurrentPosition()
+            } else if (canAttachAddonSubtitleViaSidecar(subtitle)) {
+                // Its download or parse failed: picking it again tries again (216/L4-03).
+                startSidecarAddonSubtitle(subtitle)
             }
             return@let
         }
@@ -522,7 +539,7 @@ internal fun PlayerRuntimeController.selectAddonSubtitle(subtitle: Subtitle) {
                     selectedSubtitleTrackIndex = -1
                 )
             }
-            startSidecarAddonSubtitle(subtitle)
+            startSidecarAddonSubtitle(subtitle, kept = kept)
             return@let
         }
 
@@ -628,14 +645,29 @@ internal fun PlayerRuntimeController.attachAddonSubtitleViaMediaReload(subtitle:
 
 
 internal fun PlayerRuntimeController.rememberAddonSubtitleSelection(subtitle: Subtitle) {
-    val rememberedSelection = PlayerRuntimeController.RememberedSubtitleSelection.Addon(
-        id = subtitle.id,
-        url = subtitle.url,
-        language = PlayerSubtitleUtils.normalizeLanguageCode(subtitle.lang),
-        addonName = subtitle.addonName
-    )
-    rememberExplicitSubtitleSelection(rememberedSelection)
+    rememberExplicitSubtitleSelection(subtitle.toRememberedSelection(PlayerSubtitleUtils.normalizeLanguageCode(subtitle.lang)))
 }
+
+/**
+ * AutoSync swapped the addon subtitle on screen for [subtitle]: remembered only where it does not overwrite another
+ * choice of the viewer ([TrackSelectionState.autoSyncSwapBecomesChoice]).
+ */
+internal fun PlayerRuntimeController.rememberAutoSyncSwap(subtitle: Subtitle) {
+    val swap = subtitle.toAddonSelection(PlayerSubtitleUtils.normalizeLanguageCode(subtitle.lang))
+    if (trackSelection.autoSyncSwapBecomesChoice(swap)) rememberExplicitSubtitleSelection(swap)
+}
+
+/** This selected subtitle as a choice or a carry. A phone's file goes without path or name (Spec 222 X3-09). */
+internal fun Subtitle.toRememberedSelection(language: String = lang): PlayerRuntimeController.RememberedSubtitleSelection =
+    if (isFromPhone) PlayerRuntimeController.RememberedSubtitleSelection.Phone else toAddonSelection(language)
+
+private fun Subtitle.toAddonSelection(language: String) = PlayerRuntimeController.RememberedSubtitleSelection.Addon(
+    id = id,
+    url = url,
+    language = language,
+    addonName = addonName,
+    label = label
+)
 
 /** Records [selection] as the user's explicit subtitle choice (see TrackSelectionState.explicitSubtitlePicked) and persists it. */
 private fun PlayerRuntimeController.rememberExplicitSubtitleSelection(
@@ -646,36 +678,44 @@ private fun PlayerRuntimeController.rememberExplicitSubtitleSelection(
 }
 
 /**
- * What gets saved for the title. A restore drops the fields it has applied (or could not match on this stream) from
- * [pending], so the loaded copy fills them back in and a later save keeps them (ysosrs f37b5c231).
+ * What gets saved for the title, audio and subtitle each on its own: picked, else pending, else loaded. A restore drops
+ * the fields it has applied (or could not match on this stream) from [pending], so the loaded copy fills them back in
+ * and a later save keeps them (ysosrs f37b5c231); a pick made before the record was read holds only its own half.
  */
 internal fun trackPreferenceForPersistence(
     remembered: PlayerRuntimeController.TrackPreference?,
     pending: PlayerRuntimeController.TrackPreference?,
     loaded: PlayerRuntimeController.TrackPreference?
-): PlayerRuntimeController.TrackPreference {
-    if (remembered != null) return remembered
-    return PlayerRuntimeController.TrackPreference(
-        audio = pending?.audio ?: loaded?.audio,
-        subtitle = pending?.subtitle ?: loaded?.subtitle
-    )
-}
+): PlayerRuntimeController.TrackPreference = PlayerRuntimeController.TrackPreference(
+    audio = remembered?.audio ?: pending?.audio ?: loaded?.audio,
+    subtitle = remembered?.subtitle ?: pending?.subtitle ?: loaded?.subtitle
+)
 
+/**
+ * Saves the title's choice. The save writes both halves, so the record is read first: a half this session never read
+ * would be erased. A failed read saves nothing; the pick holds for this session and the next one tries again. Built
+ * when it is written, so of two quick picks the last save holds both.
+ */
 internal fun PlayerRuntimeController.persistTrackPreference() {
     val id = contentId ?: return
-    // Use the currently-effective preference (remembered OR previously persisted)
-    // so that a delay-only change does not wipe a previously-saved track selection.
-    // For the resume-from-CW case, trackSelection.rememberedTrackPreference is null for the fresh
-    // session; the pending copy (trimmed as the restore applies it) plus the loaded
-    // copy preserve the user's earlier audio/subtitle choices. See issue #1063.
-    val pref = trackSelection.preferenceForPersistence(contentId)
-    val audio = pref.audio
-    val subtitle = pref.subtitle
-    val persisted = com.nuvio.tv.data.local.PersistedTrackPreference(
+    scope.launch {
+        if (!loadTrackPreferenceOnce()) return@launch
+        val second = trackSelection.secondSubtitle?.takeUnless { it.phone } // no other video has that file
+        trackPreferenceDataStore.save(id, trackSelection.preferenceForPersistence(id).toPersisted(second))
+    }
+}
+
+private fun PlayerRuntimeController.TrackPreference.toPersisted(
+    second: RememberedSecondSubtitle?
+): com.nuvio.tv.data.local.PersistedTrackPreference {
+    val audio = audio
+    val subtitle = subtitle
+    return com.nuvio.tv.data.local.PersistedTrackPreference(
         subtitleType = when (subtitle) {
             is PlayerRuntimeController.RememberedSubtitleSelection.Internal -> "INTERNAL"
             is PlayerRuntimeController.RememberedSubtitleSelection.Addon -> "ADDON"
             PlayerRuntimeController.RememberedSubtitleSelection.Disabled -> "DISABLED"
+            PlayerRuntimeController.RememberedSubtitleSelection.Phone -> "PHONE"
             null -> null
         },
         subtitleLanguage = when (subtitle) {
@@ -689,23 +729,46 @@ internal fun PlayerRuntimeController.persistTrackPreference() {
         addonSubtitleId = (subtitle as? PlayerRuntimeController.RememberedSubtitleSelection.Addon)?.id,
         addonSubtitleUrl = (subtitle as? PlayerRuntimeController.RememberedSubtitleSelection.Addon)?.url,
         addonSubtitleAddonName = (subtitle as? PlayerRuntimeController.RememberedSubtitleSelection.Addon)?.addonName,
+        addonSubtitleLabel = (subtitle as? PlayerRuntimeController.RememberedSubtitleSelection.Addon)?.label,
         audioLanguage = audio?.language,
         audioName = audio?.name,
-        audioTrackId = audio?.trackId
+        audioTrackId = audio?.trackId,
+        secondSubtitleLanguage = second?.language,
+        secondSubtitleAddonId = second?.addonId,
+        secondSubtitleAddonName = second?.addonName
     )
-    scope.launch { trackPreferenceDataStore.save(id, persisted) }
-    // Subtitle delay is keyed per-videoId (not per-contentId) because a delay
-    // calibrated against one episode release rarely applies to the next
-    // episode. Scoping it to the exact video prevents cross-episode leakage.
-    // See issue #1063 discussion.
-    val vid = currentVideoId?.takeIf { it.isNotBlank() }
-    if (vid != null) {
-        val currentDelayMs = _uiState.value.subtitleDelayMs
-        scope.launch {
-            trackPreferenceDataStore.saveSubtitleDelayMs(vid, currentDelayMs.takeIf { it != 0 })
-        }
+}
+
+/**
+ * Saves the subtitle delay once it has stood for [SUBTITLE_DELAY_SAVE_DEBOUNCE_MS]: a held key steps it many times a
+ * second and each save rewrites the profile's file (216/L4-12). Keyed per video, not per title: a delay calibrated
+ * against one episode rarely fits the next (issue #1063).
+ */
+internal fun PlayerRuntimeController.persistSubtitleDelaySoon(delayMs: Int) {
+    trackPreferenceDataStore.subtitleDelaySetByViewer(currentVideoId.orEmpty())
+    val videoId = currentVideoId?.takeIf { it.isNotBlank() } ?: return
+    if (trackSelection.unsavedSubtitleDelay != null) trackSelection.subtitleDelaySaveJob?.cancel()
+    trackSelection.unsavedSubtitleDelay = UnsavedSubtitleDelay(videoId, delayMs)
+    trackSelection.subtitleDelaySaveJob = scope.launch {
+        delay(SUBTITLE_DELAY_SAVE_DEBOUNCE_MS)
+        flushSubtitleDelaySave()
     }
 }
+
+/**
+ * Saves a waiting subtitle delay now. A switch or exit calls it too, while the profile the delay belongs to is still
+ * the active one (the store resolves the profile when it writes). NonCancellable: the exit has cancelled [scope].
+ */
+internal fun PlayerRuntimeController.flushSubtitleDelaySave() {
+    val (videoId, delayMs) = trackSelection.unsavedSubtitleDelay ?: return
+    trackSelection.unsavedSubtitleDelay = null
+    trackSelection.subtitleDelaySaveJob?.cancel()
+    trackSelection.subtitleDelaySaveJob = scope.launch(NonCancellable) {
+        trackPreferenceDataStore.saveSubtitleDelayMs(videoId, delayMs.takeIf { it != 0 })
+    }
+}
+
+private const val SUBTITLE_DELAY_SAVE_DEBOUNCE_MS = 500L
 
 internal fun PlayerRuntimeController.captureCurrentAudioSelectionForSubtitleRefresh(
     player: Player
@@ -715,7 +778,8 @@ internal fun PlayerRuntimeController.captureCurrentAudioSelectionForSubtitleRefr
         return PlayerRuntimeController.PendingAudioSelection(
             language = selected.language,
             name = selected.name,
-            streamUrl = currentStreamUrl
+            streamUrl = currentStreamUrl,
+            index = state.selectedAudioTrackIndex
         )
     }
 

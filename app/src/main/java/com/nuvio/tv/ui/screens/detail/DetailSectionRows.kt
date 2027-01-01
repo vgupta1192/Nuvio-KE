@@ -49,15 +49,22 @@ import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import com.nuvio.tv.R
+import com.nuvio.tv.core.util.firstGraphemeOrNull
 import com.nuvio.tv.domain.model.MetaCastMember
 import com.nuvio.tv.domain.model.MetaCompany
+import com.nuvio.tv.ui.artwork.LocalArtworkPicks
 import com.nuvio.tv.ui.components.marquee.MarqueeCard
+import com.nuvio.tv.ui.components.marquee.MarqueeCardBandFoot
 import com.nuvio.tv.ui.components.marquee.MarqueeLogoTile
 import com.nuvio.tv.ui.components.marquee.MarqueeCardTick
 import com.nuvio.tv.ui.components.marquee.MarqueeCardTitle
 import com.nuvio.tv.ui.components.rememberRowFocusRequesterRegistry
+import com.nuvio.tv.ui.screens.home.landscapePickSpec
+import com.nuvio.tv.ui.screens.home.rememberTitledPickShown
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
+import com.nuvio.tv.ui.util.rememberFocusRestorerTarget
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
 
 // Section band rows (Marquee spec §Screens "Detail as decided at the U2 slice", sandbox
@@ -105,18 +112,19 @@ private fun <T> DetailRestoringRow(
         registry.requesterFor(key(items[index])).requestFocusAfterFrames()
     }
 
+    val restorerTarget = rememberFocusRestorerTarget {
+        // W5.1: item requesters resolve only while composed.
+        registry.restorerTarget(
+            visibleIndices = rowState.layoutInfo.visibleItemsInfo.map { it.index },
+            keyAt = { index -> items.getOrNull(index)?.let(key) },
+            preferredIndex = if (restorePending) items.indexOfFirst { key(it) == restoreKey } else 0,
+            fallbackToFirstVisible = false
+        )
+    }
     LazyRow(
         modifier = Modifier
             .fillMaxWidth()
-            .focusRestorer(
-                // W5.1: item requesters resolve only while composed.
-                registry.restorerTarget(
-                    visibleIndices = rowState.layoutInfo.visibleItemsInfo.map { it.index },
-                    keyAt = { index -> items.getOrNull(index)?.let(key) },
-                    preferredIndex = if (restorePending) items.indexOfFirst { key(it) == restoreKey } else 0,
-                    fallbackToFirstVisible = false
-                )
-            ),
+            .focusRestorer(restorerTarget),
         state = rowState,
         contentPadding = PaddingValues(horizontal = NuvioTheme.layout.tvSafeHorizontal),
         horizontalArrangement = Arrangement.spacedBy(gap)
@@ -240,7 +248,7 @@ private fun DetailCastItem(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = member.name.firstOrNull()?.uppercase() ?: "?",
+                        text = member.name.firstGraphemeOrNull()?.uppercase() ?: "?",
                         style = NuvioTheme.textStyles.sectionTitle,
                         color = NuvioPrimitives.white
                     )
@@ -260,7 +268,7 @@ private fun DetailCastItem(
 private fun CastText(text: String, style: TextStyle, color: Color) {
     Text(
         text = text,
-        style = style,
+        style = style.forContent(),
         color = color,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
@@ -271,8 +279,9 @@ private fun CastText(text: String, style: TextStyle, color: Color) {
     )
 }
 
+/** A cast member's role: the lead roles stored as English keys ("Director", MetaMapper/TMDB) in the app language, else as sent. */
 @Composable
-private fun castRoleLabel(character: String?): String? {
+internal fun castRoleLabel(character: String?): String? {
     val role = character?.takeIf { it.isNotBlank() } ?: return null
     return when {
         role.equals("Creator", ignoreCase = true) -> stringResource(R.string.cast_role_creator)
@@ -291,12 +300,15 @@ internal data class DetailCardItem<T>(
     val isWatched: Boolean,
     val value: T,
     /** Spec 122 V3: pack ids marking a previewed filter hit (empty for trailers and clean titles). */
-    val filterHits: List<String> = emptyList()
+    val filterHits: List<String> = emptyList(),
+    /** The title's `artworkTitleKeys`, for the viewer's picks (Spec 211); empty for trailers. */
+    val titleKeys: Set<String> = emptySet()
 )
 
 /**
  * Related / collection / trailer cards: 208x117 Marquee landscape cards (art, title, a white
- * tick when watched), accent glow on focus, [onLongPress] when given (poster options).
+ * tick when watched), accent glow on focus, [onLongPress] when given (poster options). A title's landscape or backdrop
+ * pick is drawn over its art (Spec 211 D10), and one with the title on it takes the card's text away (D11).
  */
 @Composable
 internal fun <T> DetailCardRow(
@@ -318,6 +330,7 @@ internal fun <T> DetailCardRow(
     val heightPx = with(density) { detail.cardHeight.roundToPx() }
     val watchedLabel = stringResource(R.string.episodes_cd_watched)
     val distinct = remember(items) { items.distinctBy { it.key } }
+    val picks = LocalArtworkPicks.current
     DetailRestoringRow(
         items = distinct,
         key = { it.key },
@@ -328,13 +341,15 @@ internal fun <T> DetailCardRow(
         onRestoreFocusHandled = onRestoreFocusHandled
     ) { item, focusModifier ->
         var isFocused by remember { mutableStateOf(false) }
-        val request = remember(context, item.imageUrl, widthPx, heightPx) {
-            ImageRequest.Builder(context)
-                .data(item.imageUrl)
-                .crossfade(true)
-                .size(width = widthPx, height = heightPx)
-                .build()
+        val pick = remember(item.imageUrl, item.titleKeys, item.title, picks.drawn, detail) {
+            landscapePickSpec(item.imageUrl, item.titleKeys, item.title, detail.cardWidth, detail.cardHeight, picks)
         }
+        val request = remember(context, item.imageUrl, pick, widthPx, heightPx) {
+            val builder = pick?.request(context, widthPx, heightPx)
+                ?: ImageRequest.Builder(context).data(item.imageUrl).size(width = widthPx, height = heightPx)
+            builder.crossfade(true).build()
+        }
+        var titledPickShown by rememberTitledPickShown(pick, request)
         MarqueeCard(
             onClick = { onClick(item.value) },
             onLongPress = onLongPress?.let { longPress -> { longPress(item.value) } },
@@ -353,9 +368,15 @@ internal fun <T> DetailCardRow(
                 contentScale = ContentScale.Crop,
                 placeholder = ART_BACKING_PAINTER,
                 error = ART_BACKING_PAINTER,
-                fallback = ART_BACKING_PAINTER
+                fallback = ART_BACKING_PAINTER,
+                onSuccess = if (pick?.anyTitled != true) null else { loaded ->
+                    titledPickShown = pick.isTitled(loaded.result.request.data)
+                }
             )
-            MarqueeCardTitle(item.title, item.filterHits)
+            when {
+                !titledPickShown -> MarqueeCardTitle(item.title, item.filterHits)
+                item.filterHits.isNotEmpty() -> MarqueeCardBandFoot(item.filterHits)
+            }
             if (item.isWatched) MarqueeCardTick(contentDescription = watchedLabel)
         }
     }

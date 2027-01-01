@@ -58,6 +58,7 @@ class CatalogRepositoryContentFilterTest {
     private val lookup = mockk<TitleTagLookup> {
         every { state(any()) } answers { states[firstArg<TitleRef>().id] ?: TagState.WordsOnly }
         every { tmdbKey(any()) } returns null
+        every { request(any<TitleRef>(), any(), any()) } returns Unit
         coEvery { awaitDecided(any(), any(), any()) } coAnswers {
             val budget = thirdArg<Long>()
             waits += firstArg<Collection<TitleRef>>().mapTo(HashSet()) { it.id } to budget
@@ -90,7 +91,7 @@ class CatalogRepositoryContentFilterTest {
             healthStore = mockk(relaxed = true),
             wireJson = wireJson,
             activeRatingCap = activeCap,
-            ratingFilter = CatalogRatingFilter(mockk()),
+            ratingFilter = CatalogRatingFilter(mockk(), NO_MDBLIST_AGE),
             contentFilter = CatalogContentFilter(activeFilter, lookup) { clock }
         )
     }
@@ -110,6 +111,7 @@ class CatalogRepositoryContentFilterTest {
                 "https://addon.example/catalog/movie/top.json",
                 JSONObject().put("b", wireJson.encodeToString(CatalogResponseDto.serializer(), body))
                     .put("t", System.currentTimeMillis())
+                    .put("f", 3)
             ).toString()
         )
     }

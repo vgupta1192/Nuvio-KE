@@ -11,7 +11,7 @@ items:
   managed_budget | CALCULATED | change=true | mem=null | title=assessment_item_managed_budget | current=assessment_value_on | rec=assessment_value_off | grounds=assessment_grounds_managed_budget
   target_buffer | CALCULATED | change=true | mem=SAFE | title=assessment_item_target_buffer | current=assessment_unit_mb(350) | rec=assessment_unit_mb(325) | grounds=assessment_grounds_target_buffer(325|16|341|350|25)\nassessment_grounds_target_current_warning(350|16|366|350|450)
   allow_large | CALCULATED | change=false | mem=null | title=assessment_item_allow_large | current=assessment_value_off | rec=assessment_value_off | grounds=assessment_grounds_allow_large_off
-  max_buffer | CALCULATED | change=true | mem=null | title=assessment_item_max_buffer | current=assessment_value_seconds(45) | rec=assessment_value_seconds(32) | grounds=assessment_grounds_max_buffer(325|32|80.0 Mbps)\nassessment_grounds_max_buffer_current(350|35)
+  max_buffer | CALCULATED | change=true | mem=null | title=assessment_item_max_buffer | current=assessment_value_seconds(45) | rec=assessment_value_seconds(120) | grounds=assessment_grounds_max_buffer(325|32|80.0 Mbps)\nassessment_grounds_max_buffer_current(350|35)
   back_buffer | CALCULATED | change=true | mem=null | title=assessment_item_back_buffer | current=assessment_value_seconds(5) | rec=assessment_value_seconds(0) | grounds=assessment_grounds_back_buffer_low(95)
   retain_keyframe | CALCULATED | change=true | mem=null | title=assessment_item_retain_keyframe | current=assessment_value_on | rec=assessment_value_off | grounds=assessment_grounds_retain_low
   force_ac3 | CALCULATED | change=false | mem=null | title=assessment_item_ac3 | current=assessment_value_off | rec=assessment_value_off | grounds=assessment_grounds_ac3_hdmi(HDMI|AVR)
@@ -28,16 +28,20 @@ items:
   strip_hdr10plus | VERIFY | change=false | mem=null | title=assessment_item_strip_hdr10plus | current=assessment_value_off | rec=assessment_value_off | grounds=assessment_grounds_strip_off
   tunneling | VERIFY | change=false | mem=null | title=assessment_item_tunneling | current=assessment_value_off | rec=assessment_value_off | grounds=assessment_grounds_tunneling
 profiles:
-  IntentProfileOption(kind=FAST_START, title=assessment_profile_fast_title, subtitle=assessment_profile_fast_sub(2), initialBufferMs=2000, rebufferMs=3000, minBufferMs=10000, minCappedFromMs=null)
-  IntentProfileOption(kind=BALANCED, title=assessment_profile_balanced_title, subtitle=assessment_profile_balanced_sub(3), initialBufferMs=3000, rebufferMs=5000, minBufferMs=20000, minCappedFromMs=null)
-  IntentProfileOption(kind=STALL_RESISTANT, title=assessment_profile_stall_title, subtitle=assessment_profile_stall_sub(5), initialBufferMs=5000, rebufferMs=8000, minBufferMs=30000, minCappedFromMs=null)
-plan (non-null fields; touched=9):
+  IntentProfileOption(kind=FAST_START, title=assessment_profile_fast_title, subtitle=assessment_profile_fast_sub(2), initialBufferMs=2000, rebufferMs=3000, minBufferMs=10000)
+  IntentProfileOption(kind=BALANCED, title=assessment_profile_balanced_title, subtitle=assessment_profile_balanced_sub(3), initialBufferMs=3000, rebufferMs=5000, minBufferMs=20000)
+  IntentProfileOption(kind=STALL_RESISTANT, title=assessment_profile_stall_title, subtitle=assessment_profile_stall_sub(5), initialBufferMs=5000, rebufferMs=8000, minBufferMs=30000)
+plan (non-null fields; touched=13):
   nuvioPerformanceModeEnabled=true
   bufferEngineEnabled=true
   parallelNetworkEnabled=true
   bufferBudgetManaged=false
+  allowLargeTargetBuffer=false
   targetBufferSizeMb=325
-  maxBufferMs=32000
+  maxBufferMs=120000
+  useParallelConnections=true
+  parallelConnectionCount=2
+  parallelChunkSizeKb=4096
   frameRateMatchingMode=START_STOP
   backBufferDurationMs=0
   retainBackBufferFromKeyframe=false

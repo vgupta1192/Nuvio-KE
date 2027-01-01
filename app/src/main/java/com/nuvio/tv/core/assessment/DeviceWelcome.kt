@@ -226,4 +226,5 @@ private fun networkLabel(settings: PlayerSettings, ruleRuns: Boolean, t: RowText
 
 /** 5000 -> "5", 1500 -> "1.5". */
 internal fun secondsLabel(ms: Int): String =
-    if (ms % 1000 == 0) (ms / 1000).toString() else "%.1f".format(java.util.Locale.ROOT, ms / 1000.0)
+    if (ms % 1000 == 0) "%d".format(java.util.Locale.getDefault(), ms / 1000)
+    else "%.1f".format(java.util.Locale.getDefault(), ms / 1000.0)

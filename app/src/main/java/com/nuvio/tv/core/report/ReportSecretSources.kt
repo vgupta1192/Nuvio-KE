@@ -1,10 +1,17 @@
 package com.nuvio.tv.core.report
 
 import com.nuvio.tv.BuildConfig
+import com.nuvio.tv.core.builtinsources.BuiltInSources
 import com.nuvio.tv.core.network.access.AccessHeaderStore
+import com.nuvio.tv.core.posters.RatingPosterSettings
 import com.nuvio.tv.core.tmdb.TmdbApiKeyProvider
+import com.nuvio.tv.core.tracking.TrackingAccountStore
+import com.nuvio.tv.core.tracking.TrackingProviderId
 import com.nuvio.tv.data.local.AddonPreferences
 import com.nuvio.tv.data.local.ProfileDataStore
+import com.nuvio.tv.data.local.ProfileDataStoreFactory
+import com.nuvio.tv.data.simkl.SimklAppIdStore
+import com.nuvio.tv.data.wetrakr.WeTrakrAppIdStore
 import com.nuvio.tv.domain.repository.AddonRepository
 import com.nuvio.tv.livetv.source.SourceStore
 import com.nuvio.tv.livetv.source.XtreamAccountStore
@@ -24,10 +31,11 @@ data class ReportSecrets(val knownValues: Set<String>, val addonHosts: Map<Strin
 /**
  * Spec 116 D6 step 3's sources, raw values only (the derivation is [ReportScrub.knownValuesFrom]):
  * every profile's installed addon URLs, Live TV sources and their header guides, Xtream logins
- * (Spec 109), access headers, the TMDB user and built-in keys, and the Supabase session tokens. A new stored URL or credential in the
- * app belongs here (`app/AGENTS.md`). Not sources: MDBList, Trakt and debrid keys (stores removed,
- * `LegacyFeatureDataCleanup`), TorrServer (no stored URL). Spec 114's rating-poster template joins
- * once Spec 114 lands.
+ * (Spec 109), access headers, the TMDB user and built-in keys, the Supabase session tokens, the
+ * built-in Usenet logins (Spec 163 F6: every profile with an account file, Usenet on or off), every
+ * profile's rating-poster template (Spec 114) and tracker tokens, and the pasted tracker app ids. A new
+ * stored URL or credential in the app belongs here (`app/AGENTS.md`). Not sources: the legacy
+ * `debrid_settings` keys (removed by `LegacyFeatureDataCleanup`), TorrServer (no stored URL).
  */
 class ReportSecretSources @Inject constructor(
     private val profileDataStore: ProfileDataStore,
@@ -38,33 +46,53 @@ class ReportSecretSources @Inject constructor(
     private val accessHeaderStore: AccessHeaderStore,
     private val tmdbKeys: TmdbApiKeyProvider,
     private val auth: Auth,
+    private val builtInSources: BuiltInSources,
+    private val profileStores: ProfileDataStoreFactory,
+    private val trackingAccounts: TrackingAccountStore,
+    private val simklAppId: SimklAppIdStore,
+    private val weTrakrAppId: WeTrakrAppIdStore,
 ) {
 
     suspend fun read(): ReportSecrets = withContext(Dispatchers.IO) {
         // ProfileDataStore, never ProfileManager.profiles.value (its initial value is a placeholder).
-        val addonUrls = profileDataStore.profilesList.first().flatMap { addonPreferences.getStoredAddonUrls(it.id) }
+        val profileIds = profileDataStore.profilesList.first().map { it.id }
+        val addonUrls = profileIds.flatMap { addonPreferences.getStoredAddonUrls(it) }
         // The active profile's addons, in install order, carry the names; other profiles' hosts get none.
         val named = addonRepository.getInstalledAddons().first().map { it.baseUrl to it.displayName }
         sourceStore.load()
         val liveUrls = sourceStore.sources.value.flatMap { listOf(it.url) + it.headerGuides?.urls.orEmpty() }
         val sites = accessHeaderStore.snapshot()
         val session = auth.currentSessionOrNull()
+        val builtIn = builtInSources.reportSecrets()
         assemble(
             addonUrls = addonUrls,
             namedAddons = named,
             liveUrls = liveUrls,
             xtreamLogins = xtreamAccounts.all(),
             accessHosts = sites.map { it.host },
-            credentials = sites.flatMap { site -> site.headers.map { it.value } } +
+            otherUrls = builtIn.urls + profileIds.flatMap { posterTemplates(it) },
+            credentials = builtIn.credentials + profileIds.flatMap { trackerTokens(it) } + sites.flatMap { site -> site.headers.map { it.value } } +
                 listOfNotNull(
                     // Null until the key store's first read, which settles even on a failed read.
                     withTimeoutOrNull(KEY_WAIT_MS) { tmdbKeys.state.filterNotNull().first() }?.userKey,
+                    withTimeoutOrNull(KEY_WAIT_MS) { simklAppId.get() },
+                    withTimeoutOrNull(KEY_WAIT_MS) { weTrakrAppId.get() },
                     BuildConfig.TMDB_API_KEY,
                     session?.accessToken,
                     session?.refreshToken,
                 ),
         )
     }
+
+    /** The rating-poster store holds the template only: every text in it is one. */
+    private suspend fun posterTemplates(profileId: Int): List<String> = withTimeoutOrNull(KEY_WAIT_MS) {
+        profileStores.get(profileId, RatingPosterSettings.FEATURE).data.first().asMap().values.filterIsInstance<String>()
+    }.orEmpty()
+
+    private suspend fun trackerTokens(profileId: Int): List<String> = withTimeoutOrNull(KEY_WAIT_MS) {
+        TrackingProviderId.entries.mapNotNull { trackingAccounts.get(profileId, it) }
+            .flatMap { listOfNotNull(it.accessToken, it.refreshToken) }
+    }.orEmpty()
 
     internal companion object {
         /** Path words before an Xtream account (`host/live/USER/PASS/1.ts`, `host/playlist/USER/PASS/m3u_plus`). */
@@ -79,6 +107,7 @@ class ReportSecretSources @Inject constructor(
             accessHosts: List<String>,
             credentials: List<String>,
             xtreamLogins: List<XtreamLogin>,
+            otherUrls: List<String> = emptyList(),
         ): ReportSecrets {
             val addonHosts = LinkedHashMap<String, String?>()
             for ((url, name) in namedAddons) hostOf(url)?.let { addonHosts.putIfAbsent(it, name.ifBlank { null }) }
@@ -87,7 +116,7 @@ class ReportSecretSources @Inject constructor(
             // its own (Spec 109). D6 step 3 passes both as credentials.
             val logins = liveUrls.flatMap(::xtreamLogins) + xtreamLogins.flatMap { listOf(it.username, it.password) }
             val known = ReportScrub.knownValuesFrom(
-                storedUrls = addonUrls + liveUrls + accessHosts.map { "https://$it" },
+                storedUrls = addonUrls + liveUrls + otherUrls + accessHosts.map { "https://$it" },
                 credentials = credentials.filter { it.isNotBlank() } + logins,
                 addonHosts = addonHosts.keys,
             )

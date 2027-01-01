@@ -56,6 +56,7 @@ import com.nuvio.tv.ui.components.marquee.titleTypeEyebrow
 import com.nuvio.tv.ui.components.posteroptions.PosterOptionsHost
 import com.nuvio.tv.ui.components.trailerpreview.LocalTrailerPreviewEnabled
 import com.nuvio.tv.core.tracking.TrackingProviderDescriptor
+import com.nuvio.tv.core.tracking.TrackingProviderId
 import com.nuvio.tv.ui.screens.detail.formatDayMonth
 import com.nuvio.tv.ui.screens.detail.formatMonth
 import com.nuvio.tv.ui.screens.home.MarqueeHomeSkeleton
@@ -76,6 +77,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import com.nuvio.tv.core.util.appDirectionParagraph
 
 /**
  * Library (approved sandbox `u7-library-marquee` v3, Spec 27): the tab row at y 76 under the top
@@ -93,7 +95,8 @@ fun LibraryScreen(
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val listState = rememberLazyListState()
-    val shelfRows = remember(uiState.shelves, context) { libraryShelfRows(context, uiState.shelves) }
+    val listTracker = uiState.libraryTracker?.id
+    val shelfRows = remember(uiState.shelves, listTracker, context) { libraryShelfRows(context, uiState.shelves, listTracker) }
     val isHistory = uiState.isHistory
     // Grouped here against today (read per composition), so a resident Library regroups when it
     // shows again on another day.
@@ -113,11 +116,11 @@ fun LibraryScreen(
     // The band shows the shelves, or History's rows (stage 7) on the History tab.
     val bandRows = if (isHistory) historyRows else shelfRows
     // Back from Details: the band restores the saved card; nothing else takes focus first.
-    val restoring = remember { mutableStateOf(viewModel.hasSavedFocus) }
+    val restoring = remember { mutableStateOf(viewModel.savedCard != null) }
     val endRestore = {
         if (restoring.value) {
             restoring.value = false
-            viewModel.hasSavedFocus = false
+            viewModel.savedCard = null
             viewModel.savedRowScrollPositions = emptyMap()
         }
     }
@@ -131,7 +134,7 @@ fun LibraryScreen(
         // A Hidden card's OK (stage 8): back in Continue Watching, confirmed by a toast.
         onRestore = { keys ->
             viewModel.restoreNextUp(keys)
-            Toast.makeText(context, context.getString(R.string.library_hidden_restored), Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, appDirectionParagraph(context.getString(R.string.library_hidden_restored)), Toast.LENGTH_SHORT).show()
         }
     )
     val showsGrid = uiState.showsGrid
@@ -159,34 +162,28 @@ fun LibraryScreen(
     LaunchedEffect(gridQueryKey, showsGrid) { grid.onQuery(gridQueryKey, showsGrid) }
 
     // Initial focus (CMP-FOCUS-01), once per visit: the selected tab while the first sync runs;
-    // then, back from Details, the saved card (its shelf may have shrunk or gone); else the first
-    // shelf's first card (stage 1), or the tab when the library is empty (stage 9). Over the grid:
-    // the saved grid card, else the pill.
+    // then, back from Details, the card left, where it is now (its shelf may have changed or gone);
+    // else the first shelf's first card (stage 1), or the tab when the library is empty (stage 9).
+    // Over the grid: the grid card left, else the pill.
     var initialFocusDone by remember { mutableStateOf(false) }
     val firstShelfKey = band.rows.firstOrNull()?.row?.key
-    val restoreRow = band.rows.firstOrNull { restoring.value && it.row.key == viewModel.savedFocusRowKey }?.row
-    val restoreGridCell = viewModel.savedFocusItemIndex.takeIf {
-        restoring.value && viewModel.savedFocusRowKey == LIBRARY_GRID_KEY
-    }
-    LaunchedEffect(uiState.isLoading, showsGrid, firstShelfKey, restoreRow) {
+    LaunchedEffect(uiState.isLoading, showsGrid, firstShelfKey) {
         if (initialFocusDone) return@LaunchedEffect
-        val gridSize = grid.grid.items.size
+        val savedCell = grid.savedCell()
+        val savedPlace = band.savedPlace()
         when {
             uiState.isLoading -> {
                 selectedTabRequester.requestFocusAfterFrames()
                 return@LaunchedEffect
             }
-            showsGrid && restoreGridCell != null && gridSize > 0 -> grid.focusCell(restoreGridCell.coerceAtMost(gridSize - 1))
+            showsGrid && savedCell != null -> grid.focusCell(savedCell)
             showsGrid -> {
                 // No card takes focus: a pending restore ends here.
                 endRestore()
                 pillRequester.requestFocusAfterFrames()
             }
-            restoreRow != null -> band.focus.requestPendingFocus(
-                restoreRow.key,
-                viewModel.savedFocusItemIndex.coerceAtMost(restoreRow.items.list.lastIndex)
-            )
-            firstShelfKey != null -> band.focus.requestPendingFocus(firstShelfKey, 0)
+            savedPlace != null -> band.focusCard(savedPlace.first, savedPlace.second)
+            firstShelfKey != null -> band.focusCard(firstShelfKey, 0)
             else -> {
                 endRestore()
                 selectedTabRequester.requestFocusAfterFrames()
@@ -221,7 +218,7 @@ fun LibraryScreen(
     val historyById = remember(uiState.history) { uiState.history.associateBy { it.id } }
     val heroId = heroEntry?.id ?: heroItem?.metaPreview?.id
     val hero = rememberResultsHeroState(
-        settledItem = heroItem,
+        settledItem = rememberLibraryHeroItem(heroItem, viewModel),
         eyebrow = libraryHeroEyebrow(
             item = heroItem,
             entry = heroEntry,
@@ -229,7 +226,8 @@ fun LibraryScreen(
             watched = heroId?.let { historyById[it] },
             watchCount = heroId?.let { uiState.watchCounts?.get(it) } ?: 0,
             today = today,
-            zone = zone
+            zone = zone,
+            tracker = listTracker
         )
     )
     // History's cards say how they were watched in their caption (no tick, stage 7).
@@ -382,6 +380,7 @@ fun LibraryScreen(
         state = posterOptionsState,
         controller = viewModel.posterOptions,
         onNavigateToDetail = { id, type, addonBaseUrl ->
+            if (showsGrid) grid.onLeavingForDetail() else band.onLeavingForDetail()
             onNavigateToDetail(id, type, addonBaseUrl.takeIf { it.isNotBlank() })
         },
         onRemoveFromHistory = if (isHistory) viewModel::removeFromHistory else null
@@ -389,6 +388,23 @@ fun LibraryScreen(
 }
 
 private val NEVER_WATCHED: (MetaPreview) -> Boolean = { false }
+
+/**
+ * Spec 170 F1: [item] for the hero, a title saved with only a poster (MDBList, Simkl) taking its
+ * meta's backdrop. Read from the cache in the settle's own frame (no poster flash); else fetched,
+ * and the hero's crossfade swaps it in. Keyed by the prefetch's id and type, so the cache and its
+ * request are shared.
+ */
+@Composable
+private fun rememberLibraryHeroItem(item: ModernCarouselItem?, viewModel: LibraryViewModel): ModernCarouselItem? {
+    val key = item?.metaPreview?.takeIf { it.landscapeBackdropUrl == null }?.let { it.id to it.rawType }
+    val metaBackdrop = remember(key) { mutableStateOf(key?.let { (id, type) -> viewModel.cachedHeroBackdrop(id, type) }) }
+    LaunchedEffect(key) {
+        val (id, type) = key ?: return@LaunchedEffect
+        if (metaBackdrop.value == null) metaBackdrop.value = viewModel.heroBackdrop(id, type)
+    }
+    return remember(item, metaBackdrop.value) { item?.withMetaBackdrop(metaBackdrop.value) }
+}
 
 /**
  * The hero eyebrow (stages 1, 3, 7; U4, U15, U1): the title's type eyebrow, its tracker list
@@ -403,12 +419,13 @@ private fun libraryHeroEyebrow(
     watched: LibraryHistoryEntry?,
     watchCount: Int,
     today: LocalDate,
-    zone: ZoneId
+    zone: ZoneId,
+    tracker: TrackingProviderId?
 ): String? {
     val preview = item?.heroPreview ?: return null
     val type = preview.apiType?.let { titleTypeEyebrow(it, preview.isSeries, preview.seasonCount, preview.status) }
     val context = LocalContext.current
-    val list = entry?.trackerList?.let { libraryTrackerListLabel(context, it) }
+    val list = entry?.trackerList?.let { libraryTrackerListLabel(context, it, tracker) }
     val addedAt = entry?.listedAt?.takeIf { it > 0L }
     val added = addedAt?.let {
         stringResource(R.string.library_hero_added, formatDayMonth(Instant.ofEpochMilli(it).atZone(zone).toLocalDate()))
@@ -523,8 +540,8 @@ private fun LibraryTabRow(
             value = pillValue,
             pillRequester = pillRequester,
             onOpen = onOpenPanel,
-            // Nothing to its right.
-            modifier = Modifier.focusProperties { right = FocusRequester.Cancel }
+            // Nothing past its end.
+            modifier = Modifier.focusProperties { end = FocusRequester.Cancel }
         )
     }
 }

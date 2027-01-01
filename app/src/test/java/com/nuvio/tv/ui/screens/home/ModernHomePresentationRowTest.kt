@@ -80,11 +80,34 @@ class ModernHomePresentationRowTest {
             cache = ModernCarouselRowBuildCache(),
             context = context
         ).rows.list
-        assertEquals(listOf(true, false), built.map { it.mdbList })
+        assertEquals(listOf(com.nuvio.tv.R.drawable.ic_tracker_mdblist, null), built.map { it.trackerLogo })
         assertEquals("Weekend", built[0].title)
         assertEquals("MDBList", built[0].titleSuffix)
         assertEquals(null, built[1].titleSuffix)
         assertEquals("mdblist_7", built[0].catalogId)
+    }
+
+    @Test
+    fun `a WeTrakr row carries WeTrakr's glyph and always names WeTrakr, without a type suffix`() {
+        val weTrakr = row(page = 1).copy(addonId = "wetrakr", addonName = "WeTrakr", addonBaseUrl = "", catalogId = "wetrakr_7", catalogName = "sunday")
+        val built = buildModernHomePresentation(
+            input = ModernHomePresentationInput(
+                homeRows = listOf(HomeRow.Catalog(weTrakr)),
+                catalogRows = listOf(weTrakr),
+                continueWatchingItems = emptyList(),
+                upcomingItems = emptyList(),
+                useLandscapePosters = false,
+                showCatalogTypeSuffix = true,
+                showAddonName = false,
+                showFullReleaseDate = false,
+                localeTag = ""
+            ),
+            cache = ModernCarouselRowBuildCache(),
+            context = context
+        ).rows.list.single()
+        assertEquals(com.nuvio.tv.R.drawable.ic_tracker_wetrakr, built.trackerLogo)
+        assertEquals("Sunday", built.title)
+        assertEquals("WeTrakr", built.titleSuffix)
     }
 
     private fun cw(hits: List<String>) = ContinueWatchingItem.InProgress(

@@ -218,15 +218,15 @@ class UserSubtitleFontStore internal constructor(
 }
 
 /**
- * The name to keep: the last path segment of [fileName] without control characters, line or
- * paragraph separators and unpaired surrogates, cut by whole code points to
- * [UserSubtitleFontStore.MAX_NAME_BYTES] UTF-8 bytes with its extension kept; null unless it ends
- * `.ttf` or `.otf`.
+ * The name to keep of a file a phone sent: the last path segment of [fileName] without control
+ * characters, line or paragraph separators and unpaired surrogates, cut by whole code points to
+ * [UserSubtitleFontStore.MAX_NAME_BYTES] UTF-8 bytes with its extension kept, in lower case; null
+ * unless that is one of [extensions]. Also names the subtitle files of [PhoneSubtitleStore].
  */
-internal fun cleanFileName(fileName: String): String? {
+internal fun cleanFileName(fileName: String, extensions: Set<String> = FONT_EXTENSIONS): String? {
     val bare = keptCodePoints(fileName.substringAfterLast('/').substringAfterLast('\\')).trim()
     val extension = bare.substringAfterLast('.', "").lowercase()
-    if (extension != "ttf" && extension != "otf") return null
+    if (extension !in extensions) return null
     val stem = bare.dropLast(extension.length + 1).trim()
     // One pass by code point (never splitting a pair), keeping what fits beside the extension.
     val budget = UserSubtitleFontStore.MAX_NAME_BYTES - extension.length - 1
@@ -356,6 +356,7 @@ private fun ByteArray.uint16(offset: Int): Int =
 private fun ByteArray.uint32(offset: Int): Long =
     (0..3).fold(0L) { value, i -> (value shl 8) or (this[offset + i].toLong() and 0xFF) }
 
+private val FONT_EXTENSIONS = setOf("ttf", "otf")
 private const val SFNT_HEADER = 12
 private const val TABLE_RECORD = 16
 private const val NAME_HEADER = 6

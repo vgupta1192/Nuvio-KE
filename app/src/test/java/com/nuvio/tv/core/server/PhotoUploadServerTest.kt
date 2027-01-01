@@ -1,5 +1,6 @@
 package com.nuvio.tv.core.server
 
+import com.nuvio.tv.data.local.MyPhotoGroup
 import com.nuvio.tv.data.local.MyPhotoKind
 import fi.iki.elonen.NanoHTTPD
 import fi.iki.elonen.NanoHTTPD.Response.Status
@@ -28,11 +29,11 @@ class PhotoUploadServerTest {
         var output: ByteArray? = reencoded
     ) : PhotoCodec {
         val boundsInputs = mutableListOf<ByteArray>()
-        val reencodeCalls = mutableListOf<Triple<ByteArray, Int, Int>>()
+        val reencodeCalls = mutableListOf<Pair<ByteArray, MyPhotoKind>>()
         var onReencode: () -> Unit = {}
         override fun bounds(bytes: ByteArray): PhotoBounds? = bounds.also { boundsInputs += bytes }
-        override fun reencodeJpeg(bytes: ByteArray, width: Int, height: Int): ByteArray? {
-            reencodeCalls += Triple(bytes, width, height)
+        override fun reencodeJpeg(bytes: ByteArray, kind: MyPhotoKind): ByteArray? {
+            reencodeCalls += bytes to kind
             onReencode()
             return output
         }
@@ -42,8 +43,13 @@ class PhotoUploadServerTest {
     private var full = false
     private val codec = FakeCodec()
 
-    private fun newServer(hostname: String? = null, port: Int = 0) = PhotoUploadServer(
+    private fun newServer(
+        hostname: String? = null,
+        port: Int = 0,
+        kinds: Set<MyPhotoKind> = MyPhotoKind.of(MyPhotoGroup.Profile)
+    ) = PhotoUploadServer(
         token = token,
+        kinds = kinds,
         pageHtml = { "<html>page</html>" },
         isGalleryFull = { full },
         codec = codec,
@@ -116,9 +122,9 @@ class PhotoUploadServerTest {
         assertArrayEquals(reencoded, pending.single().jpeg)
         assertFalse(pending.single().jpeg.contentEquals(upload))
         assertArrayEquals(upload, codec.boundsInputs.single())
-        val (bytes, width, height) = codec.reencodeCalls.single()
+        val (bytes, kind) = codec.reencodeCalls.single()
         assertArrayEquals(upload, bytes)
-        assertEquals(512 to 512, width to height)
+        assertEquals(MyPhotoKind.Avatar, kind)
     }
 
     @Test
@@ -128,7 +134,18 @@ class PhotoUploadServerTest {
         assertEquals(Status.BAD_REQUEST, post(server, kind = "avatar").status)
         assertEquals(Status.OK, post(server, kind = "background").status)
         assertEquals(MyPhotoKind.Background, pending.single().kind)
-        assertEquals(1920 to 1080, codec.reencodeCalls.single().let { it.second to it.third })
+        assertEquals(MyPhotoKind.Background, codec.reencodeCalls.single().second)
+    }
+
+    @Test
+    fun `a session takes only the kinds it names`() {
+        for (group in MyPhotoGroup.entries) for (kind in MyPhotoKind.entries) {
+            pending.clear()
+            codec.bounds = PhotoBounds("image/jpeg", kind.width, kind.height)
+            val taken = kind.group == group
+            assertEquals("$kind", if (taken) Status.OK else Status.BAD_REQUEST, post(newServer(kinds = MyPhotoKind.of(group)), kind = kind.prefix).status)
+            assertEquals(if (taken) listOf(kind) else emptyList(), pending.map { it.kind })
+        }
     }
 
     @Test

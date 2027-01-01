@@ -13,7 +13,14 @@ enum class TrackingRefreshIntent {
     /** App start or return to the front; no timer polling (both services penalise it, Spec 104 scope). */
     AUTOMATIC,
     USER_INITIATED,
-    INVALIDATED
+    INVALIDATED,
+
+    /**
+     * Spec 166 D21/D24: an automatic run for a connected tracker not in use ([trackersInUse]'s rule): only the marks held
+     * while its day was spent (or Simkl's write lock was on) are sent; nothing is pulled, and the run never settles (returns false). Sent only by
+     * [TrackingSyncScheduler].
+     */
+    HELD_MARKS
 }
 
 /**
@@ -66,14 +73,22 @@ data class TrackingProgressRefreshFailure(
 class TrackingProgressRefreshCoordinator @Inject constructor(
     private val providers: TrackingProgressProviderRegistry
 ) {
-    /** Refreshes every connected tracker; one failing never stops another. [oneAtATime] is for refreshes nobody waits on. */
+    /**
+     * Refreshes every connected tracker; one failing never stops another. [oneAtATime] is for refreshes nobody waits on.
+     * Trackers in [heldMarksOnly] get [TrackingRefreshIntent.HELD_MARKS] instead of [intent] (Spec 166 D21).
+     */
     suspend fun refreshConnected(
         intent: TrackingRefreshIntent,
-        oneAtATime: Boolean = false
+        oneAtATime: Boolean = false,
+        heldMarksOnly: Set<TrackingProviderId> = emptySet()
     ): List<TrackingProgressRefreshFailure> = supervisorScope {
         // The connection check is inside each tracker's guard: one tracker's failing check stops only that tracker.
         suspend fun refresh(provider: TrackingProgressProvider): TrackingProgressRefreshFailure? =
-            trackerCallFailure { if (provider.isAuthenticated.first()) provider.refresh(intent) }
+            trackerCallFailure {
+                if (provider.isAuthenticated.first()) {
+                    provider.refresh(if (provider.providerId in heldMarksOnly) TrackingRefreshIntent.HELD_MARKS else intent)
+                }
+            }
                 ?.let { TrackingProgressRefreshFailure(provider.providerId, it) }
         val all = providers.providers()
         if (oneAtATime) {

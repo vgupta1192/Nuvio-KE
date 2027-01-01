@@ -440,6 +440,39 @@ class InAppYouTubeExtractor @Inject constructor() {
             return null
         }
 
+        val bestProgressive = sortCandidates(progressive).firstOrNull()
+
+        // Probe every client's top candidates in parallel and take the best reachable
+        // pair. Token-free clients (visionos) win here even when gated clients score
+        // higher, because gated URLs fail the reachability probe.
+        kotlinx.coroutines.yield()
+        val chosenVideo = probeBestPerClient(adaptiveVideo)
+        val chosenAudio = if (chosenVideo != null) {
+            probeBestPerClient(adaptiveAudio, preferClient = chosenVideo.client)
+        } else null
+
+        if (chosenVideo != null) {
+            Log.d(TAG, "Trailer adaptive: ${chosenVideo.client}/${chosenVideo.height}p " +
+                "audio=${chosenAudio?.client ?: "none"}")
+            return TrailerPlaybackSource(videoUrl = chosenVideo.url, audioUrl = chosenAudio?.url)
+        }
+
+        // Adaptive failed (403) — fall back to HLS manifest (1080p, always works for COPPA/kids content).
+        // The manifests are only downloaded here, once the adaptive streams have failed (Spec 162 S12, A8 Y7-31).
+        pickBestManifest(manifestUrls)?.let {
+            return TrailerPlaybackSource(videoUrl = it.manifestUrl, audioUrl = null)
+        }
+
+        // No HLS available — try progressive (combined video+audio, usually low quality)
+        val resolvedProgressive = bestProgressive?.url?.let { resolveReachableUrl(it) }
+        if (resolvedProgressive != null) {
+            return TrailerPlaybackSource(videoUrl = resolvedProgressive, audioUrl = null)
+        }
+
+        return null
+    }
+
+    private suspend fun pickBestManifest(manifestUrls: List<Triple<String, Int, String>>): ManifestCandidate? {
         var bestManifest: ManifestCandidate? = null
         for ((clientKey, priority, manifestUrl) in manifestUrls) {
             try {
@@ -467,36 +500,7 @@ class InAppYouTubeExtractor @Inject constructor() {
                 }
             }
         }
-
-        val bestProgressive = sortCandidates(progressive).firstOrNull()
-
-        // Probe every client's top candidates in parallel and take the best reachable
-        // pair. Token-free clients (visionos) win here even when gated clients score
-        // higher, because gated URLs fail the reachability probe.
-        kotlinx.coroutines.yield()
-        val chosenVideo = probeBestPerClient(adaptiveVideo)
-        val chosenAudio = if (chosenVideo != null) {
-            probeBestPerClient(adaptiveAudio, preferClient = chosenVideo.client)
-        } else null
-
-        if (chosenVideo != null) {
-            Log.d(TAG, "Trailer adaptive: ${chosenVideo.client}/${chosenVideo.height}p " +
-                "audio=${chosenAudio?.client ?: "none"}")
-            return TrailerPlaybackSource(videoUrl = chosenVideo.url, audioUrl = chosenAudio?.url)
-        }
-
-        // Adaptive failed (403) — fall back to HLS manifest (1080p, always works for COPPA/kids content)
-        if (bestManifest != null) {
-            return TrailerPlaybackSource(videoUrl = bestManifest.manifestUrl, audioUrl = null)
-        }
-
-        // No HLS available — try progressive (combined video+audio, usually low quality)
-        val resolvedProgressive = bestProgressive?.url?.let { resolveReachableUrl(it) }
-        if (resolvedProgressive != null) {
-            return TrailerPlaybackSource(videoUrl = resolvedProgressive, audioUrl = null)
-        }
-
-        return null
+        return bestManifest
     }
 
     private fun getWatchConfig(html: String): WatchConfig {

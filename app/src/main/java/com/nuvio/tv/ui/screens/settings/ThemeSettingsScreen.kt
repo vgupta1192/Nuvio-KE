@@ -40,6 +40,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Text
 import com.nuvio.tv.LocaleCache
 import com.nuvio.tv.R
+import com.nuvio.tv.core.util.APP_LOCALE_TAGS
 import com.nuvio.tv.data.local.EpisodeOptionsStyle
 import com.nuvio.tv.data.local.UiScalePreference
 import com.nuvio.tv.domain.model.AppTheme
@@ -54,21 +55,11 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 
 private const val ROW_LANGUAGE = "appearance_language"
+private const val ROW_PROFILE_LANGUAGE = "appearance_profile_language"
 private const val ADVANCED_GROUP_KEY = "appearance"
 
 /** Interface scale stepper step, in percent (range: UiScalePreference). */
 private const val UI_SCALE_STEP = 5
-
-/**
- * The app languages the picker offers, stored as this tag. `res/xml/locale_config.xml` (read by the
- * system on API 33+) lists the same set, with Indonesian as `id` where this keeps the legacy `in`
- * that saved choices already hold (AppLocaleListTest pins the parity).
- */
-internal val APP_LOCALE_TAGS = listOf(
-    "en", "ru", "ar", "bg", "bs", "da", "de", "el", "es", "es-419", "hu", "fr", "in", "it",
-    "no", "pl", "pt-PT", "pt-BR", "tr", "uk", "cs", "sk", "sl", "sq", "sv", "ta", "ro", "ja",
-    "nl", "vi", "hi", "lt", "he", "zh-CN", "zh-TW"
-)
 
 private val SCREENSAVER_TIMEOUT_MINUTES = listOf(2, 5, 10)
 
@@ -95,38 +86,46 @@ fun ThemeSettingsContent(
     val context = LocalContext.current
     val toast = LocalMarqueeToast.current
     val languageRow = rememberSettingsReturnTarget(ROW_LANGUAGE)
+    val profileLanguageRow = rememberSettingsReturnTarget(ROW_PROFILE_LANGUAGE)
     val advancedGroups = settingsAdvancedGroups()
 
     var showFontDialog by remember { mutableStateOf(false) }
     var showLanguageDialog by remember { mutableStateOf(false) }
+    var showProfileLanguageDialog by remember { mutableStateOf(false) }
     var showTimeoutDialog by remember { mutableStateOf(false) }
     var showDimDialog by remember { mutableStateOf(false) }
     var showEpisodeStyleDialog by remember { mutableStateOf(false) }
-    var pendingLanguageRestart by remember { mutableStateOf(false) }
-
+    // The language to redraw in once its picker has closed.
+    var pendingLanguage by remember { mutableStateOf<String?>(null) }
 
     val strLanguageSystem = stringResource(R.string.appearance_language_system)
-    val supportedLocales = remember(strLanguageSystem) {
-        listOf(null to strLanguageSystem) + APP_LOCALE_TAGS.map { tag ->
+    val languages = remember {
+        APP_LOCALE_TAGS.map { tag ->
             val locale = Locale.forLanguageTag(tag)
             tag to locale.getDisplayName(locale).replaceFirstChar { it.uppercase() }
         }.sortedBy { it.second }
     }
     var selectedTag by remember {
-        mutableStateOf(
-            context.getSharedPreferences(LocaleCache.PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(LocaleCache.PREFS_KEY_TAG, null)?.takeIf { it.isNotEmpty() }
-        )
+        mutableStateOf(LocaleCache.tvTag(context).takeIf { it.isNotEmpty() })
     }
-    val currentLocaleName = supportedLocales.firstOrNull { it.first == selectedTag }?.second ?: strLanguageSystem
+    val currentLocaleName = languages.firstOrNull { it.first == selectedTag }?.second ?: strLanguageSystem
     val strRestartHint = stringResource(R.string.appearance_language_restart_hint)
 
-    LaunchedEffect(pendingLanguageRestart, showLanguageDialog) {
-        if (pendingLanguageRestart && !showLanguageDialog) {
+    // Draws the app in [tag] ("" = the system's) if it is not already, back on [row]: the restart rebuilds Settings.
+    fun useLanguage(tag: String, row: SettingsReturnRow) {
+        pendingLanguage = tag.takeIf { it != LocaleCache.localeTag }
+        if (pendingLanguage != null) row.mark()
+    }
+
+    val languagePickerOpen = showLanguageDialog || showProfileLanguageDialog
+    LaunchedEffect(pendingLanguage, languagePickerOpen) {
+        val tag = pendingLanguage
+        if (tag != null && !languagePickerOpen) {
             // Let the dialog window detach before recreating the Activity to avoid focus/window ANRs.
             delay(150)
+            LocaleCache.localeTag = tag
             context.findActivity()?.recreate() ?: toast?.show(strRestartHint)
-            pendingLanguageRestart = false
+            pendingLanguage = null
         }
     }
 
@@ -177,6 +176,18 @@ fun ThemeSettingsContent(
                 onClick = { showLanguageDialog = true },
                 modifier = Modifier.focusRequester(languageRow.requester)
             )
+        }
+        if (uiState.profileLanguage.offered) {
+            item(key = ROW_PROFILE_LANGUAGE) {
+                SettingsValueRow(
+                    title = stringResource(R.string.appearance_profile_language_title),
+                    subtitle = stringResource(R.string.appearance_profile_language_subtitle, uiState.profileLanguage.profileName),
+                    value = languages.firstOrNull { it.first == uiState.profileLanguage.tag }?.second
+                        ?: stringResource(R.string.appearance_profile_language_same),
+                    onClick = { showProfileLanguageDialog = true },
+                    modifier = Modifier.focusRequester(profileLanguageRow.requester)
+                )
+            }
         }
 
         item(key = "appearance_screen_section") {
@@ -276,22 +287,32 @@ fun ThemeSettingsContent(
     if (showLanguageDialog) {
         SettingsPickerPanel(
             title = stringResource(R.string.appearance_language_dialog_title),
-            options = supportedLocales.map { (tag, name) -> SettingsPickerOption(tag, name) },
+            options = (listOf<Pair<String?, String>>(null to strLanguageSystem) + languages)
+                .map { (tag, name) -> SettingsPickerOption(tag, name) },
             selectedValue = selectedTag,
             onSelect = { tag ->
-                val previousTag = selectedTag
-                val newTag = tag ?: ""
+                val newTag = tag.orEmpty()
                 context.getSharedPreferences(LocaleCache.PREFS_NAME, Context.MODE_PRIVATE)
                     .edit().putString(LocaleCache.PREFS_KEY_TAG, newTag).apply()
-                LocaleCache.localeTag = newTag
                 selectedTag = tag
-                if (previousTag != tag) {
-                    // The restart rebuilds Settings: focus comes back to this row.
-                    languageRow.mark()
-                    pendingLanguageRestart = true
-                }
+                // A profile with its own language keeps it; the others get the new one when they are picked.
+                if (uiState.profileLanguage.tag == null) useLanguage(newTag, languageRow)
             },
             onDismiss = { showLanguageDialog = false }
+        )
+    }
+
+    if (showProfileLanguageDialog) {
+        SettingsPickerPanel(
+            title = stringResource(R.string.appearance_profile_language_title),
+            options = listOf(
+                SettingsPickerOption<String?>(null, stringResource(R.string.appearance_profile_language_same), currentLocaleName)
+            ) + languages.map { (tag, name) -> SettingsPickerOption<String?>(tag, name) },
+            selectedValue = uiState.profileLanguage.tag,
+            onSelect = { tag ->
+                viewModel.selectProfileLanguage(tag) { useLanguage(tag ?: selectedTag.orEmpty(), profileLanguageRow) }
+            },
+            onDismiss = { showProfileLanguageDialog = false }
         )
     }
 

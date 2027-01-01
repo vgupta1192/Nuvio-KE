@@ -47,6 +47,9 @@ import kotlin.math.abs
 internal fun DiscoverUiState.selectedCatalog(): DiscoverCatalog? =
     discoverCatalogs.firstOrNull { it.key == selectedDiscoverCatalogKey }
 
+/** After a failed page, focus on [cell] asks for it again: a card other than [from], where focus was when it failed. */
+internal fun discoverAsksAgain(cell: Int, from: Int, cardCount: Int): Boolean = cell != from && cell < cardCount
+
 internal enum class DiscoverGridAction { None, LoadMore, Loading }
 
 /**
@@ -113,12 +116,14 @@ internal class DiscoverBand(
     // Read in draw (row alpha), in callbacks, and by Search through a row >= 1 derived state (Spec 38
     // Q4 B): a focus move recomposes the host only when it crosses row 1.
     val activeRow = mutableIntStateOf(grid.rowOf(settle.seedIndex))
+    // The cell that last took focus; unlike [focusedIndex], Back to the pills leaves it.
+    private val lastFocusedCell = mutableIntStateOf(focusedIndex.value)
     private val fastScrollColumn = mutableIntStateOf(0)
     val isFastScrolling = mutableStateOf(false)
     val requesters = StableRef(mutableMapOf<Int, FocusRequester>())
     val filterFocusRequester = FocusRequester()
 
-    // Load more: the cell the first new card will take, then (once it exists) the cell to focus.
+    // Load more, while its tile has focus: the cell the first new card will take, then (once it exists) the cell to focus.
     var pendingNewItemIndex by mutableStateOf<Int?>(null)
         private set
     var newItemFocusIndex by mutableStateOf<Int?>(null)
@@ -168,12 +173,15 @@ internal class DiscoverBand(
         newItemFocusIndex = null
     }
 
-    /** Load more was pressed: the first new card takes focus once it arrives. */
+    /**
+     * The page landed with focus on the Load more tile: the first new card takes focus, or the last card when the
+     * page brought none and the tile is gone.
+     */
     fun promoteNewItem(itemCount: Int) {
         val target = pendingNewItemIndex ?: return
-        if (itemCount <= target) return
+        if (itemCount == 0 || (itemCount <= target && grid.action != DiscoverGridAction.None)) return
         pendingNewItemIndex = null
-        newItemFocusIndex = target
+        newItemFocusIndex = minOf(target, itemCount - 1)
     }
 
     /**
@@ -199,6 +207,15 @@ internal class DiscoverBand(
         if (newItem != null) newItemFocusIndex = null else restoreFocus.value = false
     }
 
+    /**
+     * After a failed page: waits until focus moves to another card, so a failing addon is asked once per D-pad press,
+     * not in a loop (as [CatalogGridBand.awaitLoadMoreTurn]). The Load more tile does not count: OK asks there.
+     */
+    suspend fun awaitCardFocusMove() {
+        val from = lastFocusedCell.intValue
+        snapshotFlow { lastFocusedCell.intValue }.first { discoverAsksAgain(it, from, grid.items.size) }
+    }
+
     /** Auto-load once the last laid-out grid row is within two rows of the end. */
     suspend fun awaitNearEnd() {
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
@@ -210,11 +227,20 @@ internal class DiscoverBand(
      * tab's pills, or the host's own leading items above them), Type pill focused.
      */
     fun backToFilters() {
+        // Saved too: a later visit starts at the top, whatever catalog it shows.
+        focusedIndex.value = 0
         activeRow.intValue = 0
         scope.launch {
             listState.scrollToItem(0)
             filterFocusRequester.requestFocusAfterFrames()
         }
+    }
+
+    /** Retry on a failed first page. Its button leaves with the press, so the pills take focus first. */
+    fun retry() {
+        focusedIndex.value = 0
+        runCatching { filterFocusRequester.requestFocus() }
+        viewModel.retryDiscover()
     }
 
     fun selectType(type: String) {
@@ -235,6 +261,7 @@ internal class DiscoverBand(
     private fun onCellFocused(cell: Int) {
         activeRow.intValue = grid.rowOf(cell)
         focusedIndex.value = cell
+        lastFocusedCell.intValue = cell
     }
 
     val onItemFocused: (Int, ModernCarouselItem) -> Unit = { cell, item ->
@@ -244,7 +271,17 @@ internal class DiscoverBand(
     }
 
     // The tile never settles the hero: it keeps the last title (stage 11).
-    val onActionFocused: (Int) -> Unit = { cell -> onCellFocused(cell) }
+    val onActionFocused: (Int) -> Unit = { cell ->
+        onCellFocused(cell)
+        pendingNewItemIndex = cell
+    }
+
+    /** Focus moved off the tile: the page it waits for must not pull focus back. A tile the page replaced or ended is no move. */
+    val onActionLeft: () -> Unit = {
+        pendingNewItemIndex?.let {
+            if (grid.items.size <= it && grid.action != DiscoverGridAction.None) pendingNewItemIndex = null
+        }
+    }
 
     val onItemClick: (ModernCarouselItem) -> Unit = { item ->
         val payload = item.payload as? ModernPayload.Catalog
@@ -259,10 +296,7 @@ internal class DiscoverBand(
         item.metaPreview?.let { viewModel.posterOptions.show(it, grid.addonBaseUrl) }
     }
 
-    val onAction: () -> Unit = {
-        pendingNewItemIndex = grid.items.size
-        viewModel.loadNextDiscoverResults()
-    }
+    val onAction: () -> Unit = { viewModel.loadNextDiscoverResults() }
 
     fun onFastScrollingChanged(active: Boolean) {
         // Snapshot on drag start: the focused card scrolls away before landing.
@@ -339,6 +373,8 @@ internal fun rememberDiscoverBand(
 
     val addonBaseUrl = uiState.selectedCatalog()?.addonBaseUrl.orEmpty()
     val filterKey = "${uiState.selectedDiscoverType}|${uiState.selectedDiscoverCatalogKey}|${uiState.selectedDiscoverGenre}"
+    // A second copy of the same addon has the same catalog key at another address.
+    val positionKey = "$filterKey|$addonBaseUrl"
     val items = remember(uiState.discoverResults, filterKey, addonBaseUrl) {
         discoverCarouselItems(uiState.discoverResults, "discover|$filterKey", addonBaseUrl).asStable()
     }
@@ -369,7 +405,7 @@ internal fun rememberDiscoverBand(
             focusedIndex = focusedIndex,
             restoreFocus = restoreFocus,
             restoreOnResume = restoreOnResume,
-            initialFilterKey = filterKey,
+            initialFilterKey = positionKey,
             gridState = gridState,
             isItemWatchedState = isItemWatchedState,
             onNavigateToDetailState = onNavigateToDetailState
@@ -385,18 +421,20 @@ internal fun rememberDiscoverBand(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(filterKey, active) {
-        if (active) band.onFilterKey(filterKey) else band.dropPendingFocus()
+    LaunchedEffect(positionKey, active) {
+        if (active) band.onFilterKey(positionKey) else band.dropPendingFocus()
     }
     LaunchedEffect(active, band.restorePending, band.newItemFocusIndex, grid.cellCount, uiState.discoverLoading) {
         if (active) band.focusPendingCell()
     }
-    LaunchedEffect(items.size, band.pendingNewItemIndex) { band.promoteNewItem(items.size) }
+    LaunchedEffect(items.size, action, band.pendingNewItemIndex) { band.promoteNewItem(items.size) }
 
     // Infinite scroll: load the next page as the band nears the end.
     val shouldAutoLoad = active && uiState.discoverHasMore && !uiState.discoverLoadingMore && items.isNotEmpty()
-    LaunchedEffect(grid.rowCount, shouldAutoLoad) {
+    val pageFailures = uiState.discoverPageFailures
+    LaunchedEffect(grid.rowCount, shouldAutoLoad, pageFailures) {
         if (!shouldAutoLoad) return@LaunchedEffect
+        if (pageFailures > 0) band.awaitCardFocusMove()
         band.awaitNearEnd()
         viewModel.loadNextDiscoverResults()
     }

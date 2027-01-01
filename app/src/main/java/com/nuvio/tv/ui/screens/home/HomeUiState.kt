@@ -32,6 +32,13 @@ data class HomeUiState(
      * pass that built them; never goes back to false).
      */
     val collectionsLoaded: Boolean = false,
+    /**
+     * Spec 206: the last catalog load's first (eager) catalogs have all answered and no title waits
+     * for its tags, as of [homeRows]. False from the start of a load until the row pass that saw it.
+     */
+    val firstCatalogsSettled: Boolean = false,
+    /** Spec 206: the active profile has an age limit or content filters that hide titles (not a preview). */
+    val titlesLimited: Boolean = false,
     val modernLandscapePostersEnabled: Boolean = false,
     val homeImdbRatingsVisibility: HomeImdbRatingsVisibility = HomeImdbRatingsVisibility.SHOW_ALL,
     val heroItems: List<MetaPreview> = emptyList(),

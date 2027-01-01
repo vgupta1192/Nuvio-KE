@@ -14,6 +14,29 @@ internal object PlayerStartPosition {
         carriedOver?.takeIf { it > 0L } ?: savedResume()
 
     /**
+     * A8 Y1-5 (ysosrs 64f9908df): a start at or within [END_MARGIN_MS] of the file's real end belongs to
+     * another file or a bad save; judged once the player knows the duration, it starts from 0 instead.
+     */
+    fun pastTheEnd(startMs: Long, durationMs: Long): Boolean =
+        startMs > 0L && durationMs > 0L && startMs >= durationMs - END_MARGIN_MS
+
+    private const val END_MARGIN_MS = 5_000L
+
+    /**
+     * The start [pastTheEnd] judges at READY: only a saved resume. A position a rebuild or failover carried
+     * over is the live playhead (a rebuild in the credits, an error recovery near the end) and is left alone;
+     * upstream judges it too, but it finishes an error at the end before rebuilding (A8 Y7-36, deferred here).
+     */
+    fun savedStartToCheck(carriedOver: Long?, startMs: Long): Long = if (carriedOver != null) 0L else startMs
+
+    /**
+     * A saved resume [targetMs], already rewound as the Exo start is, that [pastTheEnd] rejects becomes 0. Used where
+     * a saved row is still pending once the duration is known (mpv's queued seek, Exo's late resume); mpv's main
+     * start at setMedia is not judged (Spec 162 deferred row).
+     */
+    fun withinTheFile(targetMs: Long, durationMs: Long): Long = if (pastTheEnd(targetMs, durationMs)) 0L else targetMs
+
+    /**
      * Spec 57 D4: whether a source switch or failover reads the saved resume. Not when the live position seeded
      * the switch, and not while a "Start from beginning" session has saved no progress yet (the saved row is the
      * old resume point the viewer turned down).

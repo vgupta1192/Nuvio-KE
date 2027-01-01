@@ -1,6 +1,7 @@
 package com.nuvio.tv.core.server
 
 import android.content.Context
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.core.util.booleanField
 import com.nuvio.tv.core.util.stringElements
 import fi.iki.elonen.NanoHTTPD
@@ -30,6 +31,9 @@ class AddonConfigServer(
 
     private val pendingChanges = PendingChangeStore<PendingAddonChange>()
 
+    /** What the phone page last loaded ([PendingAddonChange.served]). */
+    @Volatile private var servedState: PageState? = null
+
     fun confirmChange(id: String) {
         pendingChanges[id]?.status = AddonChangeStatus.CONFIRMED
     }
@@ -54,9 +58,7 @@ class AddonConfigServer(
             method == Method.GET && path.isEmpty() -> serveWebPage()
             method == Method.GET && path == "logo.png" -> pngOrNotFound(logoProvider?.invoke())
             method == Method.GET && path == "api/state" -> servePageState()
-            method == Method.GET && path == "api/addons" -> serveAddonList()
             method == Method.POST && path == "api/addons" -> handleAddonUpdate(session)
-            method == Method.GET && path == "api/collections" -> serveCollections()
             method == Method.GET && path == "api/tmdb/metadata" -> serveTmdbMetadata(session)
             method == Method.GET && path == "api/tmdb/search" -> serveTmdbSearch(session)
             method == Method.GET && path.startsWith(STATUS_PATH) -> serveChangeStatus(path)
@@ -72,18 +74,9 @@ class AddonConfigServer(
         )
     }
 
-    private fun serveCollections(): Response {
-        val collections = currentPageStateProvider().collections
-        return jsonResponse(Response.Status.OK, configServerJson.encodeToString(collections))
-    }
-
-    private fun serveAddonList(): Response {
-        val addons = currentPageStateProvider().addons
-        return jsonResponse(Response.Status.OK, configServerJson.encodeToString(addons))
-    }
-
     private fun servePageState(): Response {
         val state = currentPageStateProvider()
+        servedState = state
         return jsonResponse(Response.Status.OK, configServerJson.encodeToString(state))
     }
 
@@ -123,7 +116,7 @@ class AddonConfigServer(
     // two PENDING records, and a malformed body (413/400 from withJsonBody) never
     // invalidates an earlier pending proposal.
     private fun handleAddonUpdate(session: IHTTPSession): Response = session.withJsonBody(
-        invalidBodyMessage = { context.getString(com.nuvio.tv.R.string.web_error_invalid_request_body) }
+        invalidBodyMessage = { context.appLanguageContext().getString(com.nuvio.tv.R.string.web_error_invalid_request_body) }
     ) { parsed ->
         val currentState = currentPageStateProvider()
         val urls = sanitizeProposedAddonUrls(
@@ -131,7 +124,7 @@ class AddonConfigServer(
             installedUrls = currentState.addons.map { it.url }.toSet()
         )
         val catalogOrderKeys = parseStringList(parsed["catalogOrderKeys"])
-        val disabledCatalogKeys = parseStringList(parsed["disabledCatalogKeys"])
+        val disabledCatalogKeys = (parsed["disabledCatalogKeys"] as? JsonArray)?.let(::parseStringList)
         // JSON null mirrors Gson's absent-field behavior: no collections
         // proposal. An explicit clear must send an empty array.
         val collectionsJson = parsed["collections"]?.takeIf { it !is JsonNull }?.toString()
@@ -140,6 +133,7 @@ class AddonConfigServer(
         val change = sanitizePendingAddonChange(
             mode = webConfigMode,
             proposedChange = PendingAddonChange(
+                served = servedState ?: currentState,
                 proposedUrls = urls,
                 proposedCatalogOrderKeys = catalogOrderKeys,
                 proposedDisabledCatalogKeys = disabledCatalogKeys,

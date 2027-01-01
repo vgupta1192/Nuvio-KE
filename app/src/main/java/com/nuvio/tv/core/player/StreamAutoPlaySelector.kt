@@ -30,11 +30,12 @@ object StreamAutoPlaySelector {
      * Whether auto-play may pick [stream]: the rule the Stream screen's press opens by
      * (`StreamPlaybackInfo.hasTarget`, Spec 84 S2; Spec 86 R8): a url, or a torrent with its info
      * hash (a magnet or `torrent:` link with no readable hash opens nothing). External links (error
-     * pages, web links) never auto-play.
+     * pages, web links) never auto-play. A built-in Usenet row opens its release target (Spec 163 U3c).
      */
     private fun isPlayable(stream: Stream): Boolean {
         if (stream.isExternal()) return false
-        return stream.getStreamUrl() != null || (stream.isTorrent() && stream.getEffectiveInfoHash() != null)
+        return stream.getStreamUrl() != null || stream.usenet != null ||
+            (stream.isTorrent() && stream.getEffectiveInfoHash() != null)
     }
 
     fun selectAutoPlayStream(
@@ -60,13 +61,18 @@ object StreamAutoPlaySelector {
             StreamAutoPlaySource.INSTALLED_ADDONS_ONLY -> streams.filter { it.addonName in installedAddonNames }
         }
         // The addon allow-list only narrows installed-addon streams; groups under
-        // other names are not subject to it.
+        // other names are not subject to it. It stores display names, so a renamed or removed addon
+        // leaves a stale one: those are skipped, and a list of stale names alone reads as All, as the
+        // Allowed addons panel shows it (Spec 219 L10-05). With no installed list (not loaded yet)
+        // nothing can be told stale: the list holds as saved, for all but built-in Usenet rows.
+        val listLoaded = installedAddonNames.isNotEmpty()
+        val allowedAddons = if (listLoaded) selectedAddons intersect installedAddonNames else selectedAddons
         // Spec 65 P5 / Spec 86 R7: a demoted stream (recently failed, or reported uncached) goes
         // behind the rest in every step (binge group, first stream, regex, and after the quality
         // rank), never out.
         val candidateStreams = sourceScopedStreams.filter { stream ->
-            val isAddonStream = stream.addonName in installedAddonNames
-            !isAddonStream || selectedAddons.isEmpty() || stream.addonName in selectedAddons
+            val isAddonStream = if (listLoaded) stream.addonName in installedAddonNames else stream.usenet == null
+            !isAddonStream || allowedAddons.isEmpty() || stream.addonName in allowedAddons
         }.demotedLast(demoted)
         if (candidateStreams.isEmpty()) return null
 

@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Icon
 import com.nuvio.tv.R
+import com.nuvio.tv.domain.contentfilter.ContentFilterSettings
 import com.nuvio.tv.ui.components.errorStateText
 import com.nuvio.tv.ui.components.marquee.MarqueeBackdropImage
 import com.nuvio.tv.ui.components.marquee.MarqueeMessage
@@ -69,22 +70,39 @@ private val BAND_TITLE_BAR = DpSize(300.dp, 16.dp)
 private const val CONTENT_ENTER_MS = 320
 
 /**
+ * The pick the loading page may draw. While the content filters [mayHide] the title, only over a backdrop handed over by a
+ * card, which was on screen: a hidden title opened from outside must not show its picture before it is judged (Spec 211 D3).
+ */
+internal fun loadingPick(handedOver: String?, picked: String?, mayHide: Boolean): String? =
+    picked.takeUnless { mayHide && handedOver.isNullOrBlank() }
+
+/**
  * Detail loading state: the backdrop handed over from Home ([backdropUrl], cropped and
  * scrimmed as the first frame) under a static skeleton in the first-frame geometry: the info
  * column (eyebrow, title, meta, MDBList's ratings line when [ratingsLine] (Spec 105 C1, reserved), source line,
  * 3 description lines (2 with [ratingsLine], D27), credit, primary + 3 glass buttons), then the episodes band (title bar + 208x117 cards).
- * Black without a backdrop.
+ * Black without a backdrop. [pickedBackdrop]: the viewer's pick for this title (Spec 211), drawn instead.
  */
 @Composable
-internal fun DetailLoadingState(backdropUrl: String?, modifier: Modifier = Modifier, ratingsLine: Boolean = false) {
+internal fun DetailLoadingState(
+    backdropUrl: String?,
+    modifier: Modifier = Modifier,
+    ratingsLine: Boolean = false,
+    pickedBackdrop: String? = null
+) {
     val marquee = NuvioTheme.marquee
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(NuvioPrimitives.black)
     ) {
-        if (!backdropUrl.isNullOrBlank()) {
-            MarqueeBackdropImage(url = backdropUrl, focal = DETAIL_FOCAL, modifier = Modifier.fillMaxSize())
+        if (!backdropUrl.isNullOrBlank() || pickedBackdrop != null) {
+            MarqueeBackdropImage(
+                url = backdropUrl?.takeIf { it.isNotBlank() },
+                focal = DETAIL_FOCAL,
+                modifier = Modifier.fillMaxSize(),
+                pickedUrl = pickedBackdrop
+            )
             MarqueeScrims(
                 leftStops = marquee.scrimLeftDetailStops,
                 bottomStops = marquee.scrimBottomDetailStops,
@@ -171,12 +189,13 @@ internal fun DetailContentEnter(
     animate: Boolean,
     backdropUrl: String?,
     ratingsLine: Boolean = false,
+    pickedBackdrop: String? = null,
     content: @Composable () -> Unit
 ) {
     val alpha = remember { Animatable(if (animate) 0f else 1f) }
     val entering by remember { derivedStateOf { alpha.value < 1f } }
     LaunchedEffect(alpha) { alpha.animateTo(1f, tween(CONTENT_ENTER_MS)) }
-    if (entering) DetailLoadingState(backdropUrl = backdropUrl, ratingsLine = ratingsLine)
+    if (entering) DetailLoadingState(backdropUrl = backdropUrl, ratingsLine = ratingsLine, pickedBackdrop = pickedBackdrop)
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -214,7 +233,8 @@ private const val LOCK_DISC_FILL_ALPHA = 0.10f
 /**
  * Spec 64 D13 block, instead of the page for a title outside the active profile's rating limit:
  * Home's message block on black (no artwork) under a lock disc, the title's name as the eyebrow,
- * why it is out (its rating against the limit's ceiling, or unrated), Back focused, and Switch
+ * why it is out (its rating against the limit's ceiling, the rating the other countries overrule
+ * (Spec 167 A), or unrated), Back focused, and Switch
  * profile to Who's watching (the PIN stays the way out).
  */
 @Composable
@@ -225,11 +245,12 @@ internal fun DetailRatingBlockState(
     modifier: Modifier = Modifier
 ) {
     val name = block.limit.profileName ?: stringResource(R.string.rating_limit_profile_fallback)
-    val body = if (block.rating != null) {
-        val (movieCeiling, tvCeiling) = block.limit.cap.ceiling()
-        stringResource(R.string.detail_rating_block_rated, block.rating, name, movieCeiling, tvCeiling)
-    } else {
-        stringResource(R.string.detail_rating_block_unrated, name)
+    val (movieCeiling, tvCeiling) = block.limit.cap.ceiling()
+    val body = when {
+        block.rating == null -> stringResource(R.string.detail_rating_block_unrated, name)
+        block.abroadAge != null ->
+            stringResource(R.string.detail_rating_block_overruled, block.rating, block.abroadAge, name, movieCeiling, tvCeiling)
+        else -> stringResource(R.string.detail_rating_block_rated, block.rating, name, movieCeiling, tvCeiling)
     }
     BlockedTitleMessage(block.title, name, body, onBack, onSwitchProfile, modifier)
 }
@@ -262,7 +283,7 @@ private fun BlockedTitleMessage(
 /**
  * Spec 117 P8: what Detail shows when the content filters keep a title from opening, in the rating
  * block's layout. [DetailFilterBlock.Hidden] (M1 stage 7): lock disc, "Not on <name>'s profile", the
- * packs that hide it, Back focused and Switch profile. [DetailFilterBlock.Unchecked] (stage 7b, D36):
+ * packs that hide it (a hidden title: Spec 167 M1 stage c-blocked's line), Back focused and Switch profile. [DetailFilterBlock.Unchecked] (stage 7b, D36):
  * no lock, "Couldn't check this title", Retry focused ([onRetry] reloads) and Back.
  */
 @Composable
@@ -275,12 +296,18 @@ internal fun DetailFilterBlockState(
 ) {
     val name = block.profileName ?: stringResource(R.string.rating_limit_profile_fallback)
     when (block) {
-        is DetailFilterBlock.Hidden -> {
+        // Spec 167 C (M1 stage c-blocked): a title hidden from its page says so, whatever packs also hit.
+        is DetailFilterBlock.Hidden -> if (ContentFilterSettings.HIDDEN_TITLES_ID in block.packIds) {
+            BlockedTitleMessage(
+                block.title, name, stringResource(R.string.detail_filter_block_hidden_title, name), onBack, onSwitchProfile, modifier
+            )
+        } else {
             val resources = LocalContext.current.resources
             val myWords = stringResource(R.string.content_filter_my_words)
             val unknown = stringResource(R.string.content_filter_badge_unknown)
+            val hiddenTitles = stringResource(R.string.content_filters_hidden_titles)
             val packs = block.packIds.map { id ->
-                filterPackName(id, { builtInPackNameRes(it)?.let(resources::getString) }, block.ownPackNames, myWords, unknown)
+                filterPackName(id, { builtInPackNameRes(it)?.let(resources::getString) }, block.ownPackNames, myWords, unknown, hiddenTitles)
             }.distinct().joinToString()
             BlockedTitleMessage(
                 block.title, name, stringResource(R.string.detail_filter_block_hidden, name, packs), onBack, onSwitchProfile, modifier

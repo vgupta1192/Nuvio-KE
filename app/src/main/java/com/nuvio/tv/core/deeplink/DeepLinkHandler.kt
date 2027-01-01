@@ -5,6 +5,7 @@ import com.nuvio.tv.R
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.network.tls.AddonCertPinKeeper
 import com.nuvio.tv.core.network.tls.addonServerLabel
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.domain.repository.AddonRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
@@ -25,18 +26,18 @@ class DeepLinkHandler @Inject constructor(
                 addonRepository.addAddon(manifestUrl)
                 val addonName = result.data.displayName.ifBlank { result.data.baseUrl }
                 DeepLinkInstallResult.Success(
-                    context.getString(R.string.addon_install_success, addonName)
+                    context.appLanguageContext().getString(R.string.addon_install_success, addonName)
                 )
             }
             is NetworkResult.Error -> DeepLinkInstallResult.Error(
                 if (result.certificate) {
                     // Host only: the address carries the addon's keys.
-                    context.getString(R.string.addon_install_link_certificate, addonServerLabel(manifestUrl).orEmpty())
+                    context.appLanguageContext().getString(R.string.addon_install_link_certificate, addonServerLabel(manifestUrl).orEmpty())
                 } else {
                     result.message
                 }
             )
-            NetworkResult.Loading -> DeepLinkInstallResult.Error(context.getString(R.string.addon_error_invalid_url))
+            NetworkResult.Loading -> DeepLinkInstallResult.Error(context.appLanguageContext().getString(R.string.addon_error_invalid_url))
         }
     }
 }

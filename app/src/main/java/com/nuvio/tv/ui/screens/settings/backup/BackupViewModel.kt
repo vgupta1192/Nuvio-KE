@@ -87,8 +87,8 @@ internal sealed interface BackupPanel {
     /** b3: the first entry, or [confirming] the second; [mismatch] after a second entry that differed. */
     data class SetPin(val toPhone: Boolean, val summary: BackupSummary?, val confirming: Boolean = false, val mismatch: Boolean = false, val working: Boolean = false) : BackupPanel
 
-    /** b4. */
-    data class Saved(val backup: SavedBackup, val summary: BackupSummary?, val sealed: Boolean) : BackupPanel
+    /** b4. [photosLeftOut]: poster photos that did not fit (Spec 212 D9). */
+    data class Saved(val backup: SavedBackup, val summary: BackupSummary?, val sealed: Boolean, val photosLeftOut: Int = 0) : BackupPanel
 
     /** b13 and the backup failures. */
     data class CantBackUp(val problem: BackupProblem) : BackupPanel
@@ -251,7 +251,13 @@ internal class BackupViewModel @Inject constructor(
             val counts = summary ?: exporter.summary()
             when (result) {
                 is BackupExportResult.Saved ->
-                    if (toPhone) showPhone(BackupPhoneMode.SAVE) else _panel.value = BackupPanel.Saved(result.backup, counts, sealed = pin != null)
+                    // On the way to the phone the card comes first when photos stayed out: only it says so, and the
+                    // phone is one press away on it (the code's panel has no room for the line).
+                    if (toPhone && result.photosLeftOut == 0) {
+                        showPhone(BackupPhoneMode.SAVE)
+                    } else {
+                        _panel.value = BackupPanel.Saved(result.backup, counts, sealed = pin != null, result.photosLeftOut)
+                    }
                 is BackupExportResult.TooLarge -> _panel.value = BackupPanel.CantBackUp(
                     BackupProblem.TooLarge(
                         profileName = result.profile?.let { id -> counts?.profiles?.firstOrNull { it.id == id }?.name },

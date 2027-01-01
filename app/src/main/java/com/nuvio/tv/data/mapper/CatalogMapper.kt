@@ -1,6 +1,8 @@
 package com.nuvio.tv.data.mapper
 
 import com.nuvio.tv.data.remote.dto.MetaPreviewDto
+import com.nuvio.tv.data.remote.dto.keywordNamesOrNull
+import com.nuvio.tv.data.remote.dto.tmdbIdOrNull
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.PosterShape
@@ -40,6 +42,8 @@ fun MetaPreviewDto.toDomainOrNull(catalogType: String, sourceAddonBaseUrl: Strin
         behaviorHints = mapBehaviorHints(behaviorHints),
         trailers = trailersList,
         trailerYtIds = trailersList.mapNotNull { it.ytId }.distinct(),
-        sourceAddonBaseUrl = sourceAddonBaseUrl
+        sourceAddonBaseUrl = sourceAddonBaseUrl,
+        tmdbId = tmdbIdOrNull(),
+        tmdbKeywordNames = keywordNamesOrNull()
     )
 }

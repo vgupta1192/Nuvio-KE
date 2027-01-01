@@ -119,4 +119,73 @@ class FrameRateUtilsTest {
         assertFalse(state.record(DisplayModeValues(1920, 1080, 60f)))
         assertEquals(DisplayModeValues(1920, 1080, 60f), state.take())
     }
+
+    // Spec 164 S5 (A8 Y1-3): the switch counts as done only once the mode id left the pre-request mode.
+
+    @Test
+    fun `the old mode within tolerance is not a finished switch`() {
+        // 24 Hz (id 2) asked to go to 23.976 (id 1): 24 is within tolerance of 23.976.
+        assertFalse(FrameRateUtils.switchReported(2, 24f, expectedModeId = 1, expectedHz = 23.976f, fromModeId = 2))
+        assertTrue(FrameRateUtils.switchReported(1, 23.976f, expectedModeId = 1, expectedHz = 23.976f, fromModeId = 2))
+        // 60 -> 59.94 the same way.
+        assertFalse(FrameRateUtils.switchReported(4, 60f, expectedModeId = 3, expectedHz = 59.94f, fromModeId = 4))
+    }
+
+    @Test
+    fun `a renumbered mode at the target rate counts once it left the old id`() {
+        assertTrue(FrameRateUtils.switchReported(9, 23.976f, expectedModeId = 1, expectedHz = 23.976f, fromModeId = 2))
+        assertFalse(FrameRateUtils.switchReported(9, 50f, expectedModeId = 1, expectedHz = 23.976f, fromModeId = 2))
+        // No pre-request id known: tolerance alone, as before.
+        assertTrue(FrameRateUtils.switchReported(2, 24f, expectedModeId = 1, expectedHz = 23.976f, fromModeId = null))
+    }
+
+    // Spec 164 S5 (A8 Y1-8): the plan wouldSwitchDisplayMode reads is the one the switch uses.
+
+    private val uhdModes = listOf(
+        mode(1, 3840, 2160, 23.976f),
+        mode(2, 3840, 2160, 24f),
+        mode(3, 3840, 2160, 50f),
+        mode(4, 3840, 2160, 59.94f),
+        mode(5, 1920, 1080, 59.94f)
+    )
+
+    private fun plannedId(active: Display.Mode, fps: Float, resolutionMatching: Boolean = false, w: Int? = null, h: Int? = null) =
+        FrameRateUtils.planDisplayMode(active, uhdModes, fps, w, h, resolutionMatching).choice?.mode?.modeId
+
+    @Test
+    fun `a panel already at the film rate plans its own mode`() {
+        assertEquals(1, plannedId(uhdModes[0], 24000f / 1001f))
+        assertEquals(4, plannedId(uhdModes[3], 60000f / 1001f))
+    }
+
+    @Test
+    fun `a panel at another rate plans the film rate`() {
+        assertEquals(1, plannedId(uhdModes[3], 24000f / 1001f))
+        assertEquals(3, plannedId(uhdModes[3], 25f)) // 50 Hz, a clean double
+    }
+
+    @Test
+    fun `a single mode at the active size plans nothing without resolution matching`() {
+        assertNull(plannedId(uhdModes[4], 24000f / 1001f))
+    }
+
+    @Test
+    fun `resolution matching keeps a clean match in the video's own size family`() {
+        val plan = FrameRateUtils.planDisplayMode(uhdModes[4], uhdModes, 24000f / 1001f, 3840, 2160, true)
+        assertEquals(1, plan.choice?.mode?.modeId)
+        assertNull(plan.widenedFrom)
+    }
+
+    @Test
+    fun `resolution matching without a video size plans from the active size`() {
+        assertEquals(1, plannedId(uhdModes[3], 24000f / 1001f, resolutionMatching = true))
+        assertEquals(1, plannedId(uhdModes[3], 24000f / 1001f, resolutionMatching = true, w = 0, h = 0))
+    }
+
+    @Test
+    fun `resolution matching widens for a clean cadence and says which family it left`() {
+        val plan = FrameRateUtils.planDisplayMode(uhdModes[4], uhdModes, 24000f / 1001f, 1920, 1080, true)
+        assertEquals(1, plan.choice?.mode?.modeId)
+        assertEquals(FrameRateUtils.ModeMatchQuality.PULLDOWN, plan.widenedFrom)
+    }
 }

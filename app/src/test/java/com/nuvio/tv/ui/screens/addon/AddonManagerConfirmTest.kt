@@ -2,6 +2,7 @@ package com.nuvio.tv.ui.screens.addon
 
 import android.content.Context
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.nuvio.tv.MainDispatcherRule
 import com.nuvio.tv.R
@@ -19,6 +20,7 @@ import com.nuvio.tv.core.server.AddonWebConfigMode
 import com.nuvio.tv.core.server.DeviceIpAddress
 import com.nuvio.tv.core.server.PageState
 import com.nuvio.tv.core.server.PendingAddonChange
+import com.nuvio.tv.core.server.configServerJson
 import com.nuvio.tv.core.sync.HomeCatalogSettingsSyncService
 import com.nuvio.tv.data.local.CollectionsDataStore
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
@@ -26,7 +28,13 @@ import com.nuvio.tv.data.local.ProfileDataStoreFactory
 import com.nuvio.tv.data.local.TestPreferencesDataStore
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.CatalogDescriptor
+import com.nuvio.tv.domain.model.Collection
+import com.nuvio.tv.domain.model.CollectionFolder
 import com.nuvio.tv.domain.model.ContentType
+import com.nuvio.tv.domain.model.TmdbCollectionFilters
+import com.nuvio.tv.domain.model.TmdbCollectionMediaType
+import com.nuvio.tv.domain.model.TmdbCollectionSource
+import com.nuvio.tv.domain.model.TmdbCollectionSourceType
 import com.nuvio.tv.domain.model.UserProfile
 import com.nuvio.tv.domain.repository.AddonRepository
 import io.mockk.coEvery
@@ -39,11 +47,16 @@ import io.mockk.unmockkAll
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -52,6 +65,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * L5-09/30 / FR-25: confirming a QR proposal writes the synced disabled-key list once
@@ -67,6 +82,7 @@ class AddonManagerConfirmTest {
     val mainDispatcherRule = MainDispatcherRule()
 
     private val disabledKey = stringPreferencesKey("disabled_home_catalog_keys")
+    private val orderKey = stringPreferencesKey("home_catalog_order_keys")
     private val addonUrl = "https://addon.example"
     private val two = "addon_movie_two"
     private val collectionKey = "collection_c"
@@ -95,12 +111,14 @@ class AddonManagerConfirmTest {
     private val pageState = slot<() -> PageState>()
     private val context = mockk<Context>(relaxed = true).also {
         // loadLogoBytes swallows this; a relaxed InputStream would loop forever in readBytes.
-        every { it.resources } throws IllegalStateException("no resources in unit tests")
+        every { it.resources.openRawResource(any()) } throws IllegalStateException("no resources in unit tests")
         // Reload results, told apart by text.
         every { it.getString(R.string.addon_reload_failed, any()) } returns "failed"
         every { it.getString(R.string.addon_reload_done, any()) } returns "reloaded"
     }
     private val onChangeProposed = slot<(PendingAddonChange) -> Unit>()
+    private val configServer = mockk<AddonConfigServer>(relaxed = true)
+    private val storedCollections = MutableStateFlow<List<Collection>>(emptyList())
 
     private fun startServer() {
         mockkObject(DeviceIpAddress, QrCodeGenerator, AddonConfigServer.Companion)
@@ -110,8 +128,11 @@ class AddonManagerConfirmTest {
             AddonConfigServer.startOnAvailablePort(
                 any(), any(), capture(pageState), capture(onChangeProposed), any(), any(), any(), any(), any()
             )
-        } returns mockk(relaxed = true)
+        } returns configServer
     }
+
+    private suspend fun storedList(key: Preferences.Key<String>): List<String> =
+        store.data.first()[key]?.let { Json.decodeFromString<List<String>>(it) }.orEmpty()
 
     @After
     fun tearDown() {
@@ -126,6 +147,7 @@ class AddonManagerConfirmTest {
         viewModel.startQrMode(AddonWebConfigMode.FULL)
         onChangeProposed.captured(
             PendingAddonChange(
+                served = pageState.captured(),
                 proposedUrls = listOf(addonUrl),
                 proposedDisabledCatalogKeys = listOf(two),
                 proposedDisabledCollectionKeys = listOf(collectionKey)
@@ -142,6 +164,24 @@ class AddonManagerConfirmTest {
     }
 
     @Test
+    fun `a reject once the save has started changes nothing`() = runTest(mainDispatcherRule.dispatcher) {
+        startServer()
+        val viewModel = viewModel()
+        advanceUntilIdle()
+        viewModel.startQrMode(AddonWebConfigMode.FULL)
+        val save = PendingAddonChange(served = pageState.captured(), proposedUrls = listOf(addonUrl))
+        onChangeProposed.captured(save)
+
+        viewModel.confirmPendingChange()
+        viewModel.rejectPendingChange()
+        assertNotNull(viewModel.uiState.value.pendingChange)
+        advanceUntilIdle()
+
+        verify(exactly = 0) { configServer.rejectChange(any()) }
+        verify(exactly = 1) { configServer.confirmChange(save.id) }
+    }
+
+    @Test
     fun `an addon that loaded after the page was served is not removed`() = runTest(mainDispatcherRule.dispatcher) {
         val late = "https://late.example"
         val other = "https://other.example"
@@ -150,17 +190,189 @@ class AddonManagerConfirmTest {
         val viewModel = viewModel()
         advanceUntilIdle()
         viewModel.startQrMode(AddonWebConfigMode.FULL)
-        pageState.captured() // the phone loads the page: addon + other; late still loading
+        val served = pageState.captured() // the phone loads the page: addon + other; late still loading
         installed.value = listOf(addon(), addon(other), addon(late))
-        advanceUntilIdle()
+        runCurrent()
 
-        onChangeProposed.captured(PendingAddonChange(proposedUrls = listOf(addonUrl)))
+        onChangeProposed.captured(PendingAddonChange(served = served, proposedUrls = listOf(addonUrl)))
         assertEquals(listOf(other), viewModel.uiState.value.pendingChange?.removedUrls)
         viewModel.confirmPendingChange()
         advanceUntilIdle()
 
         coVerify(exactly = 1) { addonRepository.spliceAddonOrder(listOf(addonUrl), listOf(other)) }
     }
+
+    @Test
+    fun `showing the last hidden catalog again is a change, a save without the list is not`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            store.edit { it[disabledKey] = """["$two"]""" }
+            startServer()
+            val viewModel = viewModel()
+            advanceUntilIdle()
+            viewModel.startQrMode(AddonWebConfigMode.FULL)
+            val save = PendingAddonChange(served = pageState.captured(), proposedUrls = listOf(addonUrl))
+
+            onChangeProposed.captured(save)
+            assertEquals(emptyList<String>(), viewModel.uiState.value.pendingChange?.enabledCatalogNames)
+            assertEquals(listOf(two), viewModel.uiState.value.pendingChange?.proposedDisabledCatalogKeys)
+            onChangeProposed.captured(save.copy(proposedDisabledCatalogKeys = emptyList()))
+            assertEquals(listOf("two • Addon"), viewModel.uiState.value.pendingChange?.enabledCatalogNames)
+            viewModel.confirmPendingChange()
+            advanceUntilIdle()
+
+            assertEquals(emptyList<String>(), storedList(disabledKey))
+        }
+
+    @Test
+    fun `a save keeps the order and hidden state of catalogs the page did not show, but not a removed addon's`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            val off = "https://off.example"
+            val offGone = "https://offgone.example"
+            val late = "https://late.example"
+            installed.value = listOf(addon(), addon(off).copy(enabled = false), addon(offGone).copy(enabled = false))
+            val one = "addon_movie_one"
+            store.edit {
+                it[orderKey] = """["${late}_movie_one","$two","${off}_movie_two","$one","${offGone}_movie_one","mdblist_7"]"""
+                // $two is hidden under its old key format; the page shows it as hidden and the user shows it again.
+                it[disabledKey] = """["${addonUrl}_movie_two_two","${off}_movie_one","${offGone}_movie_one","${late}_movie_two","mdblist_7"]"""
+            }
+            startServer()
+            val viewModel = viewModel()
+            advanceUntilIdle()
+            viewModel.startQrMode(AddonWebConfigMode.FULL)
+            val served = pageState.captured()
+            assertEquals(listOf(two, one), served.catalogs.map { it.key })
+            assertEquals(listOf(true, false), served.catalogs.map { it.isDisabled })
+            installed.value = installed.value + addon(late)
+            runCurrent()
+            // The real one emits the shorter list before it returns.
+            coEvery { addonRepository.spliceAddonOrder(any(), any()) } coAnswers {
+                installed.value = installed.value.filterNot { it.baseUrl in secondArg<List<String>>() }
+                delay(1) // the screen has seen it
+            }
+
+            onChangeProposed.captured(
+                PendingAddonChange(
+                    served = served,
+                    proposedUrls = listOf(addonUrl, off),
+                    proposedCatalogOrderKeys = listOf(one, two),
+                    proposedDisabledCatalogKeys = listOf(one)
+                )
+            )
+            val pending = viewModel.uiState.value.pendingChange!!
+            assertEquals(listOf(offGone), pending.removedUrls)
+            assertEquals(listOf("one • Addon"), pending.disabledCatalogNames)
+            assertEquals(listOf("two • Addon"), pending.enabledCatalogNames)
+            viewModel.confirmPendingChange()
+            advanceUntilIdle()
+
+            assertEquals(
+                listOf("${late}_movie_one", one, "mdblist_7", two, "${off}_movie_two"),
+                storedList(orderKey)
+            )
+            assertEquals(
+                setOf(one, "${off}_movie_one", "${late}_movie_two", "mdblist_7"),
+                storedList(disabledKey).toSet()
+            )
+        }
+
+    @Test
+    fun `a TMDB source's exclude filters survive the trip to the phone page and back`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            val filters = TmdbCollectionFilters(
+                withGenres = "28",
+                withoutGenres = "16",
+                withoutKeywords = "9715",
+                withoutCompanies = "2",
+                withoutWatchProviders = "8|337"
+            )
+            val source = TmdbCollectionSource(
+                sourceType = TmdbCollectionSourceType.DISCOVER,
+                title = "Action",
+                mediaType = TmdbCollectionMediaType.MOVIE,
+                filters = filters
+            )
+            storedCollections.value = listOf(
+                Collection(id = "c", title = "Mine", folders = listOf(CollectionFolder(id = "f", title = "F", sources = listOf(source))))
+            )
+            startServer()
+            val viewModel = viewModel()
+            advanceUntilIdle()
+            viewModel.startQrMode(AddonWebConfigMode.FULL)
+
+            val json = configServerJson.encodeToString(pageState.captured().collections)
+            val back = CollectionsDataStore(context, mockk(), mockk(relaxed = true)).importFromJson(json)
+
+            assertEquals(filters, (back.single().folders.single().sources.single() as TmdbCollectionSource).filters)
+        }
+
+    @Test
+    fun `the page names each catalog's addon and catalog id, underscores included`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            installed.value = listOf(addon().copy(id = "org.my_addon"))
+            startServer()
+            val viewModel = viewModel()
+            advanceUntilIdle()
+            viewModel.startQrMode(AddonWebConfigMode.FULL)
+
+            val catalog = pageState.captured().catalogs.first()
+            assertEquals("org.my_addon" to "one", catalog.addonId to catalog.catalogId)
+        }
+
+    @Test
+    fun `the phone page closes at its time limit, but not under a save waiting for an answer`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            startServer()
+            val viewModel = viewModel()
+            advanceUntilIdle()
+
+            viewModel.startQrMode(AddonWebConfigMode.FULL)
+            onChangeProposed.captured(PendingAddonChange(served = pageState.captured(), proposedUrls = listOf(addonUrl)))
+            advanceTimeBy(AddonManagerViewModel.QR_LIFETIME - 1.minutes)
+            assertTrue(viewModel.uiState.value.qrKeepsScreenOn)
+            advanceTimeBy(2.minutes)
+            // The question stays, but the TV may sleep, which ends the page (ON_STOP).
+            assertTrue(viewModel.uiState.value.isQrModeActive)
+            assertNotNull(viewModel.uiState.value.pendingChange)
+            assertFalse(viewModel.uiState.value.qrKeepsScreenOn)
+            viewModel.rejectPendingChange()
+            runCurrent()
+            assertFalse(viewModel.uiState.value.isQrModeActive)
+            verify(exactly = 1) { configServer.stop() }
+
+            viewModel.startQrMode(AddonWebConfigMode.FULL)
+            advanceTimeBy(AddonManagerViewModel.QR_LIFETIME - 1.minutes)
+            assertTrue(viewModel.uiState.value.isQrModeActive)
+            advanceTimeBy(2.minutes)
+            assertFalse(viewModel.uiState.value.isQrModeActive)
+        }
+
+    @Test
+    fun `a confirm past the time limit lets the phone read the answer, and never closes a page opened since`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            startServer()
+            val second = mockk<AddonConfigServer>(relaxed = true)
+            val viewModel = viewModel()
+            advanceUntilIdle()
+
+            viewModel.startQrMode(AddonWebConfigMode.FULL)
+            val save = PendingAddonChange(served = pageState.captured(), proposedUrls = listOf(addonUrl))
+            onChangeProposed.captured(save)
+            advanceTimeBy(AddonManagerViewModel.QR_LIFETIME + 1.minutes)
+            viewModel.confirmPendingChange()
+            advanceTimeBy(1.seconds)
+            verify(exactly = 1) { configServer.confirmChange(save.id) }
+            verify(exactly = 0) { configServer.stop() }
+
+            viewModel.stopQrMode()
+            every {
+                AddonConfigServer.startOnAvailablePort(any(), any(), any(), any(), any(), any(), any(), any(), any())
+            } returns second
+            viewModel.startQrMode(AddonWebConfigMode.FULL)
+            advanceTimeBy(1.minutes)
+            assertTrue(viewModel.uiState.value.isQrModeActive)
+            verify(exactly = 0) { second.stop() }
+        }
 
     @Test
     fun `reload fetches once, ignores a second press while running, and reports`() =
@@ -392,7 +604,7 @@ class AddonManagerConfirmTest {
 
         every { addonRepository.getInstalledAddons() } returns installed
         val collections = mockk<CollectionsDataStore>(relaxed = true)
-        every { collections.collections } returns flowOf(emptyList())
+        every { collections.collections } returns storedCollections
         val healthStore = mockk<AddonHealthStore>(relaxed = true)
         every { healthStore.levels } returns flowOf(emptyMap())
 

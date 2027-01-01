@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
@@ -50,6 +51,28 @@ class WatchedSeriesStateHolderTest {
 
         assertEquals(setOf("a"), holder.fullyWatchedSeriesIds.value)
         assertTrue(holder.isSeriesValidationFresh("b"))
+    }
+
+    @Test
+    fun `a kept deadline survives the badge pass, a missing one takes the given value`() {
+        val holder = holder()
+        holder.transformWithValidation(validatedIds = setOf("caughtUp"), revalidateAt = mapOf("caughtUp" to 1L))
+
+        holder.transformWithValidation(
+            validatedIds = setOf("caughtUp", "behind"),
+            revalidateAt = mapOf("caughtUp" to Long.MAX_VALUE, "behind" to Long.MAX_VALUE),
+            keepDeadlineIds = setOf("caughtUp", "behind")
+        ) { it + "other" }
+
+        // Its release time has passed, so Next Up looks the show up again (Spec 203 L7-03).
+        assertFalse(holder.isSeriesValidationFresh("caughtUp"))
+        assertTrue(holder.hasBeenValidated("caughtUp"))
+        assertTrue(holder.isSeriesValidationFresh("behind"))
+
+        // A badge change on another show drops only the deadlines that mean "nothing to check".
+        holder.setSeriesFullyWatched(setOf("tt9"), fullyWatched = true)
+        assertTrue(holder.hasBeenValidated("caughtUp"))
+        assertFalse(holder.hasBeenValidated("behind"))
     }
 
     @Test

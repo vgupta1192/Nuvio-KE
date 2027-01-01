@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.nuvio.tv.core.auth.AuthManager
 import com.nuvio.tv.core.auth.withJwtRefreshRetry
+import com.nuvio.tv.core.logging.forLog
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.data.local.ProfileDataStore
 import com.nuvio.tv.data.local.ProfileLockStateDataStore
@@ -100,7 +101,7 @@ class ProfileSyncService @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to push profiles to remote", e)
+            Log.e(TAG, "Failed to push profiles to remote", e.forLog())
             Result.failure(e)
         }
     }.also { pushHealth.record(SyncDomain.PROFILES, profileId = null, it) }
@@ -151,7 +152,7 @@ class ProfileSyncService @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to pull profiles from remote", e)
+                Log.e(TAG, "Failed to pull profiles from remote", e.forLog())
                 Result.failure(e)
             }
         }
@@ -173,7 +174,7 @@ class ProfileSyncService @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to delete remote profile data for profile $profileId", e)
+            Log.e(TAG, "Failed to delete remote profile data for profile $profileId", e.forLog())
             Result.failure(e)
         }
     }
@@ -189,7 +190,7 @@ class ProfileSyncService @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to pull profile lock states", e)
+            Log.e(TAG, "Failed to pull profile lock states", e.forLog())
             Result.failure(e)
         }
     }
@@ -204,7 +205,7 @@ class ProfileSyncService @Inject constructor(
         for (attempt in 1..LOCK_STATE_REFRESH_ATTEMPTS) {
             val result = profileLockStateDataStore.refreshPinEnabled { pullProfileLockStates() }
             if (result.isSuccess) return
-            Log.e(TAG, "Failed to refresh profile PIN states (attempt=$attempt)", result.exceptionOrNull())
+            Log.e(TAG, "Failed to refresh profile PIN states (attempt=$attempt)", result.exceptionOrNull()?.forLog())
             if (attempt < LOCK_STATE_REFRESH_ATTEMPTS) delay(2000L * attempt)
         }
     }
@@ -225,7 +226,7 @@ class ProfileSyncService @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to set profile PIN", e)
+            Log.e(TAG, "Failed to set profile PIN", e.forLog())
             if (isCurrentPinRequiredError(e)) {
                 SetProfilePinResult.CurrentPinRequired
             } else {
@@ -252,7 +253,7 @@ class ProfileSyncService @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to clear profile PIN", e)
+            Log.e(TAG, "Failed to clear profile PIN", e.forLog())
             Result.failure(e)
         }
     }
@@ -272,7 +273,7 @@ class ProfileSyncService @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to verify profile PIN", e)
+            Log.e(TAG, "Failed to verify profile PIN", e.forLog())
             Result.failure(e)
         }
     }

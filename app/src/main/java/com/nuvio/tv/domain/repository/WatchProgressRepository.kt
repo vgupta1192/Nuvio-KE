@@ -42,6 +42,10 @@ interface WatchProgressRepository {
      */
     fun isWatched(contentId: String, season: Int? = null, episode: Int? = null): Flow<Boolean>
     
+    /**
+     * Watched title ids as stored (the local set includes series), plus the "tmdb:" form of a film's IMDb id where this
+     * process already knows it.
+     */
     fun observeWatchedMovieIds(): Flow<Set<String>>
 
     /**

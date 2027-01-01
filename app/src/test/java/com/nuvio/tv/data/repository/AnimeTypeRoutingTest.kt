@@ -207,7 +207,9 @@ class AnimeTypeRoutingTest {
             api = api,
             addonRepository = addonRepository,
             profileManager = profileManager,
-            healthStore = mockk(relaxed = true)
+            healthStore = mockk(relaxed = true),
+            builtInSources = mockk { coEvery { usenetSearchSetup(any()) } returns null },
+            usenetStreams = { error("Usenet is off") }
         )
 
         withTimeout(5_000) {

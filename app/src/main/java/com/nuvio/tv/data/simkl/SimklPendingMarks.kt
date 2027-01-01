@@ -19,8 +19,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 
 /**
- * Watched marks and unmarks Simkl could not take while a profile's daily allowance was spent (Spec 106 S2b, E5),
- * kept per profile in `pending_<profileId>.json` under [directory] and sent after the reset by
+ * Watched marks and unmarks Simkl could not take while a profile's daily allowance was spent (Spec 106 S2b, E5) or its
+ * write lock held (Spec 201 L16-08), kept per profile in `pending_<profileId>.json` under [directory] and sent later by
  * [SimklHistoryWriter.replayPending], in call order.
  *
  * One mark per key (title + season + episode): a later mark or unmark of a key replaces the earlier one, so only the

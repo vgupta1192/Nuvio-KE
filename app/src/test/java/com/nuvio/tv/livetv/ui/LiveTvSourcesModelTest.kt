@@ -94,9 +94,9 @@ class LiveTvSourcesModelTest {
         val m = LiveTvSourcesModel
         val sources = listOf(src("p"), src("q"))
         val one = listOf(pluto("p", "a"), pluto("p", "b"), pluto("p", "gone", lostAtMs = 5), ch("q", "c"))
-        assertEquals(listOf(PresetSuggestion(preset("pluto"), 2, "name-p")), m.presetSuggestions(sources, one))
+        assertEquals(listOf(PresetSuggestion(preset("pluto"), 2, "p", "name-p")), m.presetSuggestions(sources, one))
         // Held by several sources: no single name.
-        assertEquals(listOf(PresetSuggestion(preset("pluto"), 3, null)), m.presetSuggestions(sources, one + pluto("q", "d")))
+        assertEquals(listOf(PresetSuggestion(preset("pluto"), 3, null, null)), m.presetSuggestions(sources, one + pluto("q", "d")))
         // No Pluto stream, or only lost ones: nothing to suggest.
         assertEquals(emptyList<PresetSuggestion>(), m.presetSuggestions(sources, listOf(ch("p", "a"), pluto("p", "gone", lostAtMs = 5))))
         // Any source with the guide's URL (the preset or a hand-added copy) ends the suggestion.
@@ -112,12 +112,27 @@ class LiveTvSourcesModelTest {
     }
 
     @Test
+    fun `an addon channel whose streams taught it a service suggests that service's guide`() {
+        // Spec 176 G1: the Pluto addon's channels carry no stream URL until tuned, so the learned id is
+        // what Sources' suggestion can read.
+        val tuned = Channel(
+            key = "a#st:pbs|PBS Nature", sourceId = "a", name = "PBS Nature",
+            streams = emptyList(), learnedProviderIds = listOf("plu-5ddbf866b1862a0009a0648e")
+        )
+        assertEquals(
+            listOf("pluto"),
+            LiveTvSourcesModel.presetSuggestions(listOf(src("a")), listOf(tuned)).map { it.preset.key }
+        )
+        assertEquals(emptyList<PresetSuggestion>(), LiveTvSourcesModel.presetSuggestions(listOf(src("a")), listOf(tuned.copy(learnedProviderIds = null))))
+    }
+
+    @Test
     fun `a country preset is suggested while listed channels come from it and none of its guides is added`() {
         val m = LiveTvSourcesModel
         val sources = listOf(src("p"), src("q"))
         val one = listOf(from("p", "a", "in"), from("p", "b", "IN"), from("p", "gone", "in", lostAtMs = 5), from("q", "c", "de"))
-        assertEquals(listOf(PresetSuggestion(preset("in"), 2, "name-p")), m.presetSuggestions(sources, one))
-        assertEquals(listOf(PresetSuggestion(preset("in"), 3, null)), m.presetSuggestions(sources, one + from("q", "d", "in")))
+        assertEquals(listOf(PresetSuggestion(preset("in"), 2, "p", "name-p")), m.presetSuggestions(sources, one))
+        assertEquals(listOf(PresetSuggestion(preset("in"), 3, null, null)), m.presetSuggestions(sources, one + from("q", "d", "in")))
         assertEquals(emptyList<PresetSuggestion>(), m.presetSuggestions(sources, listOf(from("p", "x", null))))
         // Any of a preset's URLs on any source ends it (Australia has two).
         for (key in listOf("in", "au")) {

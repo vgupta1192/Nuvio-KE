@@ -56,4 +56,11 @@ class LanguageNamesAliasTest {
         assertFalse(LANGUAGE_NAME_ALIASES.containsKey("spanish"))
         assertTrue(LANGUAGE_NAME_ALIASES.containsKey("english"))
     }
+
+    @Test
+    fun languageCodeToName_unknownTakesTheCallersLabel() {
+        assertEquals("Unknown", languageCodeToName("und"))
+        assertEquals("Unbekannt", languageCodeToName("unk", unknownLabel = "Unbekannt"))
+        assertEquals("None", languageCodeToName("none", unknownLabel = "Unbekannt"))
+    }
 }

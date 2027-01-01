@@ -116,6 +116,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import com.nuvio.tv.LocalContentFocusRequester
+import com.nuvio.tv.LocaleCache
 import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.DiscoverLocation
 import com.nuvio.tv.ui.components.PanelEyebrow
@@ -123,6 +124,7 @@ import com.nuvio.tv.ui.components.PanelRule
 import com.nuvio.tv.ui.components.errorStateText
 import com.nuvio.tv.ui.components.marquee.MarqueeGlassButton
 import com.nuvio.tv.ui.components.marquee.MarqueeMessage
+import com.nuvio.tv.ui.components.marquee.MarqueePrimaryButton
 import com.nuvio.tv.ui.components.marquee.SUFFIX_ALPHA
 import com.nuvio.tv.ui.components.trailerpreview.LocalTrailerPreviewEnabled
 import com.nuvio.tv.ui.screens.home.HeroBackdropState
@@ -134,12 +136,15 @@ import com.nuvio.tv.ui.screens.home.marqueeBandCardHeight
 import com.nuvio.tv.ui.screens.home.rememberMarqueeBandBringIntoViewSpec
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.dpadRepeatThrottle
 import com.nuvio.tv.ui.util.recompositionHighlighter
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
+import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import com.nuvio.tv.core.util.appDirectionParagraph
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -185,7 +190,7 @@ fun SearchScreen(
                 uiState.submittedQuery.trim().length >= MIN_SEARCH_QUERY_LENGTH &&
                     uiState.catalogRows.any { it.items.isNotEmpty() }
         } else {
-            Toast.makeText(context, strVoiceNoSpeech, Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, appDirectionParagraph(strVoiceNoSpeech), Toast.LENGTH_SHORT).show()
         }
     }
     val isVoiceSearchAvailable = remember(context) { SpeechRecognizer.isRecognitionAvailable(context) }
@@ -196,12 +201,17 @@ fun SearchScreen(
             null
         }
     }
+    // The recogniser refused the app language once: this screen listens in the device's from then on.
+    val voiceLanguageRefused = remember { booleanArrayOf(false) }
     val buildRecognizeIntent: () -> Intent = {
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+            // The recogniser runs in the device's language otherwise.
+            voiceLanguage(LocaleCache.localeTag, refused = voiceLanguageRefused[0])
+                ?.let { putExtra(RecognizerIntent.EXTRA_LANGUAGE, it) }
         }
     }
     val hasRecordAudioPermission by remember(context) {
@@ -227,10 +237,10 @@ fun SearchScreen(
                 speechRecognizer?.startListening(buildRecognizeIntent())
             }.onFailure {
                 isVoiceListening = false
-                Toast.makeText(context, strVoiceUnavailable, Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, appDirectionParagraph(strVoiceUnavailable), Toast.LENGTH_SHORT).show()
             }
         } else {
-            Toast.makeText(context, strVoiceMicPermission, Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, appDirectionParagraph(strVoiceMicPermission), Toast.LENGTH_SHORT).show()
         }
     }
     LaunchedEffect(hasRecordAudioPermission) {
@@ -249,19 +259,23 @@ fun SearchScreen(
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
             override fun onError(error: Int) {
+                if (isVoiceLanguageRefusal(error) && voiceLanguage(LocaleCache.localeTag, voiceLanguageRefused[0]) != null) {
+                    voiceLanguageRefused[0] = true
+                    if (runCatching { speechRecognizer?.startListening(buildRecognizeIntent()) }.isSuccess) return
+                }
                 isVoiceListening = false
                 voiceRmsLevel = 0f
                 Log.w("SearchScreen", "Voice recognition error: $error")
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                        Toast.makeText(context, strVoiceNoSpeech, Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, appDirectionParagraph(strVoiceNoSpeech), Toast.LENGTH_SHORT).show()
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
                     SpeechRecognizer.ERROR_CLIENT -> Unit
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                        Toast.makeText(context, strVoiceMicPermission, Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, appDirectionParagraph(strVoiceMicPermission), Toast.LENGTH_SHORT).show()
                     else ->
-                        Toast.makeText(context, strVoiceFailed, Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, appDirectionParagraph(strVoiceFailed), Toast.LENGTH_SHORT).show()
                 }
             }
 
@@ -290,7 +304,7 @@ fun SearchScreen(
     }
     val launchVoiceSearch: () -> Unit = {
         if (!isVoiceSearchAvailable || speechRecognizer == null) {
-            Toast.makeText(context, strVoiceUnavailable, Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, appDirectionParagraph(strVoiceUnavailable), Toast.LENGTH_SHORT).show()
         } else if (!recordAudioPermissionGranted) {
             requestAudioPermission.launch(Manifest.permission.RECORD_AUDIO)
         } else {
@@ -300,7 +314,7 @@ fun SearchScreen(
                 speechRecognizer.startListening(buildRecognizeIntent())
             }.onFailure {
                 isVoiceListening = false
-                Toast.makeText(context, strVoiceUnavailable, Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, appDirectionParagraph(strVoiceUnavailable), Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -356,11 +370,15 @@ fun SearchScreen(
     )
     var discoverHeaderHasFocus by remember { mutableStateOf(false) }
     // The grid holds focus: Discover's hero shows and the header (label, pills) hides.
-    // By elimination: in Discover mode only the field row, the header and the grid rows focus.
+    // By elimination: in Discover mode only the field row, the header and the grid rows focus, or, with no
+    // grid, the failure note's Retry.
     // Derived (not a plain val): the band's bring-into-view inset reads it outside composition.
     val isDiscoverModeState = rememberUpdatedState(isDiscoverMode)
     val discoverGridHasFocusState = remember {
-        derivedStateOf { isDiscoverModeState.value && listHasFocus && !fieldRowHasFocus && !discoverHeaderHasFocus }
+        derivedStateOf {
+            isDiscoverModeState.value && listHasFocus && !fieldRowHasFocus && !discoverHeaderHasFocus &&
+                discoverBand.grid.items.isNotEmpty()
+        }
     }
     val discoverGridHasFocus = discoverGridHasFocusState.value
     val hasPendingUnsubmittedQuery = remember(isDiscoverMode, trimmedQuery, trimmedSubmittedQuery) {
@@ -738,7 +756,10 @@ fun SearchScreen(
                         searchFocusRequester = searchFocusRequester,
                         onRowFocusChanged = { focused ->
                             fieldRowHasFocus = focused
-                            if (focused) band.releaseActiveCard()
+                            if (focused) {
+                                band.releaseActiveCard()
+                                band.forgetLastQuery()
+                            }
                         },
                         onFieldFocusChanged = { fieldHasFocus = it },
                         onFieldPositioned = { fieldWindowBounds = it },
@@ -788,8 +809,28 @@ fun SearchScreen(
                         discoverUiState.discoverLoading -> item(key = "search_discover_loading") {
                             MarqueeSkeletonRow(card = discoverGridCardSize(discoverBand.grid.form, marquee))
                         }
+                        discoverUiState.discoverError != null -> item(key = "search_discover_error") {
+                            // Retry comes into view like the pills, not at the grid's anchor.
+                            CompositionLocalProvider(LocalBringIntoViewSpec provides defaultBringIntoViewSpec) {
+                                SearchDiscoverNote(
+                                    title = discoverErrorTitle(discoverUiState),
+                                    body = errorStateText(discoverUiState.discoverError.orEmpty()),
+                                    onRetry = discoverBand::retry
+                                )
+                            }
+                        }
                         discoverUiState.discoverInitialized -> item(key = "search_discover_empty") {
-                            SearchDiscoverNote(noCatalog = discoverUiState.selectedCatalog() == null)
+                            val noCatalog = discoverUiState.selectedCatalog() == null
+                            SearchDiscoverNote(
+                                title = stringResource(
+                                    if (noCatalog) R.string.discover_empty_no_catalog_title else R.string.discover_empty_no_content_title
+                                ),
+                                body = AnnotatedString(
+                                    stringResource(
+                                        if (noCatalog) R.string.discover_empty_no_catalog_subtitle else R.string.discover_empty_no_content_subtitle
+                                    )
+                                )
+                            )
                         }
                     }
                 } else when (bodyState) {
@@ -854,6 +895,7 @@ fun SearchScreen(
         state = posterOptionsState,
         controller = viewModel.posterOptions,
         onNavigateToDetail = { id, type, addonBaseUrl ->
+            band.onLeavingForDetail()
             val clickedItem = uiState.catalogRows
                 .flatMap { it.items }
                 .firstOrNull { it.id == id }
@@ -909,32 +951,38 @@ private fun SearchDiscoverHeader(
     }
 }
 
+/** The language to listen in: the app's chosen one ([localeTag]); null = the device's (none chosen, or [refused]). */
+internal fun voiceLanguage(localeTag: String, refused: Boolean): String? =
+    localeTag.takeIf { !refused && it.isNotEmpty() && it != LocaleCache.UNSET }?.let { Locale.forLanguageTag(it).toLanguageTag() }
+
+/** The recogniser cannot listen in the language it was asked for. */
+internal fun isVoiceLanguageRefusal(error: Int): Boolean =
+    error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
+
 /**
- * Discover inside Search found nothing (stage 12's as-built copy, sized as a row title over a meta
- * line under the pills: the full-screen message would overlap the pills).
+ * Discover inside Search found nothing, or failed ([onRetry]): stage 12's as-built copy, sized as a row title over a
+ * meta line under the pills (the full-screen message would overlap the pills).
  */
 @Composable
-private fun SearchDiscoverNote(noCatalog: Boolean) {
+private fun SearchDiscoverNote(title: String, body: AnnotatedString, onRetry: (() -> Unit)? = null) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = NuvioTheme.layout.tvSafeHorizontal),
         verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
     ) {
-        Text(
-            text = stringResource(
-                if (noCatalog) R.string.discover_empty_no_catalog_title else R.string.discover_empty_no_content_title
-            ),
-            style = NuvioTheme.textStyles.rowTitle,
-            color = NuvioTheme.colors.TextPrimary
-        )
-        Text(
-            text = stringResource(
-                if (noCatalog) R.string.discover_empty_no_catalog_subtitle else R.string.discover_empty_no_content_subtitle
-            ),
-            style = NuvioTheme.textStyles.meta,
-            color = NuvioTheme.marquee.onImage3
-        )
+        Text(text = title, style = NuvioTheme.textStyles.rowTitle, color = NuvioTheme.colors.TextPrimary)
+        if (body.isNotBlank()) {
+            Text(text = body, style = NuvioTheme.textStyles.meta, color = NuvioTheme.marquee.onImage3)
+        }
+        if (onRetry != null) {
+            MarqueePrimaryButton(
+                label = stringResource(HomeMessageAction.RETRY.label),
+                icon = HomeMessageAction.RETRY.icon,
+                onClick = onRetry,
+                modifier = Modifier.padding(top = NuvioTheme.spacing.sm)
+            )
+        }
     }
 }
 
@@ -1260,7 +1308,7 @@ private fun SearchInputField(
                         if (keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) onSubmit()
                         true
                     },
-                textStyle = MaterialTheme.typography.titleMedium.copy(color = NuvioPrimitives.white),
+                textStyle = MaterialTheme.typography.titleMedium.copy(color = NuvioPrimitives.white).forContent(),
                 cursorBrush = SolidColor(marquee.ring),
                 singleLine = true,
                 keyboardOptions = KeyboardOptions.Default.copy(

@@ -26,6 +26,7 @@ import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import com.nuvio.tv.core.util.firstGraphemeOrNull
 import com.nuvio.tv.domain.model.LookAvatar
 import com.nuvio.tv.data.local.MyPhoto
 import com.nuvio.tv.domain.model.ProfileLookPick
@@ -87,7 +88,7 @@ fun ProfileAvatarCircle(
 ) {
     val creature = (art as? AvatarArt.Creature)?.creature
     val avatarColor = parseProfileColor(creature?.colorHex ?: colorHex)
-    val initial = name.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+    val initial = name.firstGraphemeOrNull()?.uppercase() ?: "?"
     val fontSize = (size.value * 0.4f).sp
     val context = LocalContext.current
     val imageRequest = remember(context, art, imageCrossfade) {

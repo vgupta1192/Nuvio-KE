@@ -2,6 +2,15 @@ package com.nuvio.tv.data.repository
 
 import android.content.Context
 import com.nuvio.tv.R
+import com.nuvio.tv.core.builtinsources.BuiltInSources
+import com.nuvio.tv.core.builtinsources.NewsServer
+import com.nuvio.tv.core.builtinsources.NewznabIndexer
+import com.nuvio.tv.core.builtinsources.UsenetAccounts
+import com.nuvio.tv.core.builtinsources.UsenetSearchSetup
+import com.nuvio.tv.core.builtinsources.usenet.UsenetSearchRequest
+import com.nuvio.tv.core.builtinsources.usenet.UsenetStreams
+import com.nuvio.tv.domain.model.Stream
+import com.nuvio.tv.domain.model.UsenetRow
 import com.nuvio.tv.core.di.NetworkModule
 import com.nuvio.tv.core.di.aioStreamDataUserAgent
 import com.nuvio.tv.core.network.NetworkResult
@@ -329,7 +338,8 @@ class StreamRepositoryFanOutCompletionTest {
         val context = mockk<Context>(relaxed = true)
         every { context.getString(R.string.stream_upstreams_missing_one) } returns "%1${'$'}s didn't answer"
         every { context.getString(R.string.stream_upstreams_missing_list) } returns "%1${'$'}s and %2${'$'}s didn't answer"
-        every { context.getString(R.string.stream_upstreams_missing_more) } returns "%1${'$'}s and %2${'$'}d more didn't answer"
+        every { context.resources.getQuantityString(R.plurals.stream_upstreams_missing_more, any()) } returns
+            "%1${'$'}s and %2${'$'}d more didn't answer"
         every { context.getString(R.string.stream_error_upstreams_failed, *anyVararg()) } answers {
             "${(args[1] as Array<*>)[0]}."
         }
@@ -349,6 +359,145 @@ class StreamRepositoryFanOutCompletionTest {
         )
     }
 
+    @Test
+    fun `Usenet off reads one flag and never builds or asks the Usenet search (Z5, Z7)`() = runBlocking {
+        val sources = mockk<BuiltInSources> { coEvery { usenetSearchSetup(any()) } returns null }
+        var built = 0
+        val harness = newHarness(
+            listOf(streamAddon(id = "addon-a", name = "Addon A", baseUrl = "https://a.example")),
+            builtInSources = sources,
+            usenetStreams = { built++; error("built while off") }
+        )
+
+        val final = withTimeout(5_000) {
+            harness.repository.getStreamsFromAllAddons(type = "movie", videoId = "tt1341338").toList()
+        }.last()
+
+        assertEquals(listOf("Addon A"), (final as NetworkResult.Success).data.map { it.addonName })
+        assertEquals(0, built)
+        coVerify(exactly = 1) { sources.usenetSearchSetup(1) }
+    }
+
+    @Test
+    fun `the Usenet group arrives beside the addons, one search per indexer and kind`() = runBlocking {
+        val usenet = mockk<UsenetStreams>()
+        val requests = java.util.Collections.synchronizedList(mutableListOf<Pair<String, Boolean>>())
+        coEvery { usenet.search(1, any(), any(), any()) } answers {
+            val indexer = secondArg<NewznabIndexer>()
+            val wholeSeason = arg<Boolean>(3)
+            requests += indexer.name to wholeSeason
+            assertEquals(UsenetSearchRequest(imdbId = "tt0944947", season = 1, episode = 2, series = true), thirdArg())
+            listOf(usenetRow("${indexer.name}-${if (wholeSeason) "pack" else "ep"}"))
+        }
+        val harness = newHarness(
+            listOf(streamAddon(id = "addon-a", name = "Addon A", baseUrl = "https://a.example", types = listOf("series"))),
+            builtInSources = usenetOn(indexers = listOf("Geek", "Finder")),
+            usenetStreams = { usenet }
+        )
+
+        val final = withTimeout(5_000) {
+            harness.repository.getStreamsFromAllAddons(
+                type = "series", videoId = "tt0944947:1:2", season = 1, episode = 2
+            ).toList()
+        }.last()
+
+        val groups = (final as NetworkResult.Success).data
+        assertEquals(setOf("Addon A", "Usenet"), groups.map { it.addonName }.toSet())
+        assertEquals(
+            setOf("Geek-ep", "Geek-pack", "Finder-ep", "Finder-pack"),
+            groups.single { it.addonName == "Usenet" }.streams.map { it.title }.toSet()
+        )
+        assertEquals(setOf("Geek" to false, "Geek" to true, "Finder" to false, "Finder" to true), requests.toSet())
+    }
+
+    @Test
+    fun `the channel closes after the slowest source, a Usenet search included`() = runBlocking {
+        val usenet = mockk<UsenetStreams>()
+        coEvery { usenet.search(any(), any(), any(), any()) } coAnswers {
+            delay(300)
+            listOf(usenetRow("late"))
+        }
+        val harness = newHarness(
+            listOf(streamAddon(id = "addon-a", name = "Addon A", baseUrl = "https://a.example")),
+            builtInSources = usenetOn(),
+            usenetStreams = { usenet }
+        )
+
+        val results = withTimeout(5_000) {
+            harness.repository.getStreamsFromAllAddons(type = "movie", videoId = "tt1341338").toList()
+        }
+
+        val final = results.last() as NetworkResult.Success
+        assertEquals(setOf("Addon A", "Usenet"), final.data.map { it.addonName }.toSet())
+    }
+
+    @Test
+    fun `with no addon Usenet alone fills the list, and a failed search alone reads as tried`() = runBlocking {
+        val usenet = mockk<UsenetStreams>()
+        coEvery { usenet.search(any(), any(), any(), any()) } returns listOf(usenetRow("only"))
+        val found = withTimeout(5_000) {
+            newHarness(emptyList(), builtInSources = usenetOn(), usenetStreams = { usenet })
+                .repository.getStreamsFromAllAddons(type = "movie", videoId = "tt1341338").toList()
+        }.last()
+        assertEquals(listOf("Usenet"), (found as NetworkResult.Success).data.map { it.addonName })
+
+        val failing = mockk<UsenetStreams>()
+        coEvery { failing.search(any(), any(), any(), any()) } throws java.io.IOException("unreachable")
+        val context = mockk<Context>(relaxed = true)
+        val failed = withTimeout(5_000) {
+            newHarness(emptyList(), context = context, builtInSources = usenetOn(), usenetStreams = { failing })
+                .repository.getStreamsFromAllAddons(type = "movie", videoId = "tt1341338").toList()
+        }.last()
+        assertTrue(failed is NetworkResult.Error)
+        io.mockk.verify { context.getString(R.string.error_stream_tried_none, "Usenet", "tt1341338", "movie") }
+    }
+
+    @Test
+    fun `a hanging Usenet search never holds back the addons' rows`() = runBlocking {
+        val usenet = mockk<UsenetStreams>()
+        coEvery { usenet.search(any(), any(), any(), any()) } coAnswers { kotlinx.coroutines.awaitCancellation() }
+        val harness = newHarness(
+            listOf(streamAddon(id = "addon-a", name = "Addon A", baseUrl = "https://a.example")),
+            builtInSources = usenetOn(),
+            usenetStreams = { usenet }
+        )
+
+        // The prefetch cap's shape: the collector stops waiting; the addon's rows arrived before it, nothing failed.
+        val seen = mutableListOf<NetworkResult<List<com.nuvio.tv.domain.model.AddonStreams>>>()
+        kotlinx.coroutines.withTimeoutOrNull(1_000) {
+            harness.repository.getStreamsFromAllAddons(type = "movie", videoId = "tt1341338").collect { seen += it }
+        }
+        assertTrue(seen.any { it is NetworkResult.Success && it.data.any { group -> group.addonName == "Addon A" } })
+        assertTrue(seen.none { it is NetworkResult.Error })
+    }
+
+    @Test
+    fun `an id Usenet can't search skips it without building the search`() = runBlocking {
+        var built = 0
+        val final = withTimeout(5_000) {
+            newHarness(emptyList(), builtInSources = usenetOn(), usenetStreams = { built++; error("built") })
+                .repository.getStreamsFromAllAddons(type = "movie", videoId = "kitsu:1").toList()
+        }.last()
+        assertTrue(final is NetworkResult.Error)
+        assertEquals(0, built)
+    }
+
+    private fun usenetOn(indexers: List<String> = listOf("Geek")): BuiltInSources = mockk {
+        coEvery { usenetSearchSetup(any()) } returns UsenetSearchSetup(
+            UsenetAccounts(
+                servers = listOf(NewsServer("news.example.net", 563)),
+                indexers = indexers.map { NewznabIndexer(it, "https://${it.lowercase()}.example", apiKey = "key-$it") }
+            ),
+            generation = "g1"
+        )
+    }
+
+    private fun usenetRow(title: String) = Stream(
+        name = "Usenet", title = title, description = null, url = null, ytId = null, infoHash = null, fileIdx = null,
+        externalUrl = null, behaviorHints = null, addonName = "Usenet", addonLogo = null,
+        usenet = UsenetRow(handle = "h-$title", postedAtMs = 0L, indexer = "Geek")
+    )
+
     private fun newHarness(
         addons: List<Addon>,
         streams: List<StreamDto> = listOf(
@@ -357,7 +506,9 @@ class StreamRepositoryFanOutCompletionTest {
                 url = "https://stream.example/video.m3u8"
             )
         ),
-        context: Context = mockk(relaxed = true)
+        context: Context = mockk(relaxed = true),
+        builtInSources: BuiltInSources = mockk { coEvery { usenetSearchSetup(any()) } returns null },
+        usenetStreams: dagger.Lazy<UsenetStreams> = dagger.Lazy { error("Usenet is off") }
     ): Harness {
         val api = mockk<AddonApi>()
         coEvery { api.getStreams(any(), any()) } returns Response.success(
@@ -376,13 +527,20 @@ class StreamRepositoryFanOutCompletionTest {
                 api = api,
                 addonRepository = addonRepository,
                 profileManager = profileManager,
-                healthStore = mockk(relaxed = true)
+                healthStore = mockk(relaxed = true),
+                builtInSources = builtInSources,
+                usenetStreams = usenetStreams
             ),
             api = api
         )
     }
 
-    private fun streamAddon(id: String, name: String, baseUrl: String): Addon = Addon(
+    private fun streamAddon(
+        id: String,
+        name: String,
+        baseUrl: String,
+        types: List<String> = listOf("movie")
+    ): Addon = Addon(
         id = id,
         name = name,
         version = "1.0.0",
@@ -394,7 +552,7 @@ class StreamRepositoryFanOutCompletionTest {
         resources = listOf(
             AddonResource(
                 name = "stream",
-                types = listOf("movie"),
+                types = types,
                 idPrefixes = listOf("tt")
             )
         )

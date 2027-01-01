@@ -18,6 +18,8 @@ data class AddonManagerUiState(
     val transientMessageIsError: Boolean = false,
     // QR mode
     val isQrModeActive: Boolean = false,
+    /** Until the page's time limit; a question still open after it lets the TV sleep. */
+    val qrKeepsScreenOn: Boolean = false,
     val qrCodeBitmap: Bitmap? = null,
     val serverUrl: String? = null,
     // Pending change from phone
@@ -47,6 +49,8 @@ data class PendingChangeInfo(
     val proposedUrls: List<String>,
     val proposedCatalogOrderKeys: List<String> = emptyList(),
     val proposedDisabledCatalogKeys: List<String> = emptyList(),
+    /** Every order and hidden key the phone page showed: a save decides these and leaves the others as stored. */
+    val servedCatalogKeys: Set<String> = emptySet(),
     val addedUrls: List<String>,
     val removedUrls: List<String>,
     val catalogsReordered: Boolean = false,

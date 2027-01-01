@@ -1,0 +1,53 @@
+id	kind	charset	hint	pass	detected	scores
+ru-para	paragraph	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=153 WINDOWS_1256=3 KOI8_R=0
+ru-koi8-para	paragraph	KOI8-R	-	yes	KOI8-R/NON_LATIN	KOI8_R=154 WINDOWS_1251=13 WINDOWS_1256=0
+uk-para	paragraph	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=129 KOI8_R=0 WINDOWS_1256=0
+bg-para	paragraph	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=111 WINDOWS_1256=3 KOI8_R=0
+sr-para	paragraph	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=120 KOI8_R=0 WINDOWS_1256=0
+mk-para	paragraph	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=120 KOI8_R=0 WINDOWS_1256=0
+el-para	paragraph	windows-1253	-	yes	windows-1253/NON_LATIN	WINDOWS_1253=187 KOI8_R=23 WINDOWS_1256=18 WINDOWS_1251=0
+el-8859-7-para	paragraph	ISO-8859-7	-	yes	ISO-8859-7/NON_LATIN	ISO_8859_7=204 KOI8_R=50 WINDOWS_1251=10 WINDOWS_1256=3
+el-1253-pilcrow	paragraph	windows-1253	-	yes	windows-1253/NON_LATIN	WINDOWS_1253=175 KOI8_R=43 WINDOWS_1256=4 WINDOWS_1251=0
+el-8859-7-apostrophe	paragraph	ISO-8859-7	-	yes	ISO-8859-7/NON_LATIN	ISO_8859_7=199 KOI8_R=69 WINDOWS_1251=10 WINDOWS_1256=0
+el-1253-pilcrow-plain	paragraph	windows-1253	-	yes	windows-1253/NON_LATIN	WINDOWS_1253=178 KOI8_R=42 WINDOWS_1256=3 WINDOWS_1251=0
+he-para	paragraph	windows-1255	-	yes	windows-1255/NON_LATIN	WINDOWS_1255=181 WINDOWS_1256=25 WINDOWS_1253=13 KOI8_R=6 WINDOWS_1251=3
+ar-para	paragraph	windows-1256	-	yes	windows-1256/NON_LATIN	WINDOWS_1256=108 WINDOWS_1251=6 KOI8_R=3
+ar-dialogue-chunk	chunk	windows-1256	-	yes	windows-1256/NON_LATIN	WINDOWS_1256=86 WINDOWS_1253=15 WINDOWS_1251=0 KOI8_R=0
+sr-dialogue-chunk	chunk	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=48 WINDOWS_1256=13 KOI8_R=0
+fa-para	paragraph	windows-1256	-	yes	windows-1256/NON_LATIN	WINDOWS_1256=51 KOI8_R=3
+pt-para	paragraph	windows-1252	-	yes	windows-1252/LATIN_GATE	-
+it-para	paragraph	windows-1252	-	yes	windows-1252/LATIN_GATE	-
+fr-para	paragraph	windows-1252	-	yes	windows-1252/LATIN_GATE	-
+de-para	paragraph	windows-1252	-	yes	windows-1252/LATIN_GATE	-
+es-para	paragraph	windows-1252	-	yes	windows-1252/LATIN_GATE	-
+pl-para	paragraph	windows-1250	-	yes	windows-1250/LATIN_GATE	-
+cs-para	paragraph	windows-1250	-	yes	windows-1250/LATIN_GATE	-
+hu-para	paragraph	windows-1250	-	no	windows-1252/LATIN_GATE	-
+ro-para	paragraph	windows-1250	-	no	windows-1254/LATIN_GATE	-
+tr-para	paragraph	windows-1254	-	yes	windows-1254/LATIN_GATE	-
+vi-para	paragraph	windows-1258	-	yes	windows-1258/LATIN_GATE	-
+vi-para-hinted	paragraph	windows-1258	vie	yes	-	-
+vi-utf8-nfc	paragraph	UTF-8	vie	yes	-	-
+vi-utf8-nfd	paragraph	UTF-8-NFD	vie	yes	-	-
+ru-short-1	short	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=312 KOI8_R=0 WINDOWS_1253=0 WINDOWS_1255=0 WINDOWS_1256=0
+ru-short-2	short	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=58 KOI8_R=0 WINDOWS_1253=0 WINDOWS_1256=0
+ru-short-3	short	windows-1251	-	no	windows-1252/NON_LATIN	WINDOWS_1251=0 KOI8_R=0 WINDOWS_1256=0
+ru-koi8-short	short	KOI8-R	-	no	windows-1251/NON_LATIN	WINDOWS_1251=58 KOI8_R=0 WINDOWS_1253=0 WINDOWS_1256=0
+uk-short	short	windows-1251	-	no	windows-1254/NON_LATIN	WINDOWS_1251=0 KOI8_R=0 WINDOWS_1253=0 WINDOWS_1255=0 WINDOWS_1256=0
+bg-short	short	windows-1251	-	no	windows-1254/NON_LATIN	WINDOWS_1251=0 KOI8_R=0 WINDOWS_1253=0 WINDOWS_1256=0
+sr-short	short	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=45 KOI8_R=0 WINDOWS_1256=0
+mk-short	short	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=227 KOI8_R=0 WINDOWS_1253=0 WINDOWS_1255=0 WINDOWS_1256=0
+el-short	short	windows-1253	-	yes	windows-1253/NON_LATIN	WINDOWS_1253=133 WINDOWS_1251=0 KOI8_R=0 WINDOWS_1256=0
+he-short	short	windows-1255	-	yes	windows-1255/NON_LATIN	WINDOWS_1255=76 WINDOWS_1251=0 KOI8_R=0 WINDOWS_1253=0 WINDOWS_1256=0
+ar-short	short	windows-1256	-	no	windows-1252/NON_LATIN	WINDOWS_1251=0 KOI8_R=0 WINDOWS_1253=0 WINDOWS_1255=0 WINDOWS_1256=0
+fa-short	short	windows-1256	-	no	KOI8-R/NON_LATIN	KOI8_R=90 WINDOWS_1251=0 WINDOWS_1256=0
+fa-short-fas	hinted	windows-1256	fas	yes	-	-
+fa-short-per	hinted	windows-1256	per	yes	-	-
+ur-short-urd	hinted	windows-1256	urd	yes	-	-
+cs-short	short	windows-1250	-	no	windows-1252/LATIN_GATE	-
+ru-srt	srt	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=147 WINDOWS_1256=7 KOI8_R=0
+sr-srt	srt	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=87 WINDOWS_1256=3 KOI8_R=0
+he-srt	srt	windows-1255	-	yes	windows-1255/NON_LATIN	WINDOWS_1255=211 KOI8_R=21 WINDOWS_1256=15 WINDOWS_1251=14 WINDOWS_1253=7
+ru-ass	ass	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=150 WINDOWS_1256=11 KOI8_R=0
+el-ass	ass	windows-1253	-	yes	windows-1253/NON_LATIN	WINDOWS_1253=169 WINDOWS_1251=15 KOI8_R=10 WINDOWS_1256=0
+en-ru-bilingual-srt	bilingual	windows-1251	-	yes	windows-1251/NON_LATIN	WINDOWS_1251=161 WINDOWS_1256=7 KOI8_R=0

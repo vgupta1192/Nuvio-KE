@@ -24,7 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.time.LocalDate
@@ -54,8 +54,8 @@ class DiscoverViewModel @Inject constructor(
     val watchedSeriesIds: StateFlow<Set<String>> = watchedSeriesStateHolder.fullyWatchedSeriesIds
 
     private var discoverJob: Job? = null
-    // The catalog-list load (addon read + first fetch); cancelled with discoverJob on OFF so a
-    // load suspended on the addon read cannot publish into the reset state (C6-R1).
+    // Follows the installed addons' catalogs; cancelled with discoverJob on OFF so a load
+    // suspended on the addon read cannot publish into the reset state (C6-R1).
     private var discoverLoadJob: Job? = null
     private var revealBatchAfterNextDiscoverFetch = false
     private var hideUnreleasedContent = false
@@ -119,30 +119,52 @@ class DiscoverViewModel @Inject constructor(
         val state = _uiState.value
         if (state.discoverLocation == DiscoverLocation.OFF) return
         if (state.discoverInitialized || state.discoverLoading) return
-        discoverLoadJob = viewModelScope.launch { loadDiscoverCatalogs() }
+        followDiscoverCatalogs()
+    }
+
+    /** Retry on [DiscoverUiState.discoverError]: the first page again, or the addon read when that is what failed. */
+    fun retryDiscover() {
+        if (_uiState.value.discoverCatalogs.isEmpty()) followDiscoverCatalogs() else fetchDiscoverContent(reset = true)
     }
 
     fun prefetchMetaOnFocus(id: String, type: String) = metaPrefetcher.prefetchOnFocus(id, type)
 
-    private suspend fun loadDiscoverCatalogs() {
-        if (_uiState.value.discoverLocation == DiscoverLocation.OFF) return
-        _uiState.update { it.copy(discoverLoading = true) }
-        val addons = try {
-            addonRepository.getInstalledAddons().first().enabledAddons()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            _uiState.update { it.copy(discoverInitialized = true, discoverLoading = false) }
+    /** This ViewModel outlives a visit to Settings, so an addon added or removed there must reach it (Spec 218 L12-03). */
+    private fun followDiscoverCatalogs() {
+        discoverLoadJob?.cancel()
+        discoverLoadJob = viewModelScope.launch {
+            _uiState.update { it.copy(discoverLoading = true, discoverError = null) }
+            try {
+                addonRepository.getInstalledAddons()
+                    .map { it.enabledAddons().toDiscoverCatalogs() }
+                    .distinctUntilChanged()
+                    .collect { showDiscoverCatalogs(it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.update {
+                    if (it.discoverCatalogs.isNotEmpty()) it
+                    else it.copy(discoverInitialized = true, discoverLoading = false, discoverError = "")
+                }
+            }
+        }
+    }
+
+    private fun showDiscoverCatalogs(discoverCatalogs: List<DiscoverCatalog>) {
+        // The shown catalog still asks the same addon: only the pills' choices change, the grid and its focus stay.
+        val shown = _uiState.value.selectedCatalog()
+        val kept = discoverCatalogs.firstOrNull { it.key == shown?.key }
+        if (shown != null && kept?.addonBaseUrl == shown.addonBaseUrl && kept.defaultExtraArgs == shown.defaultExtraArgs) {
+            _uiState.update { it.copy(discoverCatalogs = discoverCatalogs) }
             return
         }
 
-        val discoverCatalogs = addons.toDiscoverCatalogs()
-
         val availableTypes = discoverCatalogs.map { it.type }.distinct()
         // Opened from Detail's About sheet (GENRE_ROUTE): that type's first catalog listing the
-        // genre, the genre selected; consumed once, so a later reload keeps the user's picks.
+        // genre, the genre selected; consumed once, so a later change keeps the user's picks.
         val genreTarget = genreRouteArgs?.let { (type, genre) -> discoverCatalogs.genreTarget(type, genre) }
-        genreRouteArgs = null
+        // The addon list starts empty while it is read.
+        if (discoverCatalogs.isNotEmpty()) genreRouteArgs = null
         val currentType = _uiState.value.selectedDiscoverType
         val selectedType = genreTarget?.catalog?.type
             ?: if (currentType in availableTypes) currentType else availableTypes.firstOrNull() ?: "movie"
@@ -152,14 +174,20 @@ class DiscoverViewModel @Inject constructor(
             preferredKey = _uiState.value.selectedDiscoverCatalogKey
         )
 
+        // The same catalog at a new address keeps the genre picked in it.
+        val keptGenre = shown?.takeIf { it.key == selectedCatalog?.key }
+            ?.let { _uiState.value.selectedDiscoverGenre }
+            ?.takeIf { it in selectedCatalog?.genres.orEmpty() }
+
         _uiState.update {
             it.copy(
                 discoverCatalogs = discoverCatalogs,
                 selectedDiscoverType = selectedType,
                 selectedDiscoverCatalogKey = selectedCatalog?.key,
-                selectedDiscoverGenre = genreTarget?.genre,
+                selectedDiscoverGenre = genreTarget?.genre ?: keptGenre,
                 discoverInitialized = true,
                 discoverLoading = false,
+                discoverError = null,
                 discoverResults = emptyList(),
                 pendingDiscoverResults = emptyList(),
                 discoverHasMore = true
@@ -258,7 +286,9 @@ class DiscoverViewModel @Inject constructor(
                         discoverResults = emptyList(),
                         pendingDiscoverResults = emptyList(),
                         discoverNextSkip = 0,
-                        discoverHasMore = true
+                        discoverHasMore = true,
+                        discoverError = null,
+                        discoverPageFailures = 0
                     )
                 }
             } else {
@@ -331,7 +361,8 @@ class DiscoverViewModel @Inject constructor(
                                 discoverResults = visible,
                                 pendingDiscoverResults = pending,
                                 discoverHasMore = if (shouldStopPagination) false else result.data.hasMore,
-                                discoverNextSkip = if (shouldStopPagination) it.discoverNextSkip else result.data.nextSkip
+                                discoverNextSkip = if (shouldStopPagination) it.discoverNextSkip else result.data.nextSkip,
+                                discoverPageFailures = 0
                             )
                         }
                         revealBatchAfterNextDiscoverFetch = false
@@ -339,10 +370,14 @@ class DiscoverViewModel @Inject constructor(
                     is NetworkResult.Error -> {
                         revealBatchAfterNextDiscoverFetch = false
                         _uiState.update {
+                            // With results on screen paging goes on: the band asks again once focus moves.
+                            val nothingShown = it.discoverResults.isEmpty()
                             it.copy(
                                 discoverLoading = false,
                                 discoverLoadingMore = false,
-                                discoverHasMore = false
+                                discoverHasMore = it.discoverHasMore && !nothingShown,
+                                discoverError = if (nothingShown) result.message else null,
+                                discoverPageFailures = if (nothingShown) 0 else it.discoverPageFailures + 1
                             )
                         }
                     }

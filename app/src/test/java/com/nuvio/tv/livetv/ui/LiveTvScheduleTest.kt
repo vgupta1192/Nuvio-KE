@@ -132,7 +132,7 @@ class LiveTvScheduleTest {
     private fun sched(openId: Int): LiveSchedule {
         val day = LiveTvSchedule.day(emptyList(), now, zone, 0)
         val row = LiveRow(com.nuvio.tv.livetv.model.Channel(key = "k", sourceId = "a", name = "K", streams = emptyList()), "1", null, null, true, null)
-        return LiveSchedule(openId, row, null, day, day, now)
+        return LiveSchedule(openId, row, null, null, day, day, now)
     }
 
     @Test

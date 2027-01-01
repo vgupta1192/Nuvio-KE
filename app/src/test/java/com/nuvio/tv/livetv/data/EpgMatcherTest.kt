@@ -290,6 +290,23 @@ class EpgMatcherTest {
     }
 
     @Test
+    fun `a provider id learned at play time matches its guide`() {
+        // Spec 176 G1: a Stremio channel resolves its streams only at tune time; the ids they carried are
+        // kept, so the provider-id step fires from then on (it needs no country and no tvg-id).
+        val pluto = source("pluto", null, "5ddbf866b1862a0009a0648e" to listOf("PBS Nature"))
+        val tuned = Channel(
+            key = "addon#st:pbs|PBS Nature", sourceId = "addon", name = "PBS Nature",
+            streams = emptyList(), learnedProviderIds = listOf("plu-5ddbf866b1862a0009a0648e")
+        )
+        assertEquals(
+            EpgRef("pluto", "5ddbf866b1862a0009a0648e"),
+            EpgMatcher.match(listOf(tuned), listOf(pluto), emptyMap())["addon#st:pbs|PBS Nature"]
+        )
+        // Never tuned: no id and no country, so the name step cannot fire either.
+        assertNull(EpgMatcher.match(listOf(tuned.copy(learnedProviderIds = null)), listOf(pluto), emptyMap())["addon#st:pbs|PBS Nature"])
+    }
+
+    @Test
     fun `a non-Pluto URL holding a Pluto-like id does not match`() {
         val pluto = source("pluto", null, "6350fdd266e9ea0007bedec5" to listOf("CBS News 24/7"))
         val ch = channel("x", "Something").copy(

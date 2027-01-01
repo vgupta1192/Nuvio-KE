@@ -6,8 +6,10 @@ import com.nuvio.tv.core.network.dns.AppDns
 import com.nuvio.tv.core.network.tls.AddonCertPins
 import com.nuvio.tv.core.network.tls.AddonTlsTrust
 import com.nuvio.tv.core.network.tls.platformTrustManager
+import com.nuvio.tv.core.player.MemoryBudget
 import com.nuvio.tv.core.player.PlayerPlaybackNetworking
 import com.nuvio.tv.data.remote.api.AddonApi
+import com.nuvio.tv.data.wetrakr.WeTrakrModule
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
@@ -108,6 +110,25 @@ class OkHttpClientArchitectureTest {
         assertEquals(appUserAgent(), server.takeRequest().getHeader("User-Agent"))
     }
 
+    // Spec 217 L15-09.
+    @Test
+    fun `a redirect with a max-age is followed from the cache`() {
+        val cache = okhttp3.Cache(java.nio.file.Files.createTempDirectory("s217").toFile(), 1L shl 20)
+        val client = OkHttpClient.Builder()
+            .cache(cache)
+            .addNetworkInterceptor(noStoreOnErrorNetworkInterceptor())
+            .build()
+        server.enqueue(
+            MockResponse().setResponseCode(307).setHeader("Location", "/moved").setHeader("Cache-Control", "public, max-age=10800")
+        )
+        server.enqueue(MockResponse().setBody("{}").setHeader("Cache-Control", "public, max-age=14400"))
+
+        repeat(3) { client.newCall(Request.Builder().url(server.url("/catalog")).build()).execute().use { it.body.string() } }
+
+        assertEquals(2, server.requestCount)
+        cache.delete()
+    }
+
     @Test
     fun `error responses are marked no-store, successes are untouched`() {
         val client = OkHttpClient.Builder()
@@ -184,6 +205,24 @@ class OkHttpClientArchitectureTest {
     }
 
     @Test
+    fun `api client dispatcher allows a full stream search batch on one host`() {
+        // Spec 187 (12/F34): OkHttp's default maxRequestsPerHost (5) queued the 6th+ stream fetch
+        // on one host while its 25 s withFetchSlot deadline was already ticking; 2x leaves room
+        // for two overlapping search batches (e.g. an in-flight prefetch plus a new search).
+        val context = mockk<Context> { every { cacheDir } returns tmp.root }
+        val api = NetworkModule.provideApiOkHttpClient(context, addonTls, AddonHostGuard())
+        val minPerHost = 2 * MemoryBudget.streamFetchConcurrency
+        assertTrue(
+            "maxRequestsPerHost (${api.dispatcher.maxRequestsPerHost}) must be >= 2 * streamFetchConcurrency ($minPerHost)",
+            api.dispatcher.maxRequestsPerHost >= minPerHost
+        )
+        assertTrue(
+            "maxRequests (${api.dispatcher.maxRequests}) must be >= maxRequestsPerHost (${api.dispatcher.maxRequestsPerHost})",
+            api.dispatcher.maxRequests >= api.dispatcher.maxRequestsPerHost
+        )
+    }
+
+    @Test
     fun `app clients resolve through AppDns and playback keeps system DNS`() {
         // Spec 97 N3 / D1: a client back on IPv4FirstDns() would send its names to the network's
         // DNS while Private DNS is on; playback picking up AppDns would break D1.
@@ -197,6 +236,20 @@ class OkHttpClientArchitectureTest {
         ).forEach { assertSame(AppDns, it.dns) }
         assertNotSame(AppDns, PlayerPlaybackNetworking.playbackHttpClient.dns)
         assertNotSame(AppDns, PlayerPlaybackNetworking.trustAllPlaybackHttpClient.dns)
+    }
+
+    @Test
+    fun `the WeTrakr client is the validated one without its cache or redirects`() {
+        // Spec 166 W1a: signed-in replies are per user (never on disk), and a 3xx is a failure, never followed.
+        val context = mockk<Context> { every { cacheDir } returns tmp.root }
+        val validated = NetworkModule.provideValidatedOkHttpClient(context)
+        val client = WeTrakrModule.provideWeTrakrOkHttpClient(validated)
+        assertNull(client.cache)
+        assertFalse(client.followRedirects)
+        assertFalse(client.followSslRedirects)
+        assertSame(AppDns, client.dns)
+        assertEquals(30_000, client.callTimeoutMillis)
+        assertSame(validated.x509TrustManager, client.x509TrustManager)
     }
 
     @Test

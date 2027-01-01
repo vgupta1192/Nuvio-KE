@@ -169,9 +169,10 @@ val StreamListView.resolutionVerdict: ResolutionVerdict?
  * still loading has a row but no stream yet and stays selected (an empty view, as before the
  * limit). The only fallback rule for a selection: nothing writes it back. [filter] narrows the
  * shown rows (Spec 65 P1); [facetsOf] reads a row's facet values, each shown row once per derive
- * (the app's callers pass [StreamFacetMemo], which keeps them across derives; the default is for tests). A derive with no filter reads none: a parse costs about a third
- * of a millisecond per row on a desktop JVM (measured 2026-11-09, 300 rows), too much for every
- * list update on the way to auto-play. The filters sheet works its values out itself, from
+ * (both [StreamFacetMemo] and the default read [ReleaseFactsMemo], one parse per stream; tests may
+ * pass a counter). A derive with no filter reads none: a parse costs about a third of a millisecond
+ * per row on a desktop JVM (measured 2026-11-09, 300 rows), too much to pay on Main for every list
+ * update on the way to auto-play when nothing reads it. The filters sheet works its values out itself, from
  * [StreamListView.facetBase]. [preferred] (Spec 65 P6) lists its matches first among the shown rows
  * ([PreferredSource.preferredFirst]); the Hidden view keeps its order.
  */

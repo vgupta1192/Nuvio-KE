@@ -40,6 +40,7 @@ import androidx.tv.material3.Text
 import com.nuvio.tv.R
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 
 /**
  * The name field (`.l10in`, the search field's fills and edge; U10 profile editor, U11 rename
@@ -144,7 +145,7 @@ internal fun MarqueeNameField(
                         if (textFocused && !it.isFocused) editing = false
                         textFocused = it.isFocused
                     },
-                textStyle = textStyle.copy(color = NuvioPrimitives.white),
+                textStyle = textStyle.copy(color = NuvioPrimitives.white).forContent(),
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
                     keyboardType = if (masked) KeyboardType.Password else keyboardType,

@@ -55,7 +55,7 @@ class AutoPlaySelectionTest {
             streamAutoPlaySelectedAddons = setOf("B")
         )
         val failures = FailureSnapshot(excluded = setOf("u:x"), demoted = emptySet())
-        val inputs = AutoPlaySelection.Inputs.fromSettings(settings, listOf("A", "B", "A"), "grp", failures, setOf("k"))
+        val inputs = AutoPlaySelection.Inputs.fromSettings(settings, listOf("A", "B", "A"), "grp", failures, setOf("k"), true)
         assertEquals(
             AutoPlaySelection.Inputs(
                 mode = StreamAutoPlayMode.REGEX_MATCH,
@@ -65,7 +65,8 @@ class AutoPlaySelectionTest {
                 selectedAddons = setOf("B"),
                 preferredBingeGroup = "grp",
                 failures = failures,
-                hiddenKeys = setOf("k")
+                hiddenKeys = setOf("k"),
+                p2pEnabled = true
             ),
             inputs
         )
@@ -98,7 +99,8 @@ class AutoPlaySelectionTest {
             installedAddonNames = setOf("Addon"),
             selectedAddons = emptySet(),
             preferredBingeGroup = null,
-            hiddenKeys = emptySet()
+            hiddenKeys = emptySet(),
+            p2pEnabled = true
         )
         assertEquals(bad, AutoPlaySelection.select(listOf(bad, good), inputs))
         val wrong = failuresOf(FailureReason.WRONG_FILE, bad)
@@ -136,7 +138,8 @@ class AutoPlaySelectionTest {
             installedAddonNames = setOf("Addon"),
             selectedAddons = emptySet(),
             preferredBingeGroup = null,
-            hiddenKeys = emptySet()
+            hiddenKeys = emptySet(),
+            p2pEnabled = true
         )
         assertEquals(wrong, AutoPlaySelection.select(listOf(wrong, right), inputs))
         assertEquals(right, AutoPlaySelection.select(listOf(wrong, right), inputs.copy(identity = identity)))
@@ -155,9 +158,9 @@ class AutoPlaySelectionTest {
     @Test
     fun `the film flag follows the identity`() {
         val film = ContentIdentity(title = "Dune", year = 2021, season = null, episode = null, film = true)
-        assertEquals(true, AutoPlaySelection.Inputs.fromSettings(PlayerSettings(), emptyList(), null, FailureSnapshot.EMPTY, emptySet(), film).filmSizeFloors)
-        assertEquals(false, AutoPlaySelection.Inputs.fromSettings(PlayerSettings(), emptyList(), null, FailureSnapshot.EMPTY, emptySet(), film.copy(film = false)).filmSizeFloors)
-        assertEquals(false, AutoPlaySelection.Inputs.fromSettings(PlayerSettings(), emptyList(), null, FailureSnapshot.EMPTY, emptySet()).filmSizeFloors)
+        assertEquals(true, AutoPlaySelection.Inputs.fromSettings(PlayerSettings(), emptyList(), null, FailureSnapshot.EMPTY, emptySet(), true, film).filmSizeFloors)
+        assertEquals(false, AutoPlaySelection.Inputs.fromSettings(PlayerSettings(), emptyList(), null, FailureSnapshot.EMPTY, emptySet(), true, film.copy(film = false)).filmSizeFloors)
+        assertEquals(false, AutoPlaySelection.Inputs.fromSettings(PlayerSettings(), emptyList(), null, FailureSnapshot.EMPTY, emptySet(), true).filmSizeFloors)
     }
 
     // Spec 65 D4: the film size floors apply only when the identity says film.
@@ -179,7 +182,8 @@ class AutoPlaySelectionTest {
             installedAddonNames = setOf("Addon"),
             selectedAddons = emptySet(),
             preferredBingeGroup = null,
-            hiddenKeys = emptySet()
+            hiddenKeys = emptySet(),
+            p2pEnabled = true
         )
         val film = ContentIdentity(title = "Dune", year = 2021, season = null, episode = null, film = true)
         assertEquals(small4k, AutoPlaySelection.select(listOf(real1080, small4k), inputs))
@@ -255,7 +259,8 @@ class AutoPlaySelectionTest {
             installedAddonNames = setOf("Addon"),
             selectedAddons = emptySet(),
             preferredBingeGroup = null,
-            hiddenKeys = emptySet()
+            hiddenKeys = emptySet(),
+            p2pEnabled = true
         )
         val failed = inputs.copy(failures = failuresOf(FailureReason.DEAD_LINK, failed4k))
         assertEquals(failed4k, AutoPlaySelection.select(streams, inputs))
@@ -292,7 +297,8 @@ class AutoPlaySelectionTest {
             installedAddonNames = setOf("Addon"),
             selectedAddons = emptySet(),
             preferredBingeGroup = null,
-            hiddenKeys = emptySet()
+            hiddenKeys = emptySet(),
+            p2pEnabled = true
         )
         assertEquals(cached1080, AutoPlaySelection.select(streams, inputs))
         assertEquals(cached1080, AutoPlaySelection.select(streams, inputs.copy(mode = StreamAutoPlayMode.QUALITY_RANK)))
@@ -313,5 +319,49 @@ class AutoPlaySelectionTest {
         // Only uncached rows left: still picked (behind the rest, never out).
         assertEquals(uncached4k, AutoPlaySelection.select(listOf(uncached4k), inputs))
         assertEquals(uncached4k, AutoPlaySelection.select(listOf(uncached4k), inputs.copy(mode = StreamAutoPlayMode.QUALITY_RANK)))
+    }
+
+    // Spec 165 S1: with P2P off no auto-play path picks a torrent row (it would open the consent
+    // dialog); an http row wins, and with only torrent rows every mode falls back to the list.
+    @Test
+    fun `p2p off skips torrent rows in every mode`() {
+        val hash = "0123456789abcdef0123456789abcdef01234567"
+        val group = StreamBehaviorHints(notWebReady = null, bingeGroup = "grp|2160p", countryWhitelist = null, proxyHeaders = null)
+        val torrent = stream(infoHash = hash, name = "Torrent 2160p REMUX").copy(behaviorHints = group)
+        val web = stream(url = "https://x/web-1080p.mkv", name = "Web 1080p")
+        // A debrid row carrying its hash plays over http: not a torrent, never skipped.
+        val debrid = stream(url = "https://x/debrid-720p.mkv", infoHash = hash, name = "Debrid 720p")
+        val usenet = stream(name = "Usenet 1080p").copy(usenet = com.nuvio.tv.domain.model.UsenetRow(hash.take(32), 0L, "Geek"))
+        val off = AutoPlaySelection.Inputs(
+            mode = StreamAutoPlayMode.FIRST_STREAM,
+            regexPattern = "1080p|2160p|720p",
+            source = StreamAutoPlaySource.ALL_SOURCES,
+            installedAddonNames = setOf("Addon"),
+            selectedAddons = emptySet(),
+            preferredBingeGroup = null,
+            hiddenKeys = emptySet(),
+            p2pEnabled = false
+        )
+        val modes = listOf(StreamAutoPlayMode.FIRST_STREAM, StreamAutoPlayMode.QUALITY_RANK, StreamAutoPlayMode.REGEX_MATCH)
+        for (mode in modes) {
+            val inputs = off.copy(mode = mode)
+            assertEquals("$mode", web, AutoPlaySelection.select(listOf(torrent, web), inputs))
+            assertNull("$mode", AutoPlaySelection.select(listOf(torrent), inputs))
+            assertEquals("$mode", debrid, AutoPlaySelection.select(listOf(torrent, debrid), inputs))
+            assertEquals("$mode", usenet, AutoPlaySelection.select(listOf(torrent, usenet), inputs))
+            // P2P on: unchanged, the torrent row still competes.
+            assertEquals("$mode", torrent, AutoPlaySelection.select(listOf(torrent, web), inputs.copy(p2pEnabled = true)))
+        }
+        // A remembered binge group whose member is a torrent: skipped, the mode's pick plays instead.
+        val binge = off.copy(preferredBingeGroup = "grp|2160p")
+        assertEquals(web, AutoPlaySelection.select(listOf(torrent, web), binge))
+        assertNull(AutoPlaySelection.select(listOf(torrent, web), binge, bingeGroupOnly = true))
+        assertEquals(torrent, AutoPlaySelection.select(listOf(torrent, web), binge.copy(p2pEnabled = true), bingeGroupOnly = true))
+        // The show's preferred source matching only the torrent: skipped too (Spec 65 P6 step).
+        val prefer = off.copy(preferred = PreferredSource("Addon", com.nuvio.tv.domain.model.ReleaseResolution.P2160))
+        assertEquals(torrent, AutoPlaySelection.select(listOf(torrent, web), prefer.copy(p2pEnabled = true)))
+        assertEquals(web, AutoPlaySelection.select(listOf(torrent, web), prefer))
+        // MANUAL with only torrent rows: nothing, so the list shows.
+        assertNull(AutoPlaySelection.select(listOf(torrent), off.copy(mode = StreamAutoPlayMode.MANUAL, preferredBingeGroup = "grp|2160p")))
     }
 }

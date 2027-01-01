@@ -321,9 +321,9 @@ internal fun LazyListScope.streamsItems(
 
 private fun formatHalfStepValue(value: Float): String {
     return if (value % 1f == 0f) {
-        value.toInt().toString()
+        String.format(Locale.getDefault(), "%d", value.toInt())
     } else {
-        String.format(Locale.US, "%.1f", value)
+        String.format(Locale.getDefault(), "%.1f", value)
     }
 }
 
@@ -492,16 +492,10 @@ internal fun StreamsPickerPanel(
 @Composable
 private fun formatReuseCacheDuration(hours: Int): String {
     return when {
-        hours < 24 -> stringResource(
-            if (hours == 1) R.string.cache_duration_hour_one else R.string.cache_duration_hour_other,
-            hours
-        )
+        hours < 24 -> pluralStringResource(R.plurals.cache_duration_hours, hours, hours)
         hours % 24 == 0 -> {
             val days = hours / 24
-            stringResource(
-                if (days == 1) R.string.cache_duration_day_one else R.string.cache_duration_day_other,
-                days
-            )
+            pluralStringResource(R.plurals.cache_duration_days, days, days)
         }
         else -> {
             val days = hours / 24
@@ -526,8 +520,8 @@ private fun AllowedAddonsPanel(
         checked = installed,
         onCheckedChange = onSelectionSaved,
         onDismiss = {
-            // Closing drops names no longer installed (as the old dialog's save on close did):
-            // a stale-only set would show "All" here while the selector filters every addon out.
+            // Closing drops names no longer installed, so the row's count matches what the
+            // selector applies (it skips them, Spec 219 L10-05).
             if (installed != selected) onSelectionSaved(installed)
             onDismiss()
         },

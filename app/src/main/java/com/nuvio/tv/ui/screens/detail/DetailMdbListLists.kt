@@ -43,6 +43,9 @@ import com.nuvio.tv.data.mdblist.MdbListOwnedList
 import com.nuvio.tv.data.mdblist.MdbListQuota
 import com.nuvio.tv.data.mdblist.MdbListTrackingLibraryProvider
 import com.nuvio.tv.data.mdblist.isMdbListUnmatchable
+import com.nuvio.tv.data.wetrakr.WeTrakrLists
+import com.nuvio.tv.data.wetrakr.WeTrakrListsRead
+import com.nuvio.tv.data.wetrakr.isWeTrakrUnmatchable
 import com.nuvio.tv.domain.model.LibraryEntryInput
 import com.nuvio.tv.ui.components.PanelEyebrow
 import com.nuvio.tv.ui.components.PlayerPanelRow
@@ -124,6 +127,64 @@ class DetailMdbListLists @Inject constructor(
         lists.setOnList(profileId(), listId, item.itemId, item.itemType, on)
 
     private fun profileId(): Int = profileManager.activeProfileId.value
+}
+
+/**
+ * The detail page's WeTrakr lists (Spec 166 W3d, D5; mockup F4/F5): the Lists button while the profile is signed in to
+ * WeTrakr and the title has an IMDb, TMDB or TVDB id, and the panel's WeTrakr section. Nothing is read until the panel
+ * opens ([WeTrakrLists]).
+ */
+class DetailWeTrakrLists @Inject constructor(
+    private val lists: WeTrakrLists,
+    private val accounts: TrackingAccountStore,
+    private val profileManager: ProfileManager
+) {
+    /**
+     * The active profile's id while it is signed in to WeTrakr (not revoked) and [item] is one WeTrakr can hold, else
+     * null: each new value is a new page session, so a profile switch between two signed-in profiles starts one too.
+     * Not keyed on the token (a refresh rotates it). An account replaced in place keeps the session: that needs the
+     * Trackers screen, and a stale write then only meets a `404` on the other account's list id.
+     */
+    fun connection(item: LibraryEntryInput): Flow<Int?> = accounts.account(TrackingProviderId.WETRAKR)
+        .map { account ->
+            profileId().takeIf { account != null && !account.revoked && !isWeTrakrUnmatchable(item.itemId) }
+        }
+        .distinctUntilChanged()
+
+    suspend fun read(item: LibraryEntryInput): WeTrakrListsRead = lists.read(profileId(), item.itemId, item.itemType)
+
+    suspend fun setOnList(read: WeTrakrListsRead, listId: Long, on: Boolean) =
+        lists.setOnList(profileId(), listId, read.wetrakrId, read.movie, on)
+
+    private fun profileId(): Int = profileManager.activeProfileId.value
+}
+
+/**
+ * The page's WeTrakr lists state. [session]: 0 while not connected, else the connection's number (a new sign-in is a new
+ * one, so a write sent under the old one never edits the new panel). [panel]: the open panel's read, kept current by
+ * confirmed writes. [pending]: lists whose write runs (kept across a close and reopen, so a second OK cannot resend it).
+ */
+data class DetailWeTrakrListsUi(
+    val session: Long = 0L,
+    val panel: WeTrakrListsRead? = null,
+    val pending: Set<Long> = emptySet()
+) {
+    val connected: Boolean get() = session != 0L
+
+    /** WeTrakr confirmed list [listId] now holds the title ([on]) or not: membership and its count follow (as MDBList's). */
+    fun withListChange(session: Long, listId: Long, on: Boolean): DetailWeTrakrListsUi {
+        val read = panel ?: return this
+        if (session != this.session || (listId in read.membership) == on) return this
+        val step = if (on) 1 else -1
+        return copy(
+            panel = read.copy(
+                membership = if (on) read.membership + listId else read.membership - listId,
+                lists = read.lists.map { list ->
+                    if (list.id == listId) list.copy(itemCount = (list.itemCount + step).coerceAtLeast(0)) else list
+                }
+            )
+        )
+    }
 }
 
 /**
@@ -223,20 +284,50 @@ internal fun MdbListListsChip(count: Int, modifier: Modifier = Modifier) {
 }
 
 /**
- * C3 (D20-D21): eyebrow, the title's head (on how many lists, or the pause's end), the Watchlist row then the own lists
- * with a check box each, and the note. Paused (D5): rows dim and OK does nothing. A row whose write runs ignores OK.
+ * The Lists panel: MDBList's section (Spec 105 C3) and WeTrakr's (Spec 166 F4), each while its panel is open; with both,
+ * one above the other (F4 caption, D22), the notes together at the foot. The first section's eyebrow and head stay put
+ * above the scrolling rows (MDBList alone draws as before); a second section's head scrolls with them. Focus opens on
+ * the first row, and moves there again when a section comes or goes under the open panel (a new requester re-runs the
+ * side panel's initial focus).
  */
 @Composable
-internal fun MdbListListsPanel(
+internal fun DetailListsPanel(
     title: String,
-    state: DetailMdbListUi,
-    panel: MdbListPanelUi,
-    onToggle: (Long) -> Unit,
+    mdbList: DetailMdbListUi,
+    weTrakr: DetailWeTrakrListsUi,
+    onMdbListToggle: (Long) -> Unit,
+    onWeTrakrToggle: (Long) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val context = LocalContext.current
-    val membership = state.membership.orEmpty()
-    // Re-read when the pause ends, so the rows wake up on time with nothing else recomposing.
+    val mdbListPanel = mdbList.panel
+    val weTrakrPanel = weTrakr.panel
+    val first = remember(mdbListPanel != null, weTrakrPanel != null) { FocusRequester() }
+    val mdbListPaused = rememberMdbListPaused(mdbList)
+    MarqueeSidePanel(onDismiss = onDismiss, initialFocus = first, fillHeight = true) {
+        if (mdbListPanel != null) MdbListHead(title, mdbList, mdbListPaused)
+        else if (weTrakrPanel != null) WeTrakrHead(title, weTrakrPanel)
+        Column(modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+            if (mdbListPanel != null) MdbListRows(mdbList, mdbListPanel, mdbListPaused, first, onMdbListToggle)
+            if (weTrakrPanel != null) {
+                if (mdbListPanel != null) {
+                    Spacer(modifier = Modifier.size(SECTION_GAP))
+                    WeTrakrHead(title, weTrakrPanel)
+                }
+                WeTrakrRows(weTrakr, weTrakrPanel, first.takeIf { mdbListPanel == null }, onWeTrakrToggle)
+            }
+        }
+        Spacer(modifier = Modifier.weight(1f))
+        if (mdbListPanel != null) PanelNote(stringResource(R.string.detail_mdblist_lists_note))
+        if (weTrakrPanel != null) {
+            PanelNote(stringResource(R.string.detail_wetrakr_lists_note))
+            WeTrakrCredit()
+        }
+    }
+}
+
+/** D5: MDBList's daily pause, re-read when it ends so the rows wake up on time with nothing else recomposing. */
+@Composable
+private fun rememberMdbListPaused(state: DetailMdbListUi): Boolean {
     val pausedUntil = state.live.pausedUntilEpochMs
     val paused by produceState(state.isPaused(System.currentTimeMillis()), pausedUntil) {
         val left = (pausedUntil ?: 0L) - System.currentTimeMillis()
@@ -245,50 +336,113 @@ internal fun MdbListListsPanel(
             value = false
         }
     }
-    val first = remember { FocusRequester() }
-    val onCount = membership.size + if (state.live.onWatchlist) 1 else 0
+    return paused
+}
+
+/** C3 (D20-D21): eyebrow and the title's head (on how many lists, or the pause's end). */
+@Composable
+private fun MdbListHead(title: String, state: DetailMdbListUi, paused: Boolean) {
+    val context = LocalContext.current
+    val onCount = state.membership.orEmpty().size + if (state.live.onWatchlist) 1 else 0
+    val pausedUntil = state.live.pausedUntilEpochMs
     val headLine = when {
-        paused -> stringResource(
+        paused && pausedUntil != null -> stringResource(
             R.string.detail_mdblist_paused_until,
-            DateFormat.getTimeFormat(context).format(Date(pausedUntil!!))
+            DateFormat.getTimeFormat(context).format(Date(pausedUntil))
         )
         onCount == 0 -> stringResource(R.string.detail_mdblist_on_none)
         else -> pluralStringResource(R.plurals.detail_mdblist_on_lists, onCount, onCount)
     }
-    MarqueeSidePanel(onDismiss = onDismiss, initialFocus = first, fillHeight = true) {
-        PanelEyebrow(text = stringResource(R.string.detail_mdblist_lists_title))
-        ProfilePanelHead(title = title, subtitle = headLine) {
-            TrackerLogo(logoRes = R.drawable.ic_tracker_mdblist, name = "MDBList", size = TrackerLogoSize.ROW)
-        }
-        Column(modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-            val count = pluralStringResource(R.plurals.detail_mdblist_titles, state.live.watchlistCount, state.live.watchlistCount)
-            ListRow(
-                title = stringResource(R.string.detail_mdblist_watchlist),
-                subtitle = if (panel.watchlistIsLibrary) stringResource(R.string.detail_mdblist_watchlist_library, count) else count,
-                checked = state.live.onWatchlist,
-                enabled = !paused,
-                focusRequester = first,
-                onClick = { if (MDBLIST_WATCHLIST_ROW !in state.pending) onToggle(MDBLIST_WATCHLIST_ROW) }
-            )
-            panel.lists.forEach { list ->
-                ListRow(
-                    title = list.name,
-                    subtitle = pluralStringResource(R.plurals.detail_mdblist_titles, list.itemCount, list.itemCount),
-                    checked = list.id in membership,
-                    enabled = !paused,
-                    focusRequester = null,
-                    onClick = { if (list.id !in state.pending) onToggle(list.id) }
-                )
-            }
-        }
-        Spacer(modifier = Modifier.weight(1f))
-        Text(
-            text = stringResource(R.string.detail_mdblist_lists_note),
-            style = NuvioTheme.textStyles.caption,
-            color = NuvioTheme.marquee.onImage3,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = NOTE_PADDING, vertical = NOTE_PADDING)
+    PanelEyebrow(text = stringResource(R.string.detail_mdblist_lists_title))
+    ProfilePanelHead(title = title, subtitle = headLine) {
+        TrackerLogo(logoRes = R.drawable.ic_tracker_mdblist, name = "MDBList", size = TrackerLogoSize.ROW)
+    }
+}
+
+/**
+ * C3: the Watchlist row then the own lists with a check box each. Paused (D5): rows dim and OK does nothing. A row whose
+ * write runs ignores OK.
+ */
+@Composable
+private fun MdbListRows(
+    state: DetailMdbListUi,
+    panel: MdbListPanelUi,
+    paused: Boolean,
+    first: FocusRequester,
+    onToggle: (Long) -> Unit
+) {
+    val membership = state.membership.orEmpty()
+    val count = pluralStringResource(R.plurals.detail_mdblist_titles, state.live.watchlistCount, state.live.watchlistCount)
+    ListRow(
+        title = stringResource(R.string.detail_mdblist_watchlist),
+        subtitle = if (panel.watchlistIsLibrary) stringResource(R.string.detail_mdblist_watchlist_library, count) else count,
+        checked = state.live.onWatchlist,
+        enabled = !paused,
+        focusRequester = first,
+        onClick = { if (MDBLIST_WATCHLIST_ROW !in state.pending) onToggle(MDBLIST_WATCHLIST_ROW) }
+    )
+    panel.lists.forEach { list ->
+        ListRow(
+            title = list.name,
+            subtitle = pluralStringResource(R.plurals.detail_mdblist_titles, list.itemCount, list.itemCount),
+            checked = list.id in membership,
+            enabled = !paused,
+            focusRequester = null,
+            onClick = { if (list.id !in state.pending) onToggle(list.id) }
         )
     }
+}
+
+/** F4: eyebrow and the title's head (on how many of the user's lists). */
+@Composable
+private fun WeTrakrHead(title: String, read: WeTrakrListsRead) {
+    val onCount = read.membership.size
+    PanelEyebrow(text = stringResource(R.string.detail_wetrakr_lists_title))
+    ProfilePanelHead(
+        title = title,
+        subtitle = if (onCount == 0) stringResource(R.string.detail_mdblist_on_none)
+            else pluralStringResource(R.plurals.detail_mdblist_on_lists, onCount, onCount)
+    ) {
+        TrackerLogo(logoRes = R.drawable.ic_tracker_wetrakr, name = "WeTrakr", size = TrackerLogoSize.ROW)
+    }
+}
+
+/**
+ * F4: each own static list with its count ("41 of 250 titles" on the free plan, the plain count on VIP, D22) and a check
+ * box. [first] takes the panel's initial focus when this section opens it. A row whose write runs ignores OK.
+ */
+@Composable
+private fun WeTrakrRows(
+    state: DetailWeTrakrListsUi,
+    read: WeTrakrListsRead,
+    first: FocusRequester?,
+    onToggle: (Long) -> Unit
+) {
+    read.lists.forEachIndexed { index, list ->
+        val limit = list.itemLimit
+        ListRow(
+            title = list.name,
+            subtitle = if (limit != null) {
+                pluralStringResource(R.plurals.detail_wetrakr_list_titles_of, limit, list.itemCount, limit)
+            } else {
+                pluralStringResource(R.plurals.detail_mdblist_titles, list.itemCount, list.itemCount)
+            },
+            checked = list.id in read.membership,
+            enabled = true,
+            focusRequester = first.takeIf { index == 0 },
+            onClick = { if (list.id !in state.pending) onToggle(list.id) }
+        )
+    }
+}
+
+@Composable
+private fun PanelNote(text: String) {
+    Text(
+        text = text,
+        style = NuvioTheme.textStyles.caption,
+        color = NuvioTheme.marquee.onImage3,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = NOTE_PADDING, vertical = NOTE_PADDING)
+    )
 }
 
 @Composable
@@ -315,3 +469,4 @@ private val CHIP_GLYPH = 13.dp
 private val CHIP_GLYPH_RADIUS = 3.dp
 private val CHIP_GLYPH_GAP = 6.dp
 private val NOTE_PADDING = 6.dp
+private val SECTION_GAP = 16.dp

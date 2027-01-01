@@ -43,6 +43,8 @@ data class Meta(
     val rawPosterUrl: String? = null,
     val behaviorHints: MetaBehaviorHints? = null,
     val trailers: List<MetaTrailer> = emptyList(),
+    /** The display name of the addon this came from (Spec 211: the artwork panel names it); null when not known. */
+    val sourceAddonName: String? = null,
     val releaseDates: List<MetaReleaseDateCountry> = emptyList(),
     // TMDB facts (Spec 26e withTmdbFacts; the tmdb: fallback meta sets them directly).
     val originalTitle: String? = null,
@@ -75,18 +77,30 @@ data class Meta(
         val candidates = videos.filter {
             it.season != null && it.episode != null && it.season > 0
         }
-        fun isFutureRelease(raw: String?): Boolean = isEpisodeReleaseAired(raw) == false
-        val unavailableSeasons = candidates.groupBy { it.season }
-            .filter { (_, eps) ->
-                val first = eps.minByOrNull { it.episode ?: Int.MAX_VALUE }
-                    ?: return@filter false
-                if (first.available == false) return@filter true
-                isFutureRelease(first.released)
-            }.keys
-        return candidates
-            .filter { it.season !in unavailableSeasons }
-            .filter { it.available != false && !isFutureRelease(it.released) }
+        return candidates.filter(candidates.airedRule())
     }
+}
+
+/** What [airedRule] reads of a listed episode. */
+interface EpisodeAiring {
+    val season: Int?
+    val episode: Int?
+    val released: String?
+    val available: Boolean?
+}
+
+/**
+ * The aired rule for the episodes of this list (Spec 203 D3): not flagged unavailable and not dated ahead; an unknown
+ * date counts as aired. A regular season whose first episode is not out has not started, so its undated episodes do
+ * not count either. Dates are parsed per call, so test the cheap conditions first.
+ */
+internal fun <T : EpisodeAiring> List<T>.airedRule(): (T) -> Boolean {
+    fun isOut(video: T): Boolean = video.available != false && isEpisodeReleaseAired(video.released) != false
+    val unstartedSeasons = filter { (it.season ?: 0) > 0 }
+        .groupBy { it.season }
+        .filterValues { episodes -> !isOut(episodes.minBy { it.episode ?: Int.MAX_VALUE }) }
+        .keys
+    return { video -> video.season !in unstartedSeasons && isOut(video) }
 }
 
 /**
@@ -196,17 +210,17 @@ data class MetaCompany(
 data class Video(
     val id: String,
     val title: String,
-    val released: String?,
+    override val released: String?,
     val thumbnail: String?,
     val streams: List<Stream> = emptyList(),
-    val season: Int?,
-    val episode: Int?,
+    override val season: Int?,
+    override val episode: Int?,
     val overview: String?,
     val runtime: Int? = null, // episode runtime in minutes
     /** Per-episode rating supplied by the addon, when it provides one. */
     val rating: Double? = null,
-    val available: Boolean? = null
-)
+    override val available: Boolean? = null
+) : EpisodeAiring
 
 @Immutable
 data class MetaLink(

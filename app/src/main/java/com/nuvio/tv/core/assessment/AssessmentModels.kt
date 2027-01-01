@@ -44,9 +44,7 @@ data class IntentProfileOption(
     val subtitle: String,
     val initialBufferMs: Int,
     val rebufferMs: Int,
-    val minBufferMs: Int,
-    /** Set when the byte-derived ceiling capped this profile's min buffer. */
-    val minCappedFromMs: Int? = null
+    val minBufferMs: Int
 )
 
 data class AssessmentHeaderFacts(
@@ -80,11 +78,14 @@ data class AssessmentResult(
 
 /**
  * Only MEASURED/CALCULATED rows with changeNeeded populate fields; VERIFY
- * rows and no-change rows stay null by construction. The Internal Engine
- * row is deliberately advisory-only and never enters the plan.
+ * rows and no-change rows stay null by construction, except that a plan
+ * flipping performance mode also states the current value of each field that
+ * mode's preset overwrites (DeviceAssessmentEngine.holdingPresetFields). The
+ * Internal Engine row is deliberately advisory-only and never enters the plan.
  *
- * Second producer: ShieldPreset (core/assessment/ShieldPreset.kt) hand-fills
- * a plan for the reference device, including the three fields at the end.
+ * ShieldPreset (core/assessment/ShieldPreset.kt) hand-fills a plan for the
+ * reference device, including the three fields at the end; the device setup
+ * (DeviceSetupFormula) copies its resolution matching and auto-switch.
  * The engine sets the back-buffer pair too (0 / off on the low-RAM tiers);
  * autoSwitchInternalPlayerOnError is preset-only (no device-derivable
  * recommendation — docs/project/device-assessment-analysis-2026-08-28.md F2).

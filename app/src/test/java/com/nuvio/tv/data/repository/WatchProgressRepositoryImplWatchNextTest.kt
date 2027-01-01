@@ -39,10 +39,12 @@ class WatchProgressRepositoryImplWatchNextTest {
     private val watchedItemsPreferences = mockk<WatchedItemsPreferences>(relaxed = true)
     private val continueWatchingSettings = mockk<ContinueWatchingSettingsDataStore>(relaxed = true)
     private val progressSync = mockk<WatchProgressSyncService>(relaxed = true) {
-        coEvery { deleteFromRemote(any(), any()) } returns Result.success(Unit)
+        coEvery { pushUnsentToRemote(any(), any()) } returns Result.success(Unit)
+        coEvery { sendDeletesToRemote(any(), any()) } returns Result.success(Unit)
     }
     private val watchedSync = mockk<WatchedItemsSyncService>(relaxed = true) {
-        coEvery { deleteFromRemote(any(), any(), any(), any()) } returns Result.success(Unit)
+        coEvery { pushUnsentToRemote(any(), any()) } returns Result.success(Unit)
+        coEvery { sendDeletesToRemote(any(), any()) } returns Result.success(Unit)
     }
     // Unauthenticated by default: no remote calls, so only the local path and the prune run.
     private val authManager = mockk<AuthManager> { every { isAuthenticated } returns false }
@@ -73,7 +75,7 @@ class WatchProgressRepositoryImplWatchNextTest {
         repository.removeProgress(SERIES_ID, season = 1, episode = 2)
 
         coVerifyOrder {
-            prefs.removeProgress(SERIES_ID, 1, 2, PROFILE_ID)
+            prefs.removeProgress(SERIES_ID, 1, 2, false, PROFILE_ID)
             tvRecommendationManager.onProgressRemoved(listOf(WatchNextRemoval(SERIES_ID, 1, 2)))
         }
         coVerify(exactly = 1) { tvRecommendationManager.onProgressRemoved(any<Collection<WatchNextRemoval>>()) }
@@ -107,7 +109,7 @@ class WatchProgressRepositoryImplWatchNextTest {
         repository.removeFromHistoryBatch(SERIES_ID, episodes)
 
         coVerifyOrder {
-            watchedItemsPreferences.unmarkAsWatchedBatch(SERIES_ID, episodes, PROFILE_ID)
+            watchedItemsPreferences.unmarkAsWatchedBatch(SERIES_ID, episodes, false, PROFILE_ID)
             tvRecommendationManager.onProgressRemoved(
                 listOf(WatchNextRemoval(SERIES_ID, 1, 1), WatchNextRemoval(SERIES_ID, 1, 2))
             )
@@ -140,12 +142,14 @@ class WatchProgressRepositoryImplWatchNextTest {
 
         repository.removeProgress(MOVIE_ID, season = null, episode = null)
 
-        coVerify(exactly = 1) { prefs.removeProgress(MOVIE_ID, null, null, PROFILE_ID) }
+        coVerify(exactly = 1) { prefs.removeProgress(MOVIE_ID, null, null, false, PROFILE_ID) }
     }
 
     @Test
     fun `a cancellation during the prune cannot skip the remote deletes`() = runTest {
         every { authManager.isAuthenticated } returns true
+        coEvery { prefs.removeProgress(any(), any(), any(), true, any()) } returns setOf("p")
+        coEvery { watchedItemsPreferences.unmarkAsWatched(any(), any(), any(), true, any()) } returns setOf("w")
         coEvery { tvRecommendationManager.onProgressRemoved(any<Collection<WatchNextRemoval>>()) } throws
             CancellationException("left the screen")
 
@@ -157,10 +161,9 @@ class WatchProgressRepositoryImplWatchNextTest {
         }
 
         assertTrue(cancelled)
-        coVerifyOrder {
-            progressSync.deleteFromRemote(any(), PROFILE_ID)
-            watchedSync.deleteFromRemote(SERIES_ID, 1, 2, PROFILE_ID)
-            tvRecommendationManager.onProgressRemoved(listOf(WatchNextRemoval(SERIES_ID, 1, 2)))
+        coVerify(timeout = 2_000L) {
+            progressSync.sendDeletesToRemote(setOf("p"), PROFILE_ID)
+            watchedSync.sendDeletesToRemote(setOf("w"), PROFILE_ID)
         }
     }
 

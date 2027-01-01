@@ -12,7 +12,8 @@ import org.junit.Test
 
 /**
  * Spec 64 K1a: a catalog item's app_extras.certification becomes MetaPreview.ageRating; Spec 102: its
- * certifications map becomes nonUsRatings when the US code is unknown (catalog, disk cache and meta).
+ * certifications map becomes nonUsRatings when the US code is unknown, or beside a known one the boards
+ * overrule (Spec 167 A) (catalog, disk cache and meta).
  */
 class CatalogAgeRatingMapperTest {
 
@@ -90,11 +91,16 @@ class CatalogAgeRatingMapperTest {
     }
 
     @Test
-    fun `certifications are kept only without a known US code`() {
+    fun `certifications are kept beside a known US code only when the boards overrule it`() {
         val items = decode(
             """
             {"metas":[
               {"id":"tt1","type":"movie","name":"US known","app_extras":{"certification":"PG","certifications":{"GB":"U"}}},
+              {"id":"tt5","type":"movie","name":"Overruled","app_extras":{"certification":"TV-Y","certifications":{"GB":"18","DE":"16","KR":"19"}}},
+              {"id":"tt6","type":"movie","name":"Honest","app_extras":{"certification":"TV-14","certifications":{"GB":"12","DE":"12","KR":"15"}}},
+              {"id":"tt7","type":"movie","name":"One up","app_extras":{"certification":"TV-PG","certifications":{"GB":"12","DE":"12","KR":"12"}}},
+              {"id":"tt8","type":"movie","name":"Two up","app_extras":{"certification":"TV-PG","certifications":{"GB":"15","DE":"16","KR":"15"}}},
+              {"id":"tt9","type":"movie","name":"Teens two up","app_extras":{"certification":"PG-13","certifications":{"GB":"18","DE":"18","FR":"18"}}},
               {"id":"tt2","type":"movie","name":"NR","app_extras":{"certification":"NR","certifications":{"GB":"15","DE":"16"}}},
               {"id":"tt3","type":"movie","name":"No US","app_extras":{"certifications":{"KR":"19","US":"R"}}},
               {"id":"tt4","type":"movie","name":"Empty","app_extras":{"certifications":{}}}
@@ -103,7 +109,17 @@ class CatalogAgeRatingMapperTest {
         )
 
         assertEquals(
-            listOf(emptyMap(), mapOf("GB" to "15", "DE" to "16"), mapOf("KR" to "19", "US" to "R"), emptyMap()),
+            listOf(
+                emptyMap(),
+                mapOf("GB" to "18", "DE" to "16", "KR" to "19"),
+                emptyMap(),
+                emptyMap(),
+                mapOf("GB" to "15", "DE" to "16", "KR" to "15"),
+                mapOf("GB" to "18", "DE" to "18", "FR" to "18"),
+                mapOf("GB" to "15", "DE" to "16"),
+                mapOf("KR" to "19", "US" to "R"),
+                emptyMap()
+            ),
             items.map { it.nonUsRatings }
         )
     }
@@ -159,6 +175,17 @@ class CatalogAgeRatingMapperTest {
     }
 
     @Test
+    fun `the disk-cache round-trip keeps an overruling map beside a known US code`() {
+        val boards = mapOf("GB" to "18", "DE" to "16", "KR" to "19")
+        val fromAddon = json.decodeFromString<CatalogResponseDto>(
+            """{"metas":[{"id":"tt1","type":"series","name":"Show","app_extras":{
+              "certification":"TV-Y","certifications":{"GB":"18","DE":"16","KR":"19"}}}]}"""
+        )
+        val reread = json.decodeFromString<CatalogResponseDto>(json.encodeToString(fromAddon))
+        assertEquals(boards, reread.metas.single()!!.toDomainOrNull("series")!!.nonUsRatings)
+    }
+
+    @Test
     fun `a meta maps certifications under the same rules`() {
         fun meta(extras: String) = json.decodeFromString<MetaDto>(
             """{"id":"tt1","type":"movie","name":"M","app_extras":$extras}"""
@@ -166,6 +193,15 @@ class CatalogAgeRatingMapperTest {
 
         assertEquals(mapOf("GB" to "15"), meta("""{"certification":"NR","certifications":{"GB":"15"}}""").nonUsRatings)
         assertEquals(emptyMap<String, String>(), meta("""{"certification":"R","certifications":{"GB":"15"}}""").nonUsRatings)
+        // Spec 167 A: three families beside a known US code, kept only when they overrule it.
+        assertEquals(
+            emptyMap<String, String>(),
+            meta("""{"certification":"TV-14","certifications":{"GB":"12","DE":"12","KR":"15"}}""").nonUsRatings
+        )
+        assertEquals(
+            mapOf("GB" to "18", "DE" to "16", "KR" to "19"),
+            meta("""{"certification":"TV-Y","certifications":{"GB":"18","DE":"16","KR":"19"}}""").nonUsRatings
+        )
         assertEquals(emptyMap<String, String>(), meta("""{"certifications":{"GB":"15","DE":16}}""").nonUsRatings)
         assertEquals(emptyMap<String, String>(), meta("""{"certifications":["GB"]}""").nonUsRatings)
     }

@@ -12,6 +12,10 @@ import com.nuvio.tv.data.mdblist.MdbListHomeList
 import com.nuvio.tv.data.mdblist.MdbListHomeListKind
 import com.nuvio.tv.data.mdblist.MDBLIST_BRAND
 import com.nuvio.tv.data.mdblist.MdbListHomeRows
+import com.nuvio.tv.core.tracking.TrackingProviderId
+import com.nuvio.tv.data.wetrakr.WETRAKR_BRAND
+import com.nuvio.tv.data.wetrakr.WeTrakrHomeList
+import com.nuvio.tv.data.wetrakr.WeTrakrHomeRows
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.Collection
 import com.nuvio.tv.domain.repository.AddonRepository
@@ -31,7 +35,8 @@ class CatalogOrderViewModel @Inject constructor(
     private val collectionsDataStore: CollectionsDataStore,
     private val layoutPreferenceDataStore: LayoutPreferenceDataStore,
     private val homeCatalogSettingsSyncService: HomeCatalogSettingsSyncService,
-    private val mdbListHomeRows: MdbListHomeRows
+    private val mdbListHomeRows: MdbListHomeRows,
+    private val weTrakrHomeRows: WeTrakrHomeRows
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(CatalogOrderUiState())
@@ -94,35 +99,35 @@ class CatalogOrderViewModel @Inject constructor(
     }
 
     /**
-     * Rename panel's Save on an addon catalog or an MDBList row (Home applies custom titles to
+     * Rename panel's Save on an addon catalog or a tracker list row (Home applies custom titles to
      * those, never to collections): [title] blank or equal to the row's own name restores it.
-     * Pushes when written, except for an MDBList row (its title is never synced).
+     * Pushes when written, except for a tracker list row (its title is never synced).
      */
     fun renameCatalog(key: String, title: String) {
         if (HomeCatalogOrdering.isCollectionKey(key)) return
         val originalName = orderInputs?.entry(key)?.catalogName ?: return
         viewModelScope.launch {
             val written = layoutPreferenceDataStore.setCustomCatalogTitle(key, title, originalName)
-            // The synced payload never carries MDBList rows (Spec 105 S5a: per TV profile).
-            if (written && !HomeCatalogOrdering.isMdbListKey(key)) homeCatalogSettingsSyncService.triggerPush()
+            // The synced payload never carries tracker list rows (Spec 105 S5a, Spec 166 W3e: per TV profile).
+            if (written && !HomeCatalogOrdering.isTrackerListKey(key)) homeCatalogSettingsSyncService.triggerPush()
         }
     }
 
     /**
-     * Whether a write changed what the synced payload is built from: [before] and [after] without MDBList keys (never
-     * synced), in order (an order-only change of the hidden list may push once more than needed: harmless). A press on
-     * an MDBList row pushes only when it also rewrote synced keys (a follow-mode snap, a synced key moved past an
+     * Whether a write changed what the synced payload is built from: [before] and [after] without tracker list keys
+     * (never synced), in order (an order-only change of the hidden list may push once more than needed: harmless). A
+     * press on a tracker list row pushes only when it also rewrote synced keys (a follow-mode snap, a synced key moved past an
      * unrendered one, a legacy disable key migrated).
      */
     private fun syncedKeysChanged(before: List<String>, after: List<String>): Boolean =
-        before.filterNot(HomeCatalogOrdering::isMdbListKey) != after.filterNot(HomeCatalogOrdering::isMdbListKey)
+        before.filterNot(HomeCatalogOrdering::isTrackerListKey) != after.filterNot(HomeCatalogOrdering::isTrackerListKey)
 
     private fun moveCatalog(key: String, direction: Int) {
         moveStored(key) { _, currentIndex -> currentIndex + direction }
     }
 
     /**
-     * When followAddonsOrder is enabled, free rows (collections, MDBList rows) jump between addon boundaries.
+     * When followAddonsOrder is enabled, free rows (collections, tracker list rows) jump between addon boundaries.
      * Moving up means jumping above the previous addon block (all catalogs from one addon).
      * Moving down means jumping below the next addon block.
      */
@@ -188,7 +193,8 @@ class CatalogOrderViewModel @Inject constructor(
                 layoutPreferenceDataStore.disabledHomeCatalogKeys,
                 layoutPreferenceDataStore.customCatalogTitles,
                 layoutPreferenceDataStore.followAddonsOrder,
-                mdbListHomeRows.index()
+                mdbListHomeRows.index(),
+                weTrakrHomeRows.index()
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
                 val addons = values[0] as List<Addon>
@@ -202,13 +208,19 @@ class CatalogOrderViewModel @Inject constructor(
                 val customTitles = values[4] as Map<String, String>
                 val followAddons = values[5] as Boolean
                 val mdbListIndex = values[6] as MdbListHomeIndex?
+                @Suppress("UNCHECKED_CAST")
+                val weTrakrLists = values[7] as List<WeTrakrHomeList>?
 
                 val folderCounts = collections.associate { homeCollectionKey(it.id) to it.folders.size }
                 val inputs = OrderInputs(
                     addonEntries = HomeCatalogOrdering.buildAddonCatalogEntries(addons),
-                    collectionEntries = HomeCatalogOrdering.buildCollectionEntries(collections),
-                    mdbListEntries = mdbListIndex?.let(::mdbListOrderEntries).orEmpty(),
-                    mdbListRows = mdbListIndex?.let(::mdbListRowFacts).orEmpty(),
+                    // The screen labels collection rows from folderCounts (collections_row_folders), not addonName.
+                    collectionEntries = HomeCatalogOrdering.buildCollectionEntries(collections) { "" },
+                    // WeTrakr's first, as Home admits them (resolveHomeCatalogOrder): new keys of both lead alike.
+                    trackerListEntries = weTrakrLists?.let(::weTrakrOrderEntries).orEmpty() +
+                        mdbListIndex?.let(::mdbListOrderEntries).orEmpty(),
+                    trackerListRows = weTrakrLists?.let(::weTrakrRowFacts).orEmpty() +
+                        mdbListIndex?.let(::mdbListRowFacts).orEmpty(),
                     followAddonsOrder = followAddons
                 )
                 val items = buildOrderedCatalogItems(
@@ -245,7 +257,7 @@ class CatalogOrderViewModel @Inject constructor(
         return effectiveOrder.mapIndexedNotNull { index, key ->
             val entry = inputs.entry(key) ?: return@mapIndexedNotNull null
             val isCollection = HomeCatalogOrdering.isCollectionKey(key)
-            // Home shows custom titles on addon catalogs and MDBList rows only, so a synced collection title is ignored here too.
+            // Home shows custom titles on addon catalogs and tracker list rows only, so a synced collection title is ignored here too.
             val displayName = if (isCollection) {
                 entry.catalogName
             } else {
@@ -267,7 +279,7 @@ class CatalogOrderViewModel @Inject constructor(
                 originalName = entry.catalogName,
                 folderCount = if (isCollection) folderCounts[key] ?: 0 else null,
                 pinnedByFollow = pinned,
-                mdbList = inputs.mdbListRows[key]
+                trackerList = inputs.trackerListRows[key]
             )
         }
     }
@@ -276,11 +288,11 @@ class CatalogOrderViewModel @Inject constructor(
     private class OrderInputs(
         val addonEntries: List<HomeCatalogOrdering.CatalogEntry>,
         val collectionEntries: List<HomeCatalogOrdering.CatalogEntry>,
-        val mdbListEntries: List<HomeCatalogOrdering.CatalogEntry>,
-        val mdbListRows: Map<String, MdbListRowFacts>,
+        val trackerListEntries: List<HomeCatalogOrdering.CatalogEntry>,
+        val trackerListRows: Map<String, TrackerListRowFacts>,
         val followAddonsOrder: Boolean
     ) {
-        private val entryByKey = (addonEntries + collectionEntries + mdbListEntries).associateBy { it.key }
+        private val entryByKey = (addonEntries + collectionEntries + trackerListEntries).associateBy { it.key }
 
         fun entry(key: String): HomeCatalogOrdering.CatalogEntry? = entryByKey[key]
 
@@ -295,7 +307,7 @@ class CatalogOrderViewModel @Inject constructor(
                 collectionEntries = collectionEntries,
                 savedOrderKeys = savedOrderKeys,
                 followAddonsOrder = followAddonsOrder,
-                mdbListEntries = mdbListEntries
+                mdbListEntries = trackerListEntries
             )
     }
 }
@@ -309,19 +321,30 @@ internal fun mdbListOrderEntries(index: MdbListHomeIndex): List<HomeCatalogOrder
         index.lists.map { mdbListOrderEntry(it.key, it.name) }
 
 /** What each MDBList row's source line names (D30-D32): its kind and title count. */
-internal fun mdbListRowFacts(index: MdbListHomeIndex): Map<String, MdbListRowFacts> =
-    mapOf(MdbListHomeList.WATCHLIST_KEY to MdbListRowFacts(MdbListRowKind.WATCHLIST, itemCount = null)) +
+internal fun mdbListRowFacts(index: MdbListHomeIndex): Map<String, TrackerListRowFacts> =
+    mapOf(MdbListHomeList.WATCHLIST_KEY to TrackerListRowFacts(TrackerListRowKind.WATCHLIST, itemCount = null)) +
         index.lists.associate { list ->
             val kind = when (list.kind) {
-                MdbListHomeListKind.OWN -> if (list.dynamic) MdbListRowKind.DYNAMIC else MdbListRowKind.OWN
-                MdbListHomeListKind.LIKED -> MdbListRowKind.LIKED
-                MdbListHomeListKind.EXTERNAL -> MdbListRowKind.IMPORTED
+                MdbListHomeListKind.OWN -> if (list.dynamic) TrackerListRowKind.DYNAMIC else TrackerListRowKind.OWN
+                MdbListHomeListKind.LIKED -> TrackerListRowKind.LIKED
+                MdbListHomeListKind.EXTERNAL -> TrackerListRowKind.IMPORTED
             }
-            list.key to MdbListRowFacts(kind, list.itemCount)
+            list.key to TrackerListRowFacts(kind, list.itemCount)
         }
 
 private fun mdbListOrderEntry(key: String, name: String) =
     HomeCatalogOrdering.CatalogEntry(key = key, disableKey = key, catalogName = name, addonName = MDBLIST_BRAND, typeLabel = "")
+
+/** Spec 166 W3e (D23): every WeTrakr list of the index (hidden ones too) as order entries, free rows like MDBList's. */
+internal fun weTrakrOrderEntries(lists: List<WeTrakrHomeList>): List<HomeCatalogOrdering.CatalogEntry> = lists.map {
+    HomeCatalogOrdering.CatalogEntry(key = it.key, disableKey = it.key, catalogName = it.name, addonName = WETRAKR_BRAND, typeLabel = "")
+}
+
+/** D23: a WeTrakr row's source line in MDBList's words, "Your list" or "Dynamic list" with its count. */
+internal fun weTrakrRowFacts(lists: List<WeTrakrHomeList>): Map<String, TrackerListRowFacts> = lists.associate { list ->
+    val kind = if (list.dynamic) TrackerListRowKind.DYNAMIC else TrackerListRowKind.OWN
+    list.key to TrackerListRowFacts(kind, list.itemCount, TrackingProviderId.WETRAKR)
+}
 
 data class CatalogOrderUiState(
     val isLoading: Boolean = true,
@@ -333,7 +356,7 @@ data class CatalogOrderUiState(
  * One Home row. [catalogName] is the shown title (the custom one if set), [originalName] the
  * catalog's own; [folderCount] is set on collection rows only; [pinnedByFollow] marks an addon
  * catalog whose place follows its addon (follow mode), so its moves are dimmed with that reason;
- * [mdbList] is set on MDBList rows (Spec 105 S5b2).
+ * [trackerList] is set on tracker list rows (MDBList's, Spec 105 S5b2; WeTrakr's, Spec 166 D23).
  */
 data class CatalogOrderItem(
     val key: String,
@@ -347,15 +370,22 @@ data class CatalogOrderItem(
     val originalName: String,
     val folderCount: Int?,
     val pinnedByFollow: Boolean,
-    val mdbList: MdbListRowFacts? = null
+    val trackerList: TrackerListRowFacts? = null
 ) {
     val isCollection: Boolean get() = HomeCatalogOrdering.isCollectionKey(key)
-    val isMdbList: Boolean get() = mdbList != null
+    val isTrackerList: Boolean get() = trackerList != null
     val isRenamed: Boolean get() = catalogName != originalName
 }
 
-/** An MDBList row's kind as its source line names it (mockup v3 D2; D30 dynamic, D31 liked / imported). */
-enum class MdbListRowKind { WATCHLIST, OWN, DYNAMIC, LIKED, IMPORTED }
+/** A tracker list row's kind as its source line names it (Spec 105 mockup v3 D2; D30 dynamic, D31 liked / imported). */
+enum class TrackerListRowKind { WATCHLIST, OWN, DYNAMIC, LIKED, IMPORTED }
 
-/** [itemCount]: the list's title count from the index; null for the watchlist (its line names no count). */
-data class MdbListRowFacts(val kind: MdbListRowKind, val itemCount: Int?)
+/**
+ * [itemCount]: the list's title count from the index; null for MDBList's watchlist (its line names no count). [tracker]
+ * picks the row's glyph and tag (MDBList's or WeTrakr's, D23).
+ */
+data class TrackerListRowFacts(
+    val kind: TrackerListRowKind,
+    val itemCount: Int?,
+    val tracker: TrackingProviderId = TrackingProviderId.MDBLIST
+)

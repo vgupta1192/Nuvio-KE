@@ -50,32 +50,32 @@ class ScoutPicksRepositoryTest {
 
     @Test
     fun `on by default and builds once a day`() = runTest {
-        coEvery { builder.build(any(), any(), any(), "en", any()) } returns listOf(spring)
+        coEvery { builder.build(any(), any(), any(), "en", any(), any()) } returns listOf(spring)
 
         assertTrue(repo.enabled(1).first())
         repo.refreshIfDue(1, history, emptyList(), "en", t0)
         repo.refreshIfDue(1, history, emptyList(), "en", t0 + day - 1)
 
         assertEquals(listOf(spring), repo.cached(1).first())
-        coVerify(exactly = 1) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 1) { builder.build(any(), any(), any(), any(), any(), any()) }
 
         repo.refreshIfDue(1, history, emptyList(), "en", t0 + day)
-        coVerify(exactly = 2) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 2) { builder.build(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun `a new language rebuilds at once`() = runTest {
-        coEvery { builder.build(any(), any(), any(), any(), any()) } returns listOf(spring)
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns listOf(spring)
 
         repo.refreshIfDue(1, history, emptyList(), "en", t0)
         repo.refreshIfDue(1, history, emptyList(), "fr", t0 + 1)
 
-        coVerify(exactly = 2) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 2) { builder.build(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun `switched off hides the row and asks nothing`() = runTest {
-        coEvery { builder.build(any(), any(), any(), any(), any()) } returns listOf(spring)
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns listOf(spring)
         repo.refreshIfDue(1, history, emptyList(), "en", t0)
 
         repo.setEnabled(1, false)
@@ -83,31 +83,31 @@ class ScoutPicksRepositoryTest {
 
         assertFalse(repo.enabled(1).first())
         assertTrue(repo.cached(1).first().isEmpty())
-        coVerify(exactly = 1) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 1) { builder.build(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun `no key, switch off or no history build nothing and keep the day's attempt`() = runTest {
-        coEvery { builder.build(any(), any(), any(), any(), any()) } returns listOf(spring)
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns listOf(spring)
         key = ""
         repo.refreshIfDue(1, history, emptyList(), "en", t0)
         repo.setEnabled(2, false)
         repo.refreshIfDue(2, history, emptyList(), "en", t0)
         key = "test-key"
         repo.refreshIfDue(3, emptyList(), emptyList(), "en", t0)
-        coVerify(exactly = 0) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { builder.build(any(), any(), any(), any(), any(), any()) }
 
         // Key added, switch back on, first title watched: each builds at once.
         repo.setEnabled(2, true)
         listOf(1, 2, 3).forEach { repo.refreshIfDue(it, history, emptyList(), "en", t0 + 1) }
-        coVerify(exactly = 3) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 3) { builder.build(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun `an empty build keeps the old list and the next try waits a day, across restarts`() = runTest {
-        coEvery { builder.build(any(), any(), any(), any(), any()) } returns listOf(spring)
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns listOf(spring)
         repo.refreshIfDue(1, history, emptyList(), "en", t0)
-        coEvery { builder.build(any(), any(), any(), any(), any()) } returns emptyList()
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns emptyList()
 
         repo.refreshIfDue(1, history, emptyList(), "en", t0 + day)
         // A new instance is a restarted app: the attempt is on disk, not in memory.
@@ -115,24 +115,24 @@ class ScoutPicksRepositoryTest {
         restarted.refreshIfDue(1, history, emptyList(), "en", t0 + 2 * day - 1)
 
         assertEquals(listOf(spring), restarted.cached(1).first())
-        coVerify(exactly = 2) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 2) { builder.build(any(), any(), any(), any(), any(), any()) }
 
         restarted.refreshIfDue(1, history, emptyList(), "en", t0 + 2 * day)
-        coVerify(exactly = 3) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 3) { builder.build(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun `a failed or cancelled build still used the day's attempt`() = runTest {
-        coEvery { builder.build(any(), any(), any(), any(), any()) } throws CancellationException("left Home")
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } throws CancellationException("left Home")
 
         try {
             repo.refreshIfDue(1, history, emptyList(), "en", t0)
         } catch (expected: CancellationException) {
         }
-        coEvery { builder.build(any(), any(), any(), any(), any()) } returns listOf(spring)
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns listOf(spring)
         repo.refreshIfDue(1, history, emptyList(), "en", t0 + day - 1)
 
-        coVerify(exactly = 1) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 1) { builder.build(any(), any(), any(), any(), any(), any()) }
         assertTrue(repo.cached(1).first().isEmpty())
     }
 
@@ -149,24 +149,24 @@ class ScoutPicksRepositoryTest {
         repo.refreshIfDue(3, history, emptyList(), "en", t0)
         repo.refreshIfDue(4, history, emptyList(), "en", t0)
 
-        coVerify(exactly = 0) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { builder.build(any(), any(), any(), any(), any(), any()) }
         assertTrue(repo.cached(3).first().isEmpty())
     }
 
     @Test
     fun `profiles keep their own lists and attempts`() = runTest {
-        coEvery { builder.build(any(), any(), any(), any(), any()) } returns listOf(spring)
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns listOf(spring)
         repo.refreshIfDue(1, history, emptyList(), "en", t0)
 
         assertTrue(repo.cached(2).first().isEmpty())
         repo.refreshIfDue(2, history, emptyList(), "en", t0 + 1)
         assertEquals(listOf(spring), repo.cached(2).first())
-        coVerify(exactly = 2) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 2) { builder.build(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun `the stored list carries its version, and one without it rebuilds`() = runTest {
-        coEvery { builder.build(any(), any(), any(), any(), any()) } returns listOf(spring)
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns listOf(spring)
         repo.refreshIfDue(1, history, emptyList(), "en", t0)
         val raw = factory.get(1, ScoutPicksRepository.FEATURE).data.first()[stringPreferencesKey("picks")]!!
         assertTrue(raw.contains("\"version\":$SCOUT_CACHE_VERSION"))
@@ -178,12 +178,12 @@ class ScoutPicksRepositoryTest {
         }
         assertTrue(repo.cached(1).first().isEmpty())
         repo.refreshIfDue(1, history, emptyList(), "en", t0 + 1)
-        coVerify(exactly = 2) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 2) { builder.build(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun `a damaged cache reads as none and rebuilds`() = runTest {
-        coEvery { builder.build(any(), any(), any(), any(), any()) } returns listOf(spring)
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns listOf(spring)
         factory.get(1, ScoutPicksRepository.FEATURE).edit { it[stringPreferencesKey("picks")] = "{not json" }
 
         assertTrue(repo.cached(1).first().isEmpty())
@@ -242,27 +242,82 @@ class ScoutPicksRepositoryTest {
 
     @Test
     fun `ratings feed the build and a rated-only profile builds`() = runTest {
-        coEvery { builder.build(any(), any(), any(), any(), any()) } returns listOf(spring)
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns listOf(spring)
         repo.setRating(1, "tt9", false, "Big Buck Bunny", ScoutRating.LOVE, tmdbId = 9, now = 3)
 
         repo.refreshIfDue(1, emptyList(), emptyList(), "en", t0)
 
         coVerify(exactly = 1) {
-            builder.build(emptyList(), emptyList(), match { it.single().contentId == "tt9" }, "en", t0)
+            builder.build(emptyList(), emptyList(), match { it.single().contentId == "tt9" }, "en", t0, emptyList())
         }
         assertEquals(listOf(spring), repo.cached(1).first())
     }
 
     @Test
+    fun `tracker signals feed the build beside the detail ratings, which win`() = runTest {
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns listOf(spring)
+        repo.setRating(1, "tmdb:1", false, "Sintel", ScoutRating.NOT_FOR_ME, imdbId = "tt1", tmdbId = 1, now = 3)
+        val dropped = listOf(ScoutDropped("tt4", false, "Coffee Run", 1, imdbId = "tt4", tmdbId = 4))
+        val tracker = ScoutTrackerSignals(
+            ratings = listOf(
+                ScoutRatingEntry("tt1", false, "Sintel", ScoutRating.LOVE, 1, imdbId = "tt1", tmdbId = 1),
+                ScoutRatingEntry("tt9", false, "Big Buck Bunny", ScoutRating.LOVE, 1, imdbId = "tt9", tmdbId = 9)
+            ),
+            dropped = dropped
+        )
+
+        // No history: the tracker's Love alone makes a profile with a Not for me worth a build.
+        repo.refreshIfDue(1, emptyList(), emptyList(), "en", t0, tracker)
+
+        coVerify(exactly = 1) {
+            builder.build(
+                emptyList(), emptyList(),
+                match { list -> list.map { it.contentId to it.rating } == listOf("tmdb:1" to ScoutRating.NOT_FOR_ME, "tt9" to ScoutRating.LOVE) },
+                "en", t0, dropped
+            )
+        }
+        // Never stored: the profile's own ratings are only its detail ones.
+        assertEquals(null, repo.rating(1, "tt9", null, false).first())
+    }
+
+    @Test
+    fun `tracker minuses alone ask nothing and keep the day`() = runTest {
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns listOf(spring)
+        val minuses = ScoutTrackerSignals(
+            ratings = listOf(ScoutRatingEntry("tt8", false, "Agent 327", ScoutRating.NOT_FOR_ME, 1, tmdbId = 8)),
+            dropped = listOf(ScoutDropped("tt4", false, "Coffee Run", 1, tmdbId = 4))
+        )
+
+        repo.refreshIfDue(1, emptyList(), emptyList(), "en", t0, minuses)
+        coVerify(exactly = 0) { builder.build(any(), any(), any(), any(), any(), any()) }
+
+        // No attempt was spent: the first title worth asking about builds at once.
+        repo.refreshIfDue(1, history, emptyList(), "en", t0 + 1, minuses)
+        coVerify(exactly = 1) { builder.build(any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `what Rate sent to Simkl is kept per profile and per entry, and forgotten on null`() = runTest {
+        repo.setSimklSent(1, 63926, 7)
+        repo.setSimklSent(1, 5, 10)
+
+        assertEquals(7, repo.simklSent(1, 63926))
+        assertEquals(null, repo.simklSent(2, 63926))
+        repo.setSimklSent(1, 63926, null)
+        assertEquals(null, repo.simklSent(1, 63926))
+        assertEquals(10, repo.simklSent(1, 5))
+    }
+
+    @Test
     fun `a title rated since the build leaves the cached list at once`() = runTest {
-        coEvery { builder.build(any(), any(), any(), any(), any()) } returns listOf(spring, cosmos)
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns listOf(spring, cosmos)
         repo.refreshIfDue(1, history, emptyList(), "en", t0)
 
         repo.setRating(1, "tmdb:500", false, "Primavera", ScoutRating.NOT_FOR_ME, tmdbId = 500)
         assertEquals(listOf(cosmos), repo.cached(1).first())
         repo.setRating(1, "kitsu:9", true, "Cosmos Laundromat", ScoutRating.LIKE, tmdbId = 501)
         assertTrue(repo.cached(1).first().isEmpty())
-        coVerify(exactly = 1) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 1) { builder.build(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
@@ -275,11 +330,11 @@ class ScoutPicksRepositoryTest {
         repo.setRating(1, "tmdb:45745", false, "Sintel", ScoutRating.NOT_FOR_ME, tmdbId = 45745, now = 2)
         assertEquals(ScoutRating.NOT_FOR_ME, repo.rating(1, "tt1", null, false).first())
 
-        coEvery { builder.build(any(), any(), any(), any(), any()) } returns emptyList()
+        coEvery { builder.build(any(), any(), any(), any(), any(), any()) } returns emptyList()
         // A second film to ask about: a profile with only minuses does not build.
         val more = history + WatchedItem(contentId = "tt2", contentType = "movie", title = "Spring", watchedAt = 2)
         repo.refreshIfDue(1, more, emptyList(), "en", t0)
-        coVerify { builder.build(any(), any(), match { it.single().rating == ScoutRating.NOT_FOR_ME }, any(), any()) }
+        coVerify { builder.build(any(), any(), match { it.single().rating == ScoutRating.NOT_FOR_ME }, any(), any(), any()) }
 
         repo.setRating(1, "tt1", false, "Sintel", null, imdbId = "tt1")
         assertEquals(null, repo.rating(1, "tmdb:45745", null, false).first())
@@ -291,7 +346,7 @@ class ScoutPicksRepositoryTest {
 
         repo.refreshIfDue(1, history, emptyList(), "en", t0)
 
-        coVerify(exactly = 0) { builder.build(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { builder.build(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test

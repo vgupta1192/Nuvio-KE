@@ -241,13 +241,16 @@ class HomeDrawFilterTest {
     }
 
     @Test
-    fun `MDBList rows take no hero slot, filtered or not`() = runTest {
+    fun `tracker list rows take no hero slot, filtered or not`() = runTest {
         val h = harness()
         listOf(1, 2).forEach { h.cache.putTags(TitleKind.MOVIE, it, CLEAN) }
         val mdbList = (1..6).map {
             row("mdblist_$it", item(100 + it, "List $it")).copy(addonId = "mdblist", addonBaseUrl = "")
         }
-        val rows = mdbList + row("a", item(1, "Paddington"), item(2, "Up"))
+        val weTrakr = (1..2).map {
+            row("wetrakr_$it", item(200 + it, "WeTrakr $it")).copy(addonId = "wetrakr", addonBaseUrl = "")
+        }
+        val rows = mdbList + weTrakr + row("a", item(1, "Paddington"), item(2, "Up"))
         assertEquals(listOf("tmdb:1", "tmdb:2"), drawCatalogRows(rows, null).heroItems.map { it.id }.sorted())
         assertEquals(listOf("tmdb:1", "tmdb:2"), drawCatalogRows(rows, filter(gambling, lookup = h.lookup)).heroItems.map { it.id }.sorted())
     }

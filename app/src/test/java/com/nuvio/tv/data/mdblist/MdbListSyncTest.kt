@@ -75,6 +75,13 @@ class MdbListSyncTest {
             "value_at":"2026-11-08T20:00:00Z"${season?.let { ""","season":$it""" } ?: ""}${episode?.let { ""","episode":$it""" } ?: ""}}"""
 
     @Test
+    fun `a held-marks run sends nothing, MDBList keeps no marks, D21`() = runTest {
+        connected()
+        assertFalse(sync.refresh(1, TrackingRefreshIntent.HELD_MARKS))
+        assertTrue(engine.calls.isEmpty())
+    }
+
+    @Test
     fun `a first sync reads activities, then every watched page of each type, then playbacks`() = runTest {
         connected()
         initialSync()

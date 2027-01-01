@@ -1,0 +1,36 @@
+name: Proposal
+description: A feature, redesign, refactor or new dependency you'd like to build or see, agreed here before any pull request.
+title: "[Proposal]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Replace the title with a short summary. KE keeps the app small and every screen follows one design, so say why this belongs in KE. Loose ideas and questions fit better in [Discussions](https://github.com/Arshad-Kamal/Nuvio-KE/discussions).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you're trying to do, and what gets in the way today.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: What would change, on which screen, and how it would work with the remote.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: building
+    attributes:
+      label: Who builds it
+      options:
+        - I'd like to send a pull request
+        - I'm asking for it
+    validations:
+      required: true

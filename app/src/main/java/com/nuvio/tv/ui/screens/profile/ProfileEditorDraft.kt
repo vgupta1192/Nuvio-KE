@@ -17,6 +17,8 @@ import com.nuvio.tv.domain.model.activeBackground
 import com.nuvio.tv.domain.model.normalizedLookField
 import com.nuvio.tv.domain.model.syncedAvatarImageUrl
 import com.nuvio.tv.domain.model.syncedLookKey
+import com.nuvio.tv.livetv.data.LiveChannelChoice
+import com.nuvio.tv.livetv.data.LiveChannelLimit
 import com.nuvio.tv.ui.components.AvatarArt
 import com.nuvio.tv.ui.components.AvatarTile
 import com.nuvio.tv.ui.components.LocalLookLibrary
@@ -59,12 +61,17 @@ internal sealed interface EditorAvatarPick {
  *   a new profile; null = they could not be read, then nothing changes them and the save writes
  *   nothing); [contentFiltersChanged] counts toward [hasChanges] (the save writes them where
  *   editable, [contentFilterEditFor]).
+ * - Live TV channels (Spec 220 D10): the profile's channel limit, [originalLiveChannels] at open (none for a new
+ *   profile; one that cannot be read opens limited with nothing chosen, [openingChoice]);
+ *   [liveChannelsChanged] counts toward [hasChanges] (the save writes it wherever it is editable,
+ *   [liveChannelEditFor]).
  */
 internal class ProfileEditorDraft private constructor(
     val original: UserProfile?,
     val originalLiveTvEnabled: Boolean,
     val originalRatingCap: ContentRatingCap?,
     val originalContentFilters: ContentFilterSettings?,
+    val originalLiveChannels: LiveChannelLimit,
     private val openedLocalAvatar: ProfileLookPick?,
     private val openedLocalBackground: ProfileLookPick?
 ) {
@@ -107,6 +114,12 @@ internal class ProfileEditorDraft private constructor(
 
     val contentFiltersChanged: Boolean get() = originalContentFilters != null && contentFilters != originalContentFilters
 
+    /** The draft's Live TV channel limit. */
+    var liveChannels by mutableStateOf(originalLiveChannels.openingChoice())
+        private set
+
+    val liveChannelsChanged: Boolean get() = liveChannels != originalLiveChannels.openingChoice()
+
     /** The tile the grid's focus is on, or null (focus elsewhere). */
     var focusedTile by mutableStateOf<AvatarTile?>(null)
         private set
@@ -140,10 +153,11 @@ internal class ProfileEditorDraft private constructor(
     /**
      * Anything to lose on Back: on create a typed name or a picked avatar; on edit any field changed
      * (a stored blank background URL counts as none, as the draft starts it); a TV-only pick
-     * changed; the Live TV switch; the rating limit; the content filters.
+     * changed; the Live TV switch and channels; the rating limit; the content filters.
      */
     val hasChanges: Boolean
         get() = liveTvChanged ||
+            liveChannelsChanged ||
             ratingCapChanged ||
             contentFiltersChanged ||
             localAvatar != openedLocalAvatar ||
@@ -226,6 +240,10 @@ internal class ProfileEditorDraft private constructor(
 
     fun updateLiveTv(enabled: Boolean) {
         liveTvEnabled = enabled
+    }
+
+    fun editLiveChannels(change: (LiveChannelChoice) -> LiveChannelChoice) {
+        liveChannels = change(liveChannels)
     }
 
     fun updateRatingCap(cap: ContentRatingCap?) {
@@ -367,7 +385,7 @@ internal class ProfileEditorDraft private constructor(
         const val NAME_MAX = 20
         const val DEFAULT_COLOR = "#1E88E5"
 
-        fun create(): ProfileEditorDraft = ProfileEditorDraft(null, true, null, ContentFilterSettings(), null, null)
+        fun create(): ProfileEditorDraft = ProfileEditorDraft(null, true, null, ContentFilterSettings(), LiveChannelLimit.None, null, null)
 
         /** An edit of [profile]; its look entry's picks open selected only while they apply ([sets]). */
         fun edit(
@@ -379,9 +397,11 @@ internal class ProfileEditorDraft private constructor(
             // No default: without the current My photos a photo pick would open as Synced and the save would clear it.
             sets: LocalLookSets,
             // No default: an edit opened on empty filters would save over the stored ones. Null = unreadable.
-            contentFilters: ContentFilterSettings?
+            contentFilters: ContentFilterSettings?,
+            // No default: a save always writes the draft's limit, so an edit opened without the stored one would lift it.
+            liveChannels: LiveChannelLimit
         ): ProfileEditorDraft = ProfileEditorDraft(
-            profile, liveTvEnabled, ratingCap, contentFilters, look.activeAvatar(profile, sets), look.activeBackground(profile, sets)
+            profile, liveTvEnabled, ratingCap, contentFilters, liveChannels, look.activeAvatar(profile, sets), look.activeBackground(profile, sets)
         )
     }
 }

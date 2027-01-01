@@ -7,8 +7,10 @@ import androidx.lifecycle.viewModelScope
 import com.nuvio.tv.R
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.util.addonUrlMatchKey
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
 import com.nuvio.tv.data.local.SearchHistoryDataStore
+import com.nuvio.tv.data.repository.awaitInstalledAddons
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.CatalogDescriptor
 import com.nuvio.tv.domain.model.CatalogRow
@@ -24,7 +26,6 @@ import java.time.LocalDate
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.PosterShape
-import com.nuvio.tv.domain.model.enabledAddons
 import com.nuvio.tv.domain.model.PLACEHOLDER_IMAGE_URL
 import com.nuvio.tv.domain.repository.CatalogRepository
 import com.nuvio.tv.ui.navigation.Screen
@@ -57,7 +58,7 @@ class SearchViewModel @Inject constructor(
     private val watchedSeriesStateHolder: com.nuvio.tv.data.local.WatchedSeriesStateHolder,
     val posterOptions: com.nuvio.tv.ui.components.posteroptions.PosterOptionsController,
     @param:ApplicationContext private val context: Context,
-    savedStateHandle: SavedStateHandle
+    private val savedStateHandle: SavedStateHandle
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SearchUiState())
@@ -91,6 +92,9 @@ class SearchViewModel @Inject constructor(
     // previous query's row; otherwise a failed or cancelled catalog showed stale results forever.
     private val answeredCatalogKeys = HashSet<String>()
     private var searchSettled = false
+    private val _searchFinished = MutableStateFlow(false)
+    /** The last search ended, with rows or without: a row still missing will not come (See All). */
+    val searchFinished: StateFlow<Boolean> = _searchFinished.asStateFlow()
     private var hideUnreleasedContent = false
     // Spec 40: whether the active run left out search-on-Enter catalogs (null until it knows), so
     // a submit never reuses a live run that skipped them; and whether the last run asked them
@@ -111,6 +115,10 @@ class SearchViewModel @Inject constructor(
         /** Keyboard completions, taken from the first addon's live-search results. */
         const val MAX_SUGGESTIONS = 8
         const val MAX_RECENT_SEARCHES = 8
+
+        // The last search, saved so a restored process runs it again (its rows are never saved).
+        const val SAVED_QUERY_KEY = "savedQuery"
+        const val SAVED_ON_ENTER_KEY = "savedOnEnter"
     }
 
     init {
@@ -154,8 +162,10 @@ class SearchViewModel @Inject constructor(
         }
         // Screen.Search.QUERY_ROUTE (e.g. a cast name from details): prefill and run it.
         // Navigation already decoded the arg once; decoding again would turn '+' into a space.
-        savedStateHandle.get<String>(Screen.Search.QUERY_ARG)?.trim()?.takeIf { it.isNotEmpty() }?.let { query ->
-            performSearch(query)
+        // After a process restore the last search wins over the route's.
+        val restored = savedStateHandle.get<String>(SAVED_QUERY_KEY)
+        (restored ?: savedStateHandle.get<String>(Screen.Search.QUERY_ARG))?.trim()?.takeIf { it.isNotEmpty() }?.let { query ->
+            performSearch(query, includeOnEnter = savedStateHandle.get<Boolean>(SAVED_ON_ENTER_KEY) == true)
         }
     }
 
@@ -320,6 +330,8 @@ class SearchViewModel @Inject constructor(
         includeOnEnter: Boolean = false
     ) {
         val query = rawQuery.trim()
+        savedStateHandle[SAVED_QUERY_KEY] = query
+        savedStateHandle[SAVED_ON_ENTER_KEY] = includeOnEnter
         _uiState.update {
             it.copy(
                 submittedQuery = submittedSearchQuery(query),
@@ -361,17 +373,21 @@ class SearchViewModel @Inject constructor(
         activeRunMissesOnEnter = if (includeOnEnter) false else null
         // Set before the addon lookup: Retry after a failed live run must stay live.
         lastRunIncludedOnEnter = includeOnEnter
+        // The run may first wait for the addon list (a cold start): loading, not "no results".
+        _uiState.update { it.copy(isSearching = true) }
 
         val job = viewModelScope.launch {
             val (addons, onEnterKeys) = try {
-                addonRepository.getInstalledAddons().first().enabledAddons() to
+                // Waits out a cold start's still empty list: a restored search runs in that window.
+                awaitInstalledAddons(addonRepository.getInstalledAddons()) to
                     // Case-insensitive, as the marks' prune on uninstall.
                     addonRepository.getSearchOnSubmitUrls().first().mapTo(HashSet(), ::addonUrlMatchKey)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (generation == searchGeneration && activeSearchQuery == query) {
-                    _uiState.update { it.copy(isSearching = false, error = e.message ?: context.getString(com.nuvio.tv.R.string.search_error_load_addons_failed)) }
+                    _searchFinished.value = true
+                    _uiState.update { it.copy(isSearching = false, error = e.message ?: context.appLanguageContext().getString(com.nuvio.tv.R.string.search_error_load_addons_failed)) }
                 }
                 return@launch
             }
@@ -397,7 +413,7 @@ class SearchViewModel @Inject constructor(
             if (alreadySatisfied) {
                 // Equal keys mean equal asked catalogs, not equal waits (a marked addon disabled
                 // since the last run), so the waiting lines follow this lookup.
-                _uiState.update { it.copy(searchOnEnterWaits = waits) }
+                _uiState.update { it.copy(isSearching = false, searchOnEnterWaits = waits) }
                 // An explicit submit that lands on a query the live search already finished still
                 // counts as a search the user confirmed, so remember it instead of skipping out
                 // of the history save below.
@@ -416,6 +432,8 @@ class SearchViewModel @Inject constructor(
             catalogRowsUpdateJob?.cancel()
             resetCatalogAccumulator()
 
+            _searchFinished.value = false
+
             // Rows are left alone here. Clearing them produced an empty frame between the old
             // results and the placeholders below, which is the flash this screen used to show.
             _uiState.update {
@@ -433,16 +451,18 @@ class SearchViewModel @Inject constructor(
                 lastCompletedRequestKey = requestKey
                 searchSettled = true
                 _uiState.update { it.copy(isSearching = false, catalogRows = emptyList()) }
+                _searchFinished.value = true
                 return@launch
             }
             if (searchTargets.isEmpty()) {
                 _uiState.update {
                     it.copy(
                         isSearching = false,
-                        error = context.getString(R.string.search_error_no_catalogs),
+                        error = context.appLanguageContext().getString(R.string.search_error_no_catalogs),
                         catalogRows = emptyList()
                     )
                 }
+                _searchFinished.value = true
                 return@launch
             }
             val suggestionAddonId = searchTargets.first().first.id
@@ -533,6 +553,7 @@ class SearchViewModel @Inject constructor(
                     catalogRowsUpdateJob?.cancel()
                     updateCatalogRowsNow()
                     _uiState.update { it.copy(isSearching = false) }
+                    _searchFinished.value = true
                     // Only explicit submit (or moving into results from the text input — see
                     // rememberSearchFromTextInput)
                     // writes history. Live search fires per keystroke and would otherwise record

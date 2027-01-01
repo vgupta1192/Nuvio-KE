@@ -1,22 +1,14 @@
 package com.nuvio.tv.core.player
 
 import android.net.Uri
+import android.os.SystemClock
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkStatic
+import io.mockk.unmockkStatic
 import io.mockk.verify
-import org.junit.After
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNotSame
-import org.junit.Assert.assertSame
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertThrows
-import org.junit.Assert.assertTrue
-import org.junit.Before
-import org.junit.Test
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.time.Instant
@@ -25,6 +17,17 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
 
 class ParallelRangeDataSourceTest {
 
@@ -233,6 +236,50 @@ class ParallelRangeDataSourceTest {
         assertEquals(0, ParallelRangeDataSource.idleBufferCount(CHUNK * 2))
     }
 
+    @Test
+    fun `no pre-start while the live session serves the link, whatever headers its open added`() {
+        mockkStatic(SystemClock::class)
+        try {
+            every { SystemClock.uptimeMillis() } returns 1_000L
+            val uri = mockk<Uri>()
+            val icy = mapOf("Icy-MetaData" to "1")
+            val live = ParallelRangeDataSource.obtainSessionForTest(uri, CHUNK, poolCap = 5, requestHeaders = icy)
+            assertNull(ParallelRangeDataSource.obtainPendingSessionForTest(uri, CHUNK, poolCap = 5))
+            assertSame(live, ParallelRangeDataSource.obtainSessionForTest(uri, CHUNK, poolCap = 5, requestHeaders = icy))
+
+            // At the 45 s edge the open still reuses the live one, so the pre-start must agree.
+            every { SystemClock.uptimeMillis() } returns 46_000L
+            assertNull(ParallelRangeDataSource.obtainPendingSessionForTest(uri, CHUNK, poolCap = 5))
+
+            // Past the 45 s the live one is not reused: the open adopts the pre-start.
+            every { SystemClock.uptimeMillis() } returns 46_001L
+            val pending = ParallelRangeDataSource.obtainPendingSessionForTest(uri, CHUNK, poolCap = 5)
+            assertNotNull(pending)
+            assertSame(pending, ParallelRangeDataSource.obtainSessionForTest(uri, CHUNK, poolCap = 5, requestHeaders = icy))
+        } finally {
+            unmockkStatic(SystemClock::class)
+        }
+    }
+
+    @Test
+    fun `a pre-start older than 45 s is replaced, a younger one is kept`() {
+        mockkStatic(SystemClock::class)
+        try {
+            every { SystemClock.uptimeMillis() } returns 1_000L
+            val uri = mockk<Uri>()
+            val old = ParallelRangeDataSource.obtainPendingSessionForTest(uri, CHUNK, poolCap = 5)
+            every { SystemClock.uptimeMillis() } returns 46_000L
+            assertNull(ParallelRangeDataSource.obtainPendingSessionForTest(uri, CHUNK, poolCap = 5))
+            every { SystemClock.uptimeMillis() } returns 46_001L
+            val fresh = ParallelRangeDataSource.obtainPendingSessionForTest(uri, CHUNK, poolCap = 5)
+            assertNotNull(fresh)
+            assertNotSame(old, fresh)
+            assertSame(fresh, ParallelRangeDataSource.obtainSessionForTest(uri, CHUNK, poolCap = 5))
+        } finally {
+            unmockkStatic(SystemClock::class)
+        }
+    }
+
     // -- FR-12 / FR-13: read and open paths over a fake upstream --
 
     @Test
@@ -320,6 +367,28 @@ class ParallelRangeDataSourceTest {
         // Bounded probe then one unbounded reopen; no bootstrap read = no parallel mode.
         verify(exactly = 2) { probe.open(any()) }
         verify(exactly = 0) { probe.read(any(), any(), any()) }
+    }
+
+    @Test
+    fun `an ignored Range stops the pre-started chunk`() {
+        val uri = mockk<Uri>(relaxed = true)
+        val chunkStarted = CountDownLatch(1)
+        val chunk = mockk<OkHttpDataSource>(relaxed = true)
+        every { chunk.open(any()) } answers {
+            chunkStarted.countDown()
+            upstreamRelease.await()
+            throw IOException("released")
+        }
+        val (probe, _) = probeSource(listOf(200, 200), listOf(emptyMap(), emptyMap()))
+        val factory = mockk<OkHttpDataSource.Factory>()
+        every { factory.createDataSource() } returnsMany listOf(chunk, probe)
+        ParallelRangeDataSource(upstreamFactory = factory, chunkSize = CHUNK).prestartChunk0(uri)
+        assertTrue(chunkStarted.await(5, TimeUnit.SECONDS))
+        val source = ParallelRangeDataSource(upstreamFactory = factory, chunkSize = CHUNK)
+
+        assertEquals(1_000_000L, source.open(DataSpec(uri)))
+
+        assertNull(ParallelRangeDataSource.currentSessionFutureForTest(0L))
     }
 
     @Test

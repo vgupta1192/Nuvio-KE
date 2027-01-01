@@ -88,6 +88,15 @@ object MemoryBudget {
         NuvioExoPlayerPerformanceHelper.isLowRamTier(NuvioExoPlayerPerformanceHelper.getRamFromMemInfo())
             ?: isLowHeapTier
 
+    /**
+     * Spec 149 L1 (NuvioTV-Lite 3b6a27030, e0178f894): ceiling on one scrape's addon stream
+     * fetches in flight at once (each scrape has its own slots). Each fetch holds a response
+     * body, its parsed DTOs and the mapped stream list together, so an unbounded fan-out peaks
+     * at one of each per addon just before Play. A guard (Spec 149 D6). Lite's 3 at <= 1.6 GB
+     * is not kept: this fork has one <= 2 GB tier (Spec 149 D9).
+     */
+    val streamFetchConcurrency: Int = if (isLowRamTier) 6 else 8
+
     // Pre-cap ratio budget; conversionBudgetMb derives from this so DV7 headroom isn't cut by the cap.
     private val rawBudgetMb: Int =
         (maxHeapMb * (if (isLowHeapTier) LOW_HEAP_RATIO else HIGH_HEAP_RATIO)).toInt()
@@ -119,8 +128,8 @@ object MemoryBudget {
      * Largest 25 MB step target that fits [safeLimitMb] above [overheadMb] —
      * the "recommend to safe" clamp. Two sites are bound to one contract:
      * DeviceAssessmentApplier.apply's pre-commit re-check (enforcement)
-     * and ShieldPreset.effectiveTargetMb (card preview and the first-launch
-     * Shield overlay), so what the card advertises is what apply leaves. The
+     * and ShieldPreset.effectiveTargetMb (the device setup's Shield overlay),
+     * so the target the overlay writes survives apply's re-check. The
      * assessment engine, stream sweep, perf-mode preset, settings slider,
      * first-launch formula (DeviceSetupFormula) and the fit gate
      * (fitPlaybackConfig) reuse the same formula with their own overhead

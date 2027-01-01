@@ -13,6 +13,7 @@ import com.nuvio.tv.core.sync.SyncHomeCatalogPayload
 import com.nuvio.tv.core.sync.buildHomeCatalogSyncPayload
 import com.nuvio.tv.core.sync.homeCatalogKey
 import com.nuvio.tv.core.sync.HomeCatalogOrdering
+import com.nuvio.tv.core.sync.hasLegacyHomeCatalogDisabledKeyFormat
 import com.nuvio.tv.core.sync.homeCollectionKey
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.Collection
@@ -107,6 +108,8 @@ class LayoutPreferenceDataStore @Inject constructor(
     private val detailImdbRatingsVisibilityKey = stringPreferencesKey("detail_imdb_ratings_visibility")
     private val useEpisodeThumbnailsInCwKey = booleanPreferencesKey("use_episode_thumbnails_in_cw")
     private val continueWatchingEnabledKey = booleanPreferencesKey("continue_watching_enabled")
+    // Spec 175 D11: the Calendar switch; off hides the top-bar tab and the CW premiere cards.
+    private val calendarEnabledKey = booleanPreferencesKey("calendar_enabled")
     private val continueWatchingCardStyleKey = stringPreferencesKey("continue_watching_card_style")
     private val showUnairedNextUpKey = booleanPreferencesKey("show_unaired_next_up")
     private val nextUpFromFurthestEpisodeKey = booleanPreferencesKey("next_up_from_furthest_episode")
@@ -233,6 +236,10 @@ class LayoutPreferenceDataStore @Inject constructor(
         prefs[showUnairedNextUpKey] ?: true
     }
 
+    val calendarEnabled: Flow<Boolean> = profileFlow { prefs ->
+        prefs[calendarEnabledKey] ?: true
+    }
+
     val nextUpFromFurthestEpisode: StateFlow<Boolean> = profileFlow { prefs ->
         prefs[nextUpFromFurthestEpisodeKey] ?: true
     }.stateIn(scope, SharingStarted.Eagerly, true)
@@ -334,7 +341,7 @@ class LayoutPreferenceDataStore @Inject constructor(
         updateCatalogKeys(disabledHomeCatalogKeysKey, transform)
 
     /**
-     * Spec 105 S5b1 (D2): MDBList keys in [available] not yet in [profileId]'s saved order join it in one edit of order
+     * Spec 105 S5b1 (D2), Spec 166 W3e: one tracker's list keys in [available] not yet in [profileId]'s saved order join it in one edit of order
      * and hidden keys ([HomeCatalogOrdering.admitMdbListKeys]). Returns the hidden keys Home goes by: as stored after
      * the edit, or for a read-only profile (nothing written) as the admission would store them.
      */
@@ -488,6 +495,12 @@ class LayoutPreferenceDataStore @Inject constructor(
         }
     }
 
+    suspend fun setCalendarEnabled(enabled: Boolean) {
+        store().edit { prefs ->
+            prefs[calendarEnabledKey] = enabled
+        }
+    }
+
     suspend fun setNextUpFromFurthestEpisode(enabled: Boolean) {
         store().edit { prefs ->
             prefs[nextUpFromFurthestEpisodeKey] = enabled
@@ -589,14 +602,16 @@ class LayoutPreferenceDataStore @Inject constructor(
 
         val target = catalogWriteStore(profileId) ?: return
         target.edit { prefs ->
-            // The payload never carries MDBList rows (Spec 105 S5a: per TV profile): keep their slots, hidden state
-            // and titles.
+            // A row the payload does not name keeps its slot, hidden state and title: the TV that wrote it leaves out a
+            // disabled or not loaded addon's catalogs (Spec 201 L16-07), and always tracker list rows (MDBList's, Spec 105
+            // S5a; WeTrakr's, Spec 166 W3e: per TV profile). A hidden key in the old format goes: the payload names that
+            // row by its new key, so its answer could not be told apart.
             val local = readHomeCatalogSettingsState(prefs)
-            val orderKeys = HomeCatalogOrdering.keepLocalMdbListKeys(local.orderKeys, remoteOrderKeys)
-            val disabledKeys = HomeCatalogOrdering.keepLocalMdbListDisabled(local.disabledKeys, remoteOrderKeys, remoteDisabledKeys)
-            val titles = remoteTitles + local.customTitles.filterKeys {
-                HomeCatalogOrdering.isMdbListKey(it) && it !in remoteOrderKeys
-            }
+            val orderKeys = HomeCatalogOrdering.keepLocalKeys(local.orderKeys, remoteOrderKeys, keep = { true })
+            val disabledKeys = HomeCatalogOrdering.keepLocalDisabled(
+                local.disabledKeys, remoteOrderKeys, remoteDisabledKeys, keep = { !hasLegacyHomeCatalogDisabledKeyFormat(it) }
+            )
+            val titles = remoteTitles + local.customTitles.filterKeys { it !in remoteOrderKeys }
             prefs[hideUnreleasedContentKey] = payload.hideUnreleasedContent
             if (orderKeys.isNotEmpty()) {
                 prefs[homeCatalogOrderKeysKey] = encodeStringList(orderKeys)

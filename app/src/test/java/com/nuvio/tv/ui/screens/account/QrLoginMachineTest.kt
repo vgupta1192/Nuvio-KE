@@ -189,6 +189,24 @@ class QrLoginMachineTest {
     }
 
     @Test
+    fun `a session the server refuses fails the sign-in, before or after the exchange answers, and Refresh works again`() {
+        val exchanging = QrLogin.Exchanging("C1", "N1")
+        listOf(
+            listOf(QrEvent.ExchangeOk("C1"), QrEvent.SessionRefused("no")),
+            listOf(QrEvent.SessionRefused("no"), QrEvent.ExchangeOk("C1"))
+        ).forEach { events ->
+            val (state, effects) = run(exchanging, *events.toTypedArray())
+            assertEquals("no", (state as QrLogin.Failed).message)
+            assertEquals(emptyList<QrEffect>(), effects)
+            assertEquals(QrLogin.Starting("N2"), reduceQrLogin(state, QrEvent.Refresh("N2")).first)
+        }
+        // A session that ended while no sign-in is being imported says nothing about this code.
+        listOf(QrLogin.Idle, QrLogin.Starting("N1"), showing(), QrLogin.Expired("C1")).forEach { state ->
+            assertEquals(state to emptyList<QrEffect>(), reduceQrLogin(state, QrEvent.SessionRefused("no")))
+        }
+    }
+
+    @Test
     fun `clear returns to idle and cancels polling from any state`() {
         listOf(QrLogin.Idle, showing(), QrLogin.Exchanging("C1", "N1"), QrLogin.Failed(null, "x")).forEach { start ->
             assertEquals(QrLogin.Idle to listOf<QrEffect>(QrEffect.CancelPoll), reduceQrLogin(start, QrEvent.Clear))

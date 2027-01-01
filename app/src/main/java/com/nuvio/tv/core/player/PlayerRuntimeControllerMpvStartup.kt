@@ -29,6 +29,8 @@ internal fun PlayerRuntimeController.handleMpvStartupFailure(
     // Before the stop: the switch reads mpv's tracks for the carry.
     if (maybeAutoSwitchInternalPlayerOnStartupError(failure.message, allowEngineFailover)) return
     mpvView?.stopPlayback()
+    // Before the source failover: with no list loaded yet it answers later, with its own box.
+    _uiState.update { it.withMpvStartPending(mpvStartPositionMs) }
     if (sourceFailover && attemptStartupExhaustedSourceFailover(failure)) return
     cancelNextEpisodeAutoPlayOnFatalError()
     _uiState.update {
@@ -42,6 +44,14 @@ internal fun PlayerRuntimeController.handleMpvStartupFailure(
         )
     }
 }
+
+/**
+ * A failed mpv start's [startPositionMs] pending again. mpv was handed it and the pending resume cleared,
+ * and a file that never opened reports 0: without it the next source and the error box's Retry and
+ * Play with start at 0:00 (Spec 215 L3-04).
+ */
+internal fun PlayerUiState.withMpvStartPending(startPositionMs: Long): PlayerUiState =
+    if (startPositionMs > 0L) copy(pendingSeekPosition = startPositionMs) else this
 
 /**
  * Spec 85 G9: a failed load mpv reported ([NuvioMpvSurfaceView.takeLoadFailure]), polled by the

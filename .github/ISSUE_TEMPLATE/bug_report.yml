@@ -34,10 +34,10 @@ body:
     id: report_code
     attributes:
       label: Report code
-      description: Settings › About › Send a report shows it. The report stays private; only the maintainer can read it.
+      description: Settings › About › Send a report shows it. The report stays private; only the maintainer can read it. If you can't send one, write "none".
       placeholder: "KE-7F3QM2"
     validations:
-      required: false
+      required: true
 
   - type: input
     id: device

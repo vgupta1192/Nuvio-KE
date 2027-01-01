@@ -89,6 +89,20 @@ class StreamBadgePresentationTest {
         assertSame(fromB.single(), fromCopy.single())
     }
 
+    // Spec 162 S12 (A8 Y3-17): a stream's own DTS badge is left out next to a more exact matched one.
+    @Test
+    fun `merged badges keep only the most exact DTS badge`() {
+        val withDts = listOf(
+            groups.single().copy(
+                streams = listOf(groups.single().streams.single().copy(name = "Movie 2160p DTS-HD MA", badges = listOf(StreamBadge(name = "DTS"))))
+            )
+        )
+
+        val merged = badgesOf(presentation.apply(withDts, rules("DTS-HD MA", "DTS-HD MA")))
+
+        assertEquals(listOf("DTS-HD MA"), merged.map { it.name })
+    }
+
     // Spec 130 round 2: parallel first callers (list chunks, the prefetch) compile a pack once.
     @Test
     fun `concurrent first callers compile the rules once`() {

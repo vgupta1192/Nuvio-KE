@@ -3,6 +3,7 @@ package com.nuvio.tv.core.torrent
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import com.nuvio.tv.core.util.appLanguageContext
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -10,6 +11,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
@@ -36,6 +38,61 @@ class TorrServerBinary @Inject constructor(
         private const val STARTUP_TIMEOUT_MS = 15_000L
         private const val HEALTH_CHECK_INTERVAL_MS = 200L
         private const val STOP_GRACE_MS = 3_000L
+
+        // TorrServer logs each added link (F-9: a magnet or its hash names the content), whole or as a query value.
+        private val CONTENT_ID = Regex("""(?i)magnet(?::|%3A)\S*|(?<![0-9a-z])[0-9a-f]{40}(?![0-9a-z])""")
+
+        /** [line] of TorrServer's output as it may be logged: magnets and info hashes hidden. */
+        internal fun withoutContentIds(line: String): String = CONTENT_ID.replace(line, "<torrent>")
+
+        private const val SETTINGS_FILE = "settings.json"
+        private val LAN_FEATURES = listOf("EnableBonjour", "EnableLPD")
+
+        /**
+         * MatriX.152's own defaults (its SetDefaultConfig) that are not zero, for a first start: TorrServer reads
+         * a key missing from an existing file as 0 or false. It adds its tracker list itself. Compare them again
+         * when the binary is updated (app/libs/README.md).
+         */
+        private const val FIRST_START_SETTINGS = """{
+            "CacheSize": 67108864, "PreloadCache": 50, "ReaderReadAHead": 95, "ConnectionsLimit": 25,
+            "RetrackersMode": 1, "TorrentDisconnectTimeout": 30, "ResponsiveMode": true, "ShowFSActiveTorr": true,
+            "StoreSettingsInJson": true
+        }"""
+
+        /**
+         * Spec 221: TorrServer's settings file with its two LAN features off. Since MatriX.152 it announces itself
+         * on the home network (Bonjour) and announces each torrent there (local peer discovery) unless told not to;
+         * nothing outside the TV uses it (Spec 148 D2). [current] is the file's text, null when there is none; its
+         * other settings stay. An unreadable one is replaced, as TorrServer would fall back to its defaults. A file
+         * that has both off already comes back as it is.
+         */
+        internal fun settingsWithLanOff(current: String?): String {
+            val root = current?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
+            val torrent = root.optJSONObject("BitTorr") ?: JSONObject(FIRST_START_SETTINGS)
+            if (current != null && LAN_FEATURES.all { !torrent.optBoolean(it, true) }) return current
+            LAN_FEATURES.forEach { torrent.put(it, false) }
+            return root.put("BitTorr", torrent).toString(2)
+        }
+
+        /**
+         * Writes [settingsWithLanOff] into [dir] when the file does not say so already. Before each start, while no
+         * TorrServer runs: it reads the file before it opens a socket. A failed write only logs, so playback goes
+         * on; the next start tries again.
+         */
+        internal fun turnOffLanFeatures(dir: File) {
+            val file = File(dir, SETTINGS_FILE)
+            val tmp = File(dir, "$SETTINGS_FILE.tmp")
+            try {
+                val current = if (file.exists()) file.readText() else null
+                val wanted = settingsWithLanOff(current)
+                if (wanted == current) return
+                tmp.writeText(wanted)
+                if (!tmp.renameTo(file)) throw IOException("rename failed")
+            } catch (e: IOException) {
+                tmp.delete()
+                Log.w(TAG, "TorrServer's LAN features not turned off this start", e)
+            }
+        }
 
         /**
          * Spec 148: [preferred] when TorrServer can listen on it at [HOST] (another app holding it
@@ -103,7 +160,7 @@ class TorrServerBinary @Inject constructor(
         get() = binaryFile.exists()
 
     /**
-     * TorrServer answers /echo with its version ("MatriX.141"); Spec 148: requiring it keeps another
+     * TorrServer answers /echo with its version ("MatriX.152"); Spec 148: requiring it keeps another
      * app's HTTP server on the port from passing as ours.
      */
     fun isRunning(): Boolean {
@@ -128,7 +185,7 @@ class TorrServerBinary @Inject constructor(
         killOrphanedProcess()
 
         if (!isBinaryAvailable) {
-            throw TorrentException(context.getString(com.nuvio.tv.R.string.torrent_error_binary_missing, binaryFile.absolutePath))
+            throw TorrentException(context.appLanguageContext().getString(com.nuvio.tv.R.string.torrent_error_binary_missing, binaryFile.absolutePath))
         }
 
         if (!binaryFile.canExecute()) {
@@ -139,6 +196,7 @@ class TorrServerBinary @Inject constructor(
         val chosen = pickPort(PORT)
         if (chosen != PORT) Log.w(TAG, "Port $PORT in use; starting TorrServer on $chosen")
         port = chosen
+        turnOffLanFeatures(configDir)
 
         val pb = ProcessBuilder(
             binaryFile.absolutePath,
@@ -158,7 +216,7 @@ class TorrServerBinary @Inject constructor(
         Thread {
             try {
                 proc.inputStream.bufferedReader().forEachLine { line ->
-                    Log.d(TAG, "[server] $line")
+                    Log.d(TAG, "[server] ${withoutContentIds(line)}")
                 }
             } catch (_: Exception) {}
         }.apply {
@@ -178,13 +236,13 @@ class TorrServerBinary @Inject constructor(
             if (!isProcessAlive(proc)) {
                 val exitCode = runCatching { proc.exitValue() }.getOrDefault(-1)
                 if (process === proc) process = null
-                throw TorrentException(context.getString(com.nuvio.tv.R.string.torrent_error_process_died, exitCode))
+                throw TorrentException(context.appLanguageContext().getString(com.nuvio.tv.R.string.torrent_error_process_died, exitCode))
             }
             delay(HEALTH_CHECK_INTERVAL_MS)
         }
 
         stop()
-        throw TorrentException(context.getString(com.nuvio.tv.R.string.torrent_error_start_timeout, (STARTUP_TIMEOUT_MS / 1000).toInt()))
+        throw TorrentException(context.appLanguageContext().getString(com.nuvio.tv.R.string.torrent_error_start_timeout, (STARTUP_TIMEOUT_MS / 1000).toInt()))
     }
 
     private suspend fun killOrphanedProcess() {

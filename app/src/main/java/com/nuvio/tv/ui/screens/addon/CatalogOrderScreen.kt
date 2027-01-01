@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
+import com.nuvio.tv.core.tracking.TrackingProviderId
 import com.nuvio.tv.ui.components.marquee.MarqueeFormRowIcon
 import com.nuvio.tv.ui.components.marquee.MarqueeSwitchRow
 import com.nuvio.tv.ui.screens.collection.CollectionRowAction
@@ -50,9 +51,6 @@ private const val FOLLOW_TARGET = "#follow"
 /** Longest custom catalog title the rename panel takes. */
 private const val CATALOG_TITLE_MAX = 40
 
-/** MDBList's name (a brand, untranslated), its tag at an MDBList row's end (Spec 105 mockup v3 D2 `.s105tag`). */
-private const val MDBLIST_TAG = "MDBLIST"
-
 /** D2's extra space after the glyph and before the list icon (`.s104g` / `.s105tag` margins), on top of the row gap. */
 private val MDBLIST_GLYPH_END = 12.dp
 private val MDBLIST_TAG_END = 14.dp
@@ -61,10 +59,10 @@ private val MDBLIST_TAG_END = 14.dp
  * Spec 31, Home catalog order route (sandbox u11-settings-marquee v6, stage `catalog-order`; Q9):
  * breadcrumb, header, the Follow addons order switch row, then "Rows · N": one row per Home row
  * ("Name - Type", the addon or "Collection · N folders", renamed / hidden notes; hidden rows dim).
- * MDBList rows (Spec 105 S5b2, mockup v3 D2) lead with the MDBList glyph, show the name alone and
- * carry an MDBLIST tag. OK on a row opens Move up / down (dimmed at the ends and, in follow mode, on
- * addon catalogs: focusable no-ops, so focus stays on the moved row), Rename (addon catalogs and
- * MDBList rows; Home shows custom titles on those alone) and Hide / Show on Home. Moves save at
+ * Tracker list rows (MDBList's, Spec 105 S5b2, mockup v3 D2; WeTrakr's alike, Spec 166 D23) lead with the
+ * tracker's glyph, show the name alone and carry its tag (MDBLIST, WETRAKR). OK on a row opens Move up / down
+ * (dimmed at the ends and, in follow mode, on addon catalogs: focusable no-ops, so focus stays on the moved
+ * row), Rename (addon catalogs and tracker list rows; Home shows custom titles on those alone) and Hide / Show on Home. Moves save at
  * once; the moved row is brought into view.
  */
 @Composable
@@ -178,9 +176,9 @@ fun CatalogOrderScreen(
             current = item.catalogName,
             originalName = item.originalName,
             resetLabel = stringResource(R.string.catalog_order_rename_reset),
-            // D34: an MDBList row's name stays on this TV (never in the synced payload).
+            // D34: a tracker list row's name stays on this TV (never in the synced payload).
             note = stringResource(
-                if (item.isMdbList) R.string.catalog_order_rename_note_mdblist else R.string.catalog_order_rename_note
+                if (item.isTrackerList) R.string.catalog_order_rename_note_mdblist else R.string.catalog_order_rename_note
             ),
             maxLength = CATALOG_TITLE_MAX,
             onSave = { title ->
@@ -192,7 +190,7 @@ fun CatalogOrderScreen(
     }
 }
 
-/** Stage 15 row: "Name - Type" over its source line, the list icon at the end; an MDBList row per D2. */
+/** Stage 15 row: "Name - Type" over its source line, the list icon at the end; a tracker list row per D2. */
 @Composable
 private fun CatalogOrderRow(
     item: CatalogOrderItem,
@@ -207,17 +205,18 @@ private fun CatalogOrderRow(
         dimmedAtRest = item.isDisabled,
         actions = actions
     ) { focusWithin ->
-        if (item.isMdbList) {
+        val tracker = item.trackerList?.tracker
+        if (tracker != null) {
             TrackerLogo(
-                logoRes = R.drawable.ic_tracker_mdblist,
-                name = MDBLIST_TAG,
+                logoRes = tracker.listLogo,
+                name = tracker.listTag,
                 size = TrackerLogoSize.LIST,
                 modifier = Modifier.padding(end = MDBLIST_GLYPH_END)
             )
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = if (item.isMdbList) {
+                text = if (item.isTrackerList) {
                     item.catalogName
                 } else {
                     stringResource(R.string.catalog_order_row_title, item.catalogName, item.typeLabel.toDisplayTypeLabel())
@@ -235,9 +234,9 @@ private fun CatalogOrderRow(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        if (item.isMdbList) {
+        if (tracker != null) {
             Text(
-                text = MDBLIST_TAG,
+                text = tracker.listTag,
                 style = NuvioTheme.textStyles.eyebrow.copy(letterSpacing = 0.6.sp),
                 color = marquee.onImage3,
                 modifier = Modifier.padding(end = MDBLIST_TAG_END)
@@ -249,20 +248,20 @@ private fun CatalogOrderRow(
 
 /**
  * "Cinemeta · renamed from "Top"", "Collection · 3 folders", "Kitsu · hidden on Home"; while
- * focused in follow mode an addon catalog adds why its moves are dimmed. An MDBList row (D2,
- * D30-D32): "Your list · 41 titles", hidden "Dynamic list · hidden on Home" (no count).
+ * focused in follow mode an addon catalog adds why its moves are dimmed. A tracker list row (D2,
+ * D30-D32; WeTrakr's in the same words, Spec 166 D23): "Your list · 41 titles", hidden "Dynamic list · hidden on Home" (no count).
  */
 @Composable
 private fun catalogOrderSourceLine(item: CatalogOrderItem, showPinReason: Boolean): String {
-    val mdbList = item.mdbList
+    val trackerList = item.trackerList
     val source = when {
         item.folderCount != null -> stringResource(
             R.string.catalog_order_collection,
             pluralStringResource(R.plurals.collections_row_folders, item.folderCount, item.folderCount)
         )
-        mdbList != null -> listOfNotNull(
-            stringResource(mdbList.kind.label),
-            mdbList.itemCount?.takeUnless { item.isDisabled }?.let { pluralStringResource(R.plurals.detail_mdblist_titles, it, it) }
+        trackerList != null -> listOfNotNull(
+            stringResource(trackerList.kind.label),
+            trackerList.itemCount?.takeUnless { item.isDisabled }?.let { pluralStringResource(R.plurals.detail_mdblist_titles, it, it) }
         ).joinToString(" \u00B7 ")
         else -> item.addonName
     }
@@ -280,11 +279,19 @@ private fun String.toDisplayTypeLabel(): String {
     }
 }
 
-private val MdbListRowKind.label: Int
+/** A tracker list row's glyph (Spec 105 D2; WeTrakr's, Spec 166 D23). */
+private val TrackingProviderId.listLogo: Int
+    get() = if (this == TrackingProviderId.WETRAKR) R.drawable.ic_tracker_wetrakr else R.drawable.ic_tracker_mdblist
+
+/** The tracker's name as its row's tag (a brand, untranslated; Spec 105 mockup v3 D2 `.s105tag`). */
+private val TrackingProviderId.listTag: String
+    get() = if (this == TrackingProviderId.WETRAKR) "WETRAKR" else "MDBLIST"
+
+private val TrackerListRowKind.label: Int
     get() = when (this) {
-        MdbListRowKind.WATCHLIST -> R.string.catalog_order_mdblist_watchlist
-        MdbListRowKind.OWN -> R.string.catalog_order_mdblist_own
-        MdbListRowKind.DYNAMIC -> R.string.catalog_order_mdblist_dynamic
-        MdbListRowKind.LIKED -> R.string.catalog_order_mdblist_liked
-        MdbListRowKind.IMPORTED -> R.string.catalog_order_mdblist_imported
+        TrackerListRowKind.WATCHLIST -> R.string.catalog_order_mdblist_watchlist
+        TrackerListRowKind.OWN -> R.string.catalog_order_mdblist_own
+        TrackerListRowKind.DYNAMIC -> R.string.catalog_order_mdblist_dynamic
+        TrackerListRowKind.LIKED -> R.string.catalog_order_mdblist_liked
+        TrackerListRowKind.IMPORTED -> R.string.catalog_order_mdblist_imported
     }

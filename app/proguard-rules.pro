@@ -53,24 +53,39 @@
 # ── Torrent streaming (TorrServer) ─────────────────────────────────────────────
 -keep class com.nuvio.tv.core.torrent.** { *; }
 
-# ── ExoPlayer / Media3 ────────────────────────────────────────────────────────
+# ── Media3 (local patched AARs in app/libs + Maven media3-ui/session) ─────────
+# Spec 182 S2a: the blanket androidx.media3.** keep (11.8% of all kept items) is
+# narrowed to what is reached by name. Checked 2026-12-11 on the narrowed release
+# DEX: the AARs' consumer rules keep Media3's own reflection targets
+# (DefaultRenderersFactory's renderers, which R8 turns into class constants;
+# PlayerControlView's ExoPlayer methods; libgav1's VideoDecoderOutputBuffer); the
+# native libs look up only the FFmpeg and allocator classes below. What only the
+# app or the FFmpeg AAR needs is listed here.
 -dontwarn androidx.media3.**
--keep class androidx.media3.** { *; }
--keep interface androidx.media3.** { *; }
-
-# NuvioAssMatroskaExtractor (libass path) extends the vendored dvmkv
-# MatroskaExtractor. This keep was added for its former reflective access to
-# extractorOutput / subtitleSample; those fields are now protected and read
-# directly, so the rule is no longer required for correctness. Kept until a
-# minified release build confirms dropping it changes nothing.
--keep class com.nuvio.tv.core.player.dvmkv.MatroskaExtractor { *; }
+# Readable exception names in diagnostics and the speed-test failureReason
+# (t.javaClass.simpleName), as for okhttp3/okio above.
+-keepnames class androidx.media3.** extends java.lang.Throwable
+# Patched FFmpeg AAR ships no consumer rules: its JNI_OnLoad looks up this
+# callback by name and descriptor (upstream decoder_ffmpeg's rule).
+-keep,includedescriptorclasses class androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder {
+    private java.nio.ByteBuffer growOutputBuffer(androidx.media3.decoder.SimpleDecoderOutputBuffer, int);
+}
+# App reflection into Media3.
+-keepclassmembers class androidx.media3.exoplayer.audio.DefaultAudioSink {
+    private android.media.AudioTrack audioTrack;
+}
+-keepclassmembers class androidx.media3.exoplayer.upstream.DefaultAllocator {
+    public int getMemoryFootprint();
+}
+-keepclassmembers class androidx.media3.ui.PlayerView {
+    public void setEnableComposeSurfaceSyncWorkaround(boolean);
+}
+# DolbyVisionExtractorsFactory routes by extractor class name.
+-keepnames class androidx.media3.extractor.mkv.MatroskaExtractor
+-keepnames class androidx.media3.extractor.mp4.Mp4Extractor
+-keepnames class androidx.media3.extractor.mp4.FragmentedMp4Extractor
+-keepnames class androidx.media3.extractor.ts.TsExtractor
 -keep class androidx.media.** { *; }
--keep class androidx.media3.decoder.** { *; }
--keep class androidx.media3.exoplayer.** { *; }
--keep class androidx.media3.ui.** { *; }
--keep class com.google.android.exoplayer2.** { *; }
--keep interface com.google.android.exoplayer2.** { *; }
--keep class com.google.android.exoplayer2.ext.** { *; }
 
 # Keep native interfaces and handles for Nuvio Engine JNI
 -keep class androidx.media3.exoplayer.upstream.DefaultAllocatorNative {

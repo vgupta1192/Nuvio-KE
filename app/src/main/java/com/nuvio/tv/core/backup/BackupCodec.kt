@@ -56,12 +56,15 @@ object BackupCodec {
      * throws [BackupCheckException] before a byte is written; a limit crossed is marked
      * [BackupCheckException.tooLarge], naming the section's store when that one section is over its own
      * limit (D41). An IOException from [out] propagates.
+     *
+     * [lastPhotos] go in after everything else, each only when it still fits the file's limits (Spec 212 H8); returns
+     * how many did not.
      */
-    fun write(out: OutputStream, header: BackupHeader, body: BackupBody) {
+    fun write(out: OutputStream, header: BackupHeader, body: BackupBody, lastPhotos: List<BackupEntry.Photo> = emptyList()): Int {
         BackupChecks.checkHeader(header, trustedCopy = true)
-        BackupChecks.checkBody(header, body, writing = true)
+        BackupChecks.checkBody(header, body.copy(entries = body.entries + lastPhotos), writing = true)
         val headerBytes = encode(BackupHeader.serializer(), header)
-        val lines = sections(body)
+        val lines = sections(body).toMutableList()
         limitsChecked {
             if (headerBytes.size >= BackupLimits.HEADER_MAX_BYTES) throw BackupTooLargeException("header size")
             JsonShape(BackupLimits.MAX_SECTION_TOKENS).feed(headerBytes, 0, headerBytes.size)
@@ -76,6 +79,12 @@ object BackupCodec {
                 }
                 admitSection(limits, bytes, SectionCost.of(line), entry)
             }
+            for (photo in lastPhotos.map(BackupLine::Entry)) {
+                val bytes = encode(BackupLine.serializer(), photo)
+                if (!limits.fits(bytes.size, SectionCost.of(photo))) continue
+                admitSection(limits, bytes, SectionCost.of(photo), photo.entry)
+                lines += photo
+            }
         }
         GZIPOutputStream(KeepOpenOutputStream(out), BUFFER_BYTES).use { gzip ->
             gzip.write(headerBytes)
@@ -85,6 +94,7 @@ object BackupCodec {
                 gzip.write('\n'.code)
             }
         }
+        return sections(body).size + lastPhotos.size - lines.size
     }
 
     /**
@@ -347,6 +357,10 @@ internal class SectionLimits(private var total: Long, private var retained: Long
         if (n == 0) throw BackupShapeException("empty section")
         JsonShape(BackupLimits.MAX_SECTION_TOKENS).feed(bytes, 0, n)
     }
+
+    /** Whether one more section of [bytes] and [cost] stays under the two limits on the whole file; adds nothing. */
+    fun fits(bytes: Int, cost: Long): Boolean =
+        total + bytes + 1L <= BackupLimits.DECOMPRESSED_MAX_BYTES && retained + cost <= BackupLimits.MEMORY_BUDGET_BYTES
 
     fun charge(cost: Long) {
         retained += cost

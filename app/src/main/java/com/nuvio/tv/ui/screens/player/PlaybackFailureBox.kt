@@ -34,6 +34,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Text
@@ -42,6 +43,7 @@ import com.nuvio.tv.core.player.PlaybackFailure
 import com.nuvio.tv.core.player.StepLine
 import com.nuvio.tv.core.player.StepResult
 import com.nuvio.tv.core.player.TriedSource
+import com.nuvio.tv.core.util.contextUiStrings
 import com.nuvio.tv.data.local.InternalPlayerEngine
 import com.nuvio.tv.ui.components.marquee.MarqueeGlassTextButton
 import com.nuvio.tv.ui.components.marquee.MarqueeMessage
@@ -76,7 +78,8 @@ private const val DETAILS_RULE_ALPHA = 0.18f
  * under the step line) always end it. Every button glass, only the focused one white. Back still
  * leaves (handleBackPress). [tried] = the sources the failover left before this one (S5, stage 6):
  * the eyebrow counts every source tried and a line under the body counts the earlier ones by reason.
- * [hideSourceNames]: Spec 97 X6, no addon or service name ([PlaybackFailureCopy.of]).
+ * [hideSourceNames]: Spec 97 X6, no addon or service name ([PlaybackFailureCopy.of]). [pickedBackdrop]: the viewer's pick
+ * (Spec 224), drawn instead of [backdropUrl].
  */
 @Composable
 internal fun PlaybackFailureBox(
@@ -87,11 +90,12 @@ internal fun PlaybackFailureBox(
     backdropUrl: String?,
     modifier: Modifier = Modifier,
     tried: List<TriedSource> = emptyList(),
-    hideSourceNames: Boolean = false
+    hideSourceNames: Boolean = false,
+    pickedBackdrop: String? = null
 ) {
     val context = LocalContext.current
     val copy = remember(failure, tried, context, hideSourceNames) {
-        PlaybackFailureCopy.of(failure, contextFailureStrings(context), tried, hideSourceNames)
+        PlaybackFailureCopy.of(failure, contextUiStrings(context), tried, hideSourceNames)
     }
     var showDetails by remember(failure) { mutableStateOf(false) }
     val actions = options.actionsFor(failure.cause)
@@ -106,6 +110,7 @@ internal fun PlaybackFailureBox(
         title = copy.title,
         body = AnnotatedString(copy.body),
         backdropUrl = backdropUrl,
+        pickedBackdrop = pickedBackdrop,
         modifier = modifier
     ) {
         copy.also?.let { also ->
@@ -226,7 +231,7 @@ internal fun FailureStepLine(line: StepLine, modifier: Modifier = Modifier, comp
                 )
                 // A blank line keeps the segments level when a step has no time (D4: unmeasured).
                 val time = result.durationMs?.let { ms ->
-                    PlaybackFailureCopy.duration(ms, contextFailureStrings(context))
+                    PlaybackFailureCopy.duration(ms, contextUiStrings(context))
                 }
                 Text(text = time ?: " ", style = timeStyle, color = timeColor, maxLines = 1)
             }
@@ -250,7 +255,9 @@ private fun FailureDetails(lines: List<List<DetailSpan>>) {
         modifier = Modifier
             .widthIn(max = DETAILS_MAX_WIDTH)
             .drawBehind {
-                val x = DETAILS_RULE.toPx() / 2f
+                // The rule sits on the lines' start side: the right in RTL (Spec 192 D13).
+                val half = DETAILS_RULE.toPx() / 2f
+                val x = if (layoutDirection == LayoutDirection.Rtl) size.width - half else half
                 drawLine(rule, Offset(x, 0f), Offset(x, size.height), strokeWidth = DETAILS_RULE.toPx())
             }
             .padding(start = DETAILS_PADDING_START, top = 2.dp, bottom = 2.dp),

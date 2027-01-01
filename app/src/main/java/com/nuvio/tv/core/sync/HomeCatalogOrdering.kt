@@ -1,5 +1,7 @@
 package com.nuvio.tv.core.sync
 
+import com.nuvio.tv.R
+import com.nuvio.tv.core.util.UiStrings
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.Collection
 import com.nuvio.tv.domain.model.enabledAddons
@@ -14,10 +16,11 @@ import com.nuvio.tv.domain.model.requiresSearchExtra
  * AddonWebPage.kt mirror this algorithm in JavaScript — change both sides
  * together; cross-surface parity is the point of this file.
  *
- * MDBList's list rows (Spec 105 S5, D2/D4; keys [MDBLIST_KEY_PREFIX]) are free rows like collections: they keep
- * their slot in follow mode and never sit mid-block. They live only on this TV's profile: the phone page and the
- * Nuvio cloud payload never carry them, so their writers keep them through [keepLocalMdbListKeys] and
- * [keepLocalMdbListDisabled], and the JS mirror never meets one.
+ * Tracker list rows ([isTrackerListKey]: MDBList's, Spec 105 S5, D2/D4; WeTrakr's, Spec 166 W3e) are free rows like
+ * collections: they keep their slot in follow mode and never sit mid-block. They live only on this TV's profile: the
+ * phone page and the Nuvio cloud payload never carry them, so their writers keep them through [keepLocalKeys] and
+ * [keepLocalDisabled], and the JS mirror never meets one. [admitMdbListKeys] keeps its Spec 105 name but takes every
+ * tracker's list keys.
  */
 object HomeCatalogOrdering {
 
@@ -36,8 +39,14 @@ object HomeCatalogOrdering {
         val legacyDisableKey: String? = null,
         val catalogName: String,
         val addonName: String,
-        val typeLabel: String
+        val typeLabel: String,
+        /** The two parts of [key] an addon catalog is looked up by (ids may hold "_", so [key] cannot be split); else "". */
+        val addonId: String = "",
+        val catalogId: String = ""
     )
+
+    /** "N folders" in [s]'s language, for [buildCollectionEntries]. */
+    fun folderCountLabel(s: UiStrings): (Int) -> String = { count -> s.plural(R.plurals.collections_row_folders, count, count) }
 
     fun isCollectionKey(key: String): Boolean = key.startsWith(COLLECTION_KEY_PREFIX)
 
@@ -46,8 +55,19 @@ object HomeCatalogOrdering {
 
     private val MDBLIST_KEY = Regex("${MDBLIST_KEY_PREFIX}(watchlist|ext_[1-9][0-9]*|[1-9][0-9]*)")
 
+    /** WeTrakr's Home rows (Spec 166 W3e): `wetrakr_<list id>`. */
+    const val WETRAKR_KEY_PREFIX = "wetrakr_"
+
+    /** Exactly WeTrakr's key form: an addon whose id is `wetrakr` makes `wetrakr_<type>_<catalog>`, never this. */
+    fun isWeTrakrListKey(key: String): Boolean = WETRAKR_KEY.matches(key)
+
+    private val WETRAKR_KEY = Regex("${WETRAKR_KEY_PREFIX}[1-9][0-9]*")
+
+    /** A tracker's list row (MDBList's or WeTrakr's): per TV profile, never synced, loaded by its tracker. */
+    fun isTrackerListKey(key: String): Boolean = isMdbListKey(key) || isWeTrakrListKey(key)
+
     /** A row that is not an addon catalog: it holds its own slot (follow mode) and sits only between addon blocks. */
-    fun isFreeRowKey(key: String): Boolean = isCollectionKey(key) || isMdbListKey(key)
+    fun isFreeRowKey(key: String): Boolean = isCollectionKey(key) || isTrackerListKey(key)
 
     fun isDisabled(entry: CatalogEntry, disabledKeys: Set<String>): Boolean {
         return entry.disableKey in disabledKeys ||
@@ -84,7 +104,9 @@ object HomeCatalogOrdering {
                                 ),
                                 catalogName = catalog.name,
                                 addonName = addon.displayName,
-                                typeLabel = catalog.apiType
+                                typeLabel = catalog.apiType,
+                                addonId = addon.id,
+                                catalogId = catalog.id
                             )
                         )
                     }
@@ -94,15 +116,18 @@ object HomeCatalogOrdering {
         return entries
     }
 
-    fun buildCollectionEntries(collections: List<Collection>): List<CatalogEntry> {
+    /**
+     * One entry per collection; its [CatalogEntry.addonName] is [folderLabel] of its folder count (the phone page shows it:
+     * [folderCountLabel]; the TV Catalog order screen shows its own count).
+     */
+    fun buildCollectionEntries(collections: List<Collection>, folderLabel: (count: Int) -> String): List<CatalogEntry> {
         return collections.map { collection ->
             val key = homeCollectionKey(collection.id)
             CatalogEntry(
                 key = key,
                 disableKey = key,
                 catalogName = collection.title,
-                addonName = "${collection.folders.size} folder" +
-                    if (collection.folders.size != 1) "s" else "",
+                addonName = folderLabel(collection.folders.size),
                 typeLabel = "collection"
             )
         }
@@ -119,7 +144,7 @@ object HomeCatalogOrdering {
      * collection sits mid-block. Without a saved order: manifest addons, then
      * collections.
      *
-     * Both modes: MDBList entries ([mdbListEntries]) hold their saved slot like
+     * Both modes: tracker list entries ([mdbListEntries]: MDBList's and WeTrakr's) hold their saved slot like
      * collections; one not in the saved order yet goes first (D2: new lists
      * enter right after Continue Watching).
      */
@@ -183,29 +208,35 @@ object HomeCatalogOrdering {
         return normalizeCollectionPositions(newMdbList + result) { key -> availableMap[key]?.addonName }
     }
 
-    /** The saved order and hidden keys after MDBList keys first seen ([available] not in [savedOrder]) arrive. */
+    /** The saved order and hidden keys after tracker list keys first seen ([available] not in [savedOrder]) arrive. */
     data class MdbListAdmission(val orderKeys: List<String>, val disabledKeys: Set<String>)
 
     /**
-     * D2: [available] MDBList keys not in [savedOrder] join it at the front, in [available]'s order; when more than
-     * [MDBLIST_SHOWN_ON_ARRIVAL] arrive at once, those past it also join [disabledKeys] (hidden, never dropped). Null
-     * when none is new. Writing them in makes them known: a later arrival never re-hides one the user showed.
+     * D2: [available] tracker list keys not in [savedOrder] join it at the front, in [available]'s order; when more
+     * than [MDBLIST_SHOWN_ON_ARRIVAL] arrive at once, those past it also join [disabledKeys] (hidden, never dropped).
+     * Each tracker admits its own keys in its own call, so each gets its first 10 shown. Null when none is new.
+     * Writing them in makes them known: a later arrival never re-hides one the user showed.
      */
     fun admitMdbListKeys(savedOrder: List<String>, disabledKeys: Set<String>, available: List<String>): MdbListAdmission? {
         val saved = savedOrder.toSet()
-        val arriving = available.filter { isMdbListKey(it) && it !in saved }.distinct()
+        val arriving = available.filter { isTrackerListKey(it) && it !in saved }.distinct()
         if (arriving.isEmpty()) return null
         val hidden = if (arriving.size > MDBLIST_SHOWN_ON_ARRIVAL) arriving.drop(MDBLIST_SHOWN_ON_ARRIVAL) else emptyList()
         return MdbListAdmission(arriving + savedOrder, disabledKeys + hidden)
     }
 
     /**
-     * [incoming] (an order written by a surface that never carries MDBList keys: the phone page, a cloud pull) with
-     * [local]'s MDBList keys it lacks put back, each right after the key it followed in [local] (the front when none).
+     * [incoming] (an order written by a surface that does not carry every key: the phone page, a cloud pull) with
+     * [local]'s keys it lacks and [keep] accepts put back, each right after the key it followed in [local] (the
+     * front when none).
      */
-    fun keepLocalMdbListKeys(local: List<String>, incoming: List<String>): List<String> {
+    fun keepLocalKeys(
+        local: List<String>,
+        incoming: List<String>,
+        keep: (String) -> Boolean
+    ): List<String> {
         val incomingSet = incoming.toSet()
-        val missing = local.filter { isMdbListKey(it) && it !in incomingSet }.toSet()
+        val missing = local.filter { it !in incomingSet && keep(it) }.toSet()
         if (missing.isEmpty()) return incoming
         val result = incoming.toMutableList()
         var anchor: String? = null
@@ -220,14 +251,19 @@ object HomeCatalogOrdering {
         return result.distinct()
     }
 
-    /** [incoming] hidden keys plus [local]'s hidden MDBList keys that [incomingOrder] does not name. */
-    fun keepLocalMdbListDisabled(local: Set<String>, incomingOrder: List<String>, incoming: Iterable<String>): Set<String> {
+    /** [incoming] hidden keys plus [local]'s hidden keys that [incomingOrder] does not name and [keep] keeps, as [keepLocalKeys]. */
+    fun keepLocalDisabled(
+        local: Set<String>,
+        incomingOrder: List<String>,
+        incoming: Iterable<String>,
+        keep: (String) -> Boolean
+    ): Set<String> {
         val named = incomingOrder.toSet()
-        return incoming.toSet() + local.filter { isMdbListKey(it) && it !in named }
+        return incoming.toSet() + local.filter { it !in named && keep(it) }
     }
 
     /**
-     * Ensures free rows (collections, MDBList rows) sit at addon block boundaries: a collection between
+     * Ensures free rows (collections, tracker list rows) sit at addon block boundaries: a collection between
      * two catalogs of the same addon is pushed after that addon's block.
      */
     fun normalizeCollectionPositions(

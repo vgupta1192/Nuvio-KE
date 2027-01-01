@@ -9,6 +9,7 @@ import com.nuvio.tv.domain.model.CatalogDescriptor
 import com.nuvio.tv.domain.model.hasUnsatisfiableRequiredExtra
 import com.nuvio.tv.domain.model.requiredExtraDefaults
 import com.nuvio.tv.domain.model.supportsExtra
+import com.nuvio.tv.livetv.data.AddressHash
 import com.nuvio.tv.livetv.data.ChannelIdentity
 import com.nuvio.tv.livetv.model.Channel
 import com.nuvio.tv.livetv.model.LiveStream
@@ -36,7 +37,7 @@ class StremioTvAdapter @Inject constructor(private val fetcher: SourceFetcher) {
 
     /** Reads a fetched manifest; refused (with the user-facing reason) unless it lists a usable `tv` catalog. */
     fun readManifest(body: InputStream): StremioTvManifest {
-        val dto = decode("Not a Stremio addon manifest") {
+        val dto = decode(SourceReason.NOT_ADDON_MANIFEST) {
             json.decodeFromString(AddonManifestDto.serializer(), body.reader(Charsets.UTF_8).readText())
         }
         val addon = dto.toDomain(baseUrl = "")
@@ -51,6 +52,7 @@ class StremioTvAdapter @Inject constructor(private val fetcher: SourceFetcher) {
     suspend fun channels(sourceId: String, manifestUrl: String, manifest: StremioTvManifest): List<Channel> {
         val base = baseOf(manifestUrl)
         val out = LinkedHashMap<String, Channel>()
+        val hash = AddressHash()
         for (catalog in manifest.catalogs) {
             val paged = catalog.supportsExtra("skip")
             // A required extra with options must be sent (Stremio spec); its default, else its first option.
@@ -72,7 +74,7 @@ class StremioTvAdapter @Inject constructor(private val fetcher: SourceFetcher) {
                 for (meta in metas) {
                     val id = meta.id?.trim()?.ifEmpty { null } ?: continue
                     val name = meta.name?.trim()?.ifEmpty { null } ?: id
-                    val key = ChannelIdentity.stremioKey(sourceId, id, name)
+                    val key = ChannelIdentity.stremioKey(sourceId, id, name, hash)
                     if (key in out || out.size >= MAX_CHANNELS) continue
                     out[key] = Channel(
                         key = key,
@@ -112,14 +114,14 @@ class StremioTvAdapter @Inject constructor(private val fetcher: SourceFetcher) {
         // addPathSegment encodes: ids carry spaces, parentheses and accents (D9). The last one gets `.json`.
         segments.forEachIndexed { i, s -> builder.addPathSegment(if (i == segments.lastIndex) "$s.json" else s) }
         return fetcher.fetch(builder.build().toString()) { _, body ->
-            decode("Unreadable addon response") {
+            decode(SourceReason.ADDON_UNREADABLE) {
                 json.decodeFromString(serializer, body.reader(Charsets.UTF_8).readText())
             }
         }
     }
 
     // IllegalArgumentException covers SerializationException (its subclass) and init-block checks (KT-JSON-04).
-    private inline fun <T> decode(reason: String, block: () -> T): T = try {
+    private inline fun <T> decode(reason: SourceReason, block: () -> T): T = try {
         block()
     } catch (e: IllegalArgumentException) {
         throw SourceFetchException(reason)
@@ -129,7 +131,7 @@ class StremioTvAdapter @Inject constructor(private val fetcher: SourceFetcher) {
         const val TV = "tv"
         const val MAX_CHANNELS = 5_000
         const val MAX_PAGES = 50
-        const val NO_TV_CATALOG = "This addon has no TV channel catalog"
+        val NO_TV_CATALOG = SourceReason.NO_TV_CATALOG.key
         private val json = NetworkModule.provideWireJson()
 
         /** `stremio://host/...` (the install-link form) is the same addon over https. */
@@ -144,7 +146,7 @@ class StremioTvAdapter @Inject constructor(private val fetcher: SourceFetcher) {
          * built from this root keeps it (as the app's own addon client does).
          */
         internal fun baseOf(manifestUrl: String): HttpUrl {
-            val url = manifestUrl.toHttpUrlOrNull() ?: throw SourceFetchException("Not a web address")
+            val url = manifestUrl.toHttpUrlOrNull() ?: throw SourceFetchException(SourceReason.NOT_WEB_ADDRESS)
             val segments = url.pathSegments.dropLast(1).filter { it.isNotEmpty() }
             val b = url.newBuilder().fragment(null).encodedPath("/")
             segments.forEach { b.addPathSegment(it) }

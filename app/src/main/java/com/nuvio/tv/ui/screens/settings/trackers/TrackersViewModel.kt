@@ -124,7 +124,7 @@ internal data class TrackersUiState(
     val simklAnimeSeasons: SimklAnimeSeasons = SimklAnimeSeasons.DEFAULT,
     /** The active profile's chosen More like this source (Spec 106 E1/E6). */
     val relatedSource: RelatedTitlesSource = RelatedTitlesSource.DEFAULT,
-    /** E6's options: TMDB, then Simkl while it is connected. */
+    /** E6's options: TMDB, then Simkl and WeTrakr (Spec 166 A6) while each is connected. */
     val relatedChoices: List<RelatedTitlesSource> = listOf(RelatedTitlesSource.TMDB)
 ) {
     /** The source rows are dimmed until a tracker is connected (A1). */
@@ -133,10 +133,10 @@ internal data class TrackersUiState(
     /** The Library source row is dimmed until a tracker with a library is connected. */
     val librarySourceEnabled: Boolean get() = libraryChoices.size > 1
 
-    /** The More like this row is listed when this build has Simkl (E1). */
-    val hasRelatedSource: Boolean get() = rows.any { it.id == TrackingProviderId.SIMKL }
+    /** The More like this row is listed when this build has a tracker that can be its source (E1). */
+    val hasRelatedSource: Boolean get() = rows.any { row -> RelatedTitlesSource.entries.any { it.providerId == row.id } }
 
-    /** The More like this row is dimmed until Simkl is connected (E1). */
+    /** The More like this row is dimmed until such a tracker is connected (E1). */
     val relatedSourceEnabled: Boolean get() = relatedChoices.size > 1
 }
 
@@ -323,8 +323,8 @@ class TrackersViewModel internal constructor(
     }
 
     /**
-     * E6: saved for the active profile. Simkl is refused while it is not connected (the picker lists it only then; this
-     * covers a sign-out landing while the picker is open).
+     * E6: saved for the active profile. A tracker is refused while it is not connected (the picker lists it only then;
+     * this covers a sign-out landing while the picker is open).
      */
     internal fun selectRelatedSource(value: RelatedTitlesSource) {
         if (value !in uiState.value.relatedChoices) return

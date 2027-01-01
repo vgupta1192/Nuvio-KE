@@ -1,6 +1,7 @@
 package com.nuvio.tv.core.player
 
 import android.os.SystemClock
+import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.tracking.TRACKING_WRITE_TIMEOUT_MS
 import com.nuvio.tv.core.tracking.TrackingMediaReference
 import com.nuvio.tv.core.tracking.TrackingProviderRegistry
@@ -15,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -326,36 +328,43 @@ internal class PlayerScrobbleState {
 /**
  * The one app-wide send queue: commands go out one at a time in the order screens produced them (on the main
  * thread), so a closed screen's last stop reaches trackers before the next screen's start. It lives on its own
- * scope: an exit's stop outlives the player screen. Each command is bounded by [TRACKING_WRITE_TIMEOUT_MS]; a
+ * scope: an exit's stop outlives the player screen, so each command carries the profile whose screen it was, not the one
+ * active when it is sent (Spec 201 L16-09). Each command is bounded by [TRACKING_WRITE_TIMEOUT_MS]; a
  * tracker's failure is logged by the coordinator and never stops the queue.
  */
 @Singleton
 class PlayerScrobbleQueue internal constructor(
     private val coordinator: TrackingScrobbleCoordinator,
+    private val activeProfileId: StateFlow<Int>,
     scope: CoroutineScope
 ) {
     @Inject
-    constructor(coordinator: TrackingScrobbleCoordinator) : this(coordinator, CoroutineScope(SupervisorJob() + Dispatchers.IO))
+    constructor(coordinator: TrackingScrobbleCoordinator, profileManager: ProfileManager) :
+        this(coordinator, profileManager.activeProfileId, CoroutineScope(SupervisorJob() + Dispatchers.IO))
 
-    private val commands = Channel<ScrobbleCommand>(Channel.UNLIMITED)
+    private class Queued(val profileId: Int, val command: ScrobbleCommand)
+
+    private val commands = Channel<Queued>(Channel.UNLIMITED)
 
     init {
         scope.launch {
-            for (command in commands) {
-                withTimeoutOrNull(TRACKING_WRITE_TIMEOUT_MS) { send(command) }
+            for (queued in commands) {
+                withTimeoutOrNull(TRACKING_WRITE_TIMEOUT_MS) { send(queued.profileId, queued.command) }
             }
         }
     }
 
-    internal fun enqueue(command: ScrobbleCommand) {
-        commands.trySend(command)
+    internal fun activeProfile(): Int = activeProfileId.value
+
+    internal fun enqueue(profileId: Int, command: ScrobbleCommand) {
+        commands.trySend(Queued(profileId, command))
     }
 
-    private suspend fun send(command: ScrobbleCommand) {
+    private suspend fun send(profileId: Int, command: ScrobbleCommand) {
         when (command) {
-            is ScrobbleCommand.Send -> coordinator.scrobble(command.action, command.event)
-            is ScrobbleCommand.SeekRestart -> coordinator.scrobbleSeekRestart(command.stop) { command.restart }
-            is ScrobbleCommand.StopWhenLeftPaused -> coordinator.scrobbleStopWhenLeftPaused(command.event)
+            is ScrobbleCommand.Send -> coordinator.scrobble(profileId, command.action, command.event)
+            is ScrobbleCommand.SeekRestart -> coordinator.scrobbleSeekRestart(profileId, command.stop) { command.restart }
+            is ScrobbleCommand.StopWhenLeftPaused -> coordinator.scrobbleStopWhenLeftPaused(profileId, command.event)
         }
     }
 }
@@ -368,16 +377,19 @@ internal class PlayerTrackingScrobbleSession(
     private val state = PlayerScrobbleState()
     private var exited = false
 
+    /** Read once: a sync that removes this profile while it plays makes profile 1 the active one. */
+    private val profileId = queue.activeProfile()
+
     fun observe(input: PlayerScrobbleInput) {
         if (exited) return
-        state.observe(input.snapshot, input.playing, input.playIntent, input.ended, nowMs()).forEach(queue::enqueue)
+        state.observe(input.snapshot, input.playing, input.playIntent, input.ended, nowMs()).forEach { queue.enqueue(profileId, it) }
     }
 
     /** Idempotent: the first call sends the final stop, if any. */
     fun exit() {
         if (exited) return
         exited = true
-        state.exit().forEach(queue::enqueue)
+        state.exit().forEach { queue.enqueue(profileId, it) }
     }
 
     companion object {

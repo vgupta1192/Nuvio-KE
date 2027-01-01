@@ -126,7 +126,7 @@ private fun nuvioFrameRateStrategy(mode: FrameRateMatchingMode): Int =
 // releases (typically <100ms, slow codec flush ~500ms). A genuinely wedged
 // decoder behaves identically either way — release() gives up and the
 // playback thread is abandoned — it just stops holding the UI hostage for an
-// extra 2s first. PLAYER_RELEASE: log lines measure real-world durations.
+// extra 2s first. PLAYER_RELEASE: and PLAYER_TEARDOWN: log lines measure real-world durations.
 internal const val PLAYER_RELEASE_TIMEOUT_MS = 1000L
 private const val PLAYER_REBUILD_SETTLE_DELAY_MS = 120L
 private const val ADAPTIVE_QUALITY_INCREASE_MIN_DURATION_MS = 2_000
@@ -216,6 +216,29 @@ internal fun PlayerRuntimeController.applyMediaSourceFactorySettings(playerSetti
 }
 
 /**
+ * Spec 204 L3-09: asks for chunk 0 as soon as this play's network settings are known (385 ms sooner to the first
+ * frame), for a start at position 0. Never for a Usenet row's engine URL (Spec 163 U5 H1). Waits for the saved
+ * position, which the start needs anyway: a resume reads elsewhere.
+ */
+internal suspend fun PlayerRuntimeController.prestartFirstChunk(url: String, headers: Map<String, String>) {
+    if (!mediaSourceFactory.useParallelConnections || url == usenetSessionUrl) return
+    awaitSavedProgressLoad()
+    // An episode or source switch meanwhile has its own pre-start in the one pending slot.
+    if (currentStreamUrl != url) return
+    if (pendingResumeProgress != null || (_uiState.value.pendingSeekPosition ?: 0L) > 0L) return
+    // The same inputs as createMediaSource, or the player would not adopt the chunk.
+    runCatching {
+        mediaSourceFactory.prestartChunk0(
+            url = url,
+            headers = headers,
+            filename = currentFilename,
+            responseHeaders = currentStreamResponseHeaders,
+            mimeTypeOverride = currentStreamMimeType
+        )
+    }
+}
+
+/**
  * Spec 33 D4: the settings this play runs on, [saved] with the per-service network row for this
  * film when the rule applies (perPlayNetwork; a copy, nothing written). Read once per
  * initializePlayer, before anything consumes buffer or network values.
@@ -268,7 +291,15 @@ internal fun PlayerRuntimeController.disposeExoPlayerBeforeRebuild(): Boolean {
         runCatching { player.stop() }
         runCatching { player.clearVideoSurface() }
         val releaseStartMs = android.os.SystemClock.elapsedRealtime()
-        runCatching { player.release() }
+        // A8 Y1-6 (ysosrs c113f7eb5): a release that runs out of time reports a TIMEOUT error from inside
+        // release(); it belongs to this player, and the error listener drops it while this is set.
+        val wasReleasing = isReleasingPlayer
+        isReleasingPlayer = true
+        try {
+            runCatching { player.release() }
+        } finally {
+            isReleasingPlayer = wasReleasing
+        }
         val releaseMs = android.os.SystemClock.elapsedRealtime() - releaseStartMs
         Log.i(
             PlayerRuntimeController.TAG,
@@ -292,9 +323,12 @@ internal fun PlayerRuntimeController.disposeExoPlayerBeforeRebuild(): Boolean {
  *    start is suppressed; resumePlaybackAfterTrackAfrIfHeld() (deadline-bounded, with
  *    its own settle delay) resumes playback when the gate releases.
  *  - Display-AFR settle hold (AFR review R5 / community 0.7.14 QMS stutter report):
- *    when the preflight actually changed the display mode, hold the first start for
- *    the "Wait after display switch" setting (Spec 62 H1, default 2 s) so the A/V
- *    pipeline does not begin inside the HDMI mode transition. On QMS-capable chains
+ *    when the preflight actually changed the display mode ([holdForAfrSettle]), hold the
+ *    first start for the whole "Wait after display switch" setting (Spec 62 H1, default
+ *    2 s) from here on, so the A/V pipeline does not begin inside the HDMI mode
+ *    transition. Not shortened by the time since the switch, as mpv's is: builds that
+ *    did so swelled the Shield's composer by 230 MB after a few 4K starts (Spec 229).
+ *    On QMS-capable chains
  *    the seamless switch reports complete almost instantly, so an immediate start can
  *    otherwise start the hardware clock mid-transition and latch bad frame pacing for
  *    the whole title. While it runs (afrSettleHoldInFlight) every other start site
@@ -302,7 +336,7 @@ internal fun PlayerRuntimeController.disposeExoPlayerBeforeRebuild(): Boolean {
  *    used to start playback at once, skipping the hold. Timer-released, never
  *    event-gated — cannot deadlock startup; no-switch starts are unaffected.
  */
-private fun PlayerRuntimeController.startPlaybackThroughAfrGates(
+internal fun PlayerRuntimeController.startPlaybackThroughAfrGates(
     player: ExoPlayer,
     start: Boolean,
     holdForAfrSettle: Boolean
@@ -311,8 +345,8 @@ private fun PlayerRuntimeController.startPlaybackThroughAfrGates(
     if (afrStartGateHeld) return
     val settleHoldMs = afrSettleHoldMs(currentPlayerSettings.afrSettleHoldSeconds)
     if (holdForAfrSettle && settleHoldMs > 0L) {
-        // Park the player as the track gate does: an in-place auto-retry before the first READY
-        // may already have set playWhenReady (review d3f0b468). A no-op on the normal path.
+        // Park the player as the track gate does: a first frame ahead of this READY, or an in-place
+        // auto-retry (review d3f0b468), may already have set playWhenReady.
         player.playWhenReady = false
         afrSettleHoldInFlight = true
         // The nt12 path reuses the ExoPlayer across streams: the generation, not the
@@ -348,7 +382,7 @@ internal fun PlayerRuntimeController.initializePlayer(
         stepClock.start(android.os.SystemClock.elapsedRealtime(), stepSourcesFoundMs, url = null)
         val failure = playbackFailure(
             cause = com.nuvio.tv.core.stream.FailureCause.NO_URL,
-            message = context.getString(R.string.player_error_no_stream_url)
+            message = textContext.getString(R.string.player_error_no_stream_url)
         )
         _uiState.update { it.copy(error = failure, showLoadingOverlay = false) }
         return
@@ -432,6 +466,7 @@ internal fun PlayerRuntimeController.initializePlayer(
             // var only for the Spec 33 D6 network test hold below, which may rewrite the network rows.
             var playerSettings = withPerPlayNetwork(savedPlayerSettings, url)
             currentPlayerSettings = playerSettings
+            prepareTrackChoiceForStart()
             rememberAudioDelayPerDeviceEnabled = playerSettings.rememberAudioDelayPerDevice
             // Always watch output-device changes so Bluetooth connect/disconnect can switch
             // PCM/passthrough policy in place (Media3 1.8.0 BT semantics; do not rebuild).
@@ -521,13 +556,15 @@ internal fun PlayerRuntimeController.initializePlayer(
             }
             setLoadingStatus(
                 phase = "detecting_format",
-                message = context.getString(R.string.player_loading_detecting_format)
+                message = textContext.getString(R.string.player_loading_detecting_format)
             )
 
             resolveCurrentStreamMimeType(url = url)
 
             val afrJob = async {
-                if (effectiveInternalPlayerEngine == InternalPlayerEngine.MVP_PLAYER) {
+                // Spec 163 U5 (H4): the Usenet engine's URL takes the cache-only preflight on mpv too: the network probe
+                // writes a 4 MB head (+ MKV tail) into cacheDir and reads it twice from the engine (NM FrameRateUtils).
+                if (effectiveInternalPlayerEngine == InternalPlayerEngine.MVP_PLAYER && url != usenetSessionUrl) {
                     // MPV has no track-format path; keep the full probing preflight.
                     // 0.8.0 merge: thread the resolved mimeType through so the
                     // probe can route extensionless MP4/MKV URLs correctly
@@ -582,7 +619,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                     }
                     setLoadingStatus(
                         phase = "mpv_buffering",
-                        message = context.getString(R.string.player_loading_buffering)
+                        message = textContext.getString(R.string.player_loading_buffering)
                     )
                     // nt7 (task 2): the MPV path reads the resume position
                     // inside initializeMpvPlayer (a plain fun), so the join
@@ -775,7 +812,8 @@ internal fun PlayerRuntimeController.initializePlayer(
             // lowmemorykiller spiral, so for confirmed DV7 on a low heap we drop the back buffer
             // and shrink the budget at first frame (below).
             val libdoviConversionActive = effectiveDv7Mode == Dv7HandlingMode.DV81_LIBDOVI
-            NuvioExoPlayerPerformanceHelper.updateSettings(playerSettings, context)
+            val playableBuffers = playerSettings.bufferSettings.withPlayableDurations()
+            NuvioExoPlayerPerformanceHelper.updateSettings(playerSettings.copy(bufferSettings = playableBuffers), context)
             NuvioExoPlayerPerformanceHelper.enabled = playerSettings.nuvioPerformanceModeEnabled
             val streamMime = currentStreamMimeType
             val isHls = streamMime != null && (
@@ -803,7 +841,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                 )
                 NuvioExoPlayerPerformanceHelper.buildLoadControl()
             } else if (playerSettings.bufferEngineEnabled) {
-                val bufferSettings = playerSettings.bufferSettings
+                val bufferSettings = playableBuffers
                 // Managed (default) caps the buffer at the device budget; off uses Target Buffer Size.
                 // Stay full here even on a DV display; first frame tightens only for confirmed DV7.
                 val budgetManaged = playerSettings.bufferBudgetManaged
@@ -873,6 +911,7 @@ internal fun PlayerRuntimeController.initializePlayer(
             // (back buffer shrink + budget reduction) rather than blanket-disabling user
             // settings at init, since the stream content isn't known yet at this point.
             applyMediaSourceFactorySettings(playerSettings)
+            prestartFirstChunk(url, headers)
 
             // Log the effective state (post-gating), not the raw settings.
             Log.i(
@@ -1194,9 +1233,13 @@ internal fun PlayerRuntimeController.initializePlayer(
                 shouldStripSdhProvider = {
                     currentPlayerSettings.subtitleStyle.stripSdh
                 },
+                cueStyleProvider = {
+                    currentPlayerSettings.subtitleStyle.exoCueStyle(subtitleBox)
+                },
                 isBuiltInSubtitleProvider = {
                     _uiState.value.selectedAddonSubtitle == null
                 },
+                builtInSubtitleKeyProvider = { "$currentStreamUrl:${_uiState.value.selectedSubtitleTrackIndex}" },
                 isSidecarAddonSubtitleActiveProvider = {
                     isSidecarAddonSubtitleActive()
                 },
@@ -1269,7 +1312,7 @@ internal fun PlayerRuntimeController.initializePlayer(
 
             setLoadingStatus(
                 phase = "building_player",
-                message = context.getString(R.string.player_loading_building)
+                message = textContext.getString(R.string.player_loading_building)
             )
             // ── Build ExoPlayer ──
             val buildDefaultPlayer = {
@@ -1420,14 +1463,11 @@ internal fun PlayerRuntimeController.initializePlayer(
             libassPipelineSwitchInFlight = false
 
             _exoPlayer?.apply {
-                // On Android TV, disable audio focus handling: focus-driven ducking applies
-                // a software volume multiplier, which can't be applied to a compressed
-                // bitstream, so ExoPlayer drops passthrough (Atmos/TrueHD/DTS-HD) to PCM.
-                // Keep focus handling on phones/tablets, where ducking/pausing for calls
-                // and other apps' audio matters. Matches the upstream PR guard.
-                val handleAudioFocus = !context.packageManager
-                    .hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
-                setAudioAttributes(movieAudioAttributes, handleAudioFocus)
+                // Audio focus handling stays off (A8 Y2-1, ysosrs fc879c6da): focus-driven ducking
+                // applies a software volume multiplier, which can't be applied to a compressed
+                // bitstream, so ExoPlayer would drop passthrough (Atmos/TrueHD/DTS-HD) to PCM.
+                // Lifecycle pause/resume never turn it on (PlayerRuntimeControllerMpv).
+                setAudioAttributes(movieAudioAttributes, false)
                 setPlaybackSpeed(_uiState.value.playbackSpeed)
                 if (applyPcmFallbackOnStartup) {
                     pendingAudioPcmFallbackRebuild = false
@@ -1498,15 +1538,17 @@ internal fun PlayerRuntimeController.initializePlayer(
                 if (initialResumePosition > 0L) {
                     setMediaSource(initialMediaSource, initialResumePosition)
                     resumePositionApplied = true
+                    resumeStartToCheck = PlayerStartPosition.savedStartToCheck(carriedOver, initialResumePosition)
                     clearPendingInitialResumePosition()
                     updatePlaybackTimeline(currentPosition = initialResumePosition)
                 } else {
+                    resumeStartToCheck = 0L
                     setMediaSource(initialMediaSource)
                 }
 
                 setLoadingStatus(
                     phase = "starting_stream",
-                    message = context.getString(R.string.player_loading_starting)
+                    message = textContext.getString(R.string.player_loading_starting)
                 )
                 scheduleStartupWatchdog()
                 // Read at READY, after track selection: an F-1 guarded start plays untunnelled.
@@ -1543,6 +1585,19 @@ internal fun PlayerRuntimeController.initializePlayer(
                         if (isReleasingPlayer) return
                         val playerDuration = duration
                         if (playerDuration > lastKnownDuration) { lastKnownDuration = playerDuration }
+                        if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
+                            val start = resumeStartToCheck
+                            resumeStartToCheck = 0L
+                            // Ahead of the natural-end check: a start past the end can arrive as ENDED.
+                            if (PlayerStartPosition.pastTheEnd(start, playerDuration)) {
+                                Log.w(PlayerRuntimeController.TAG, "Saved position ${start}ms is past the end (${playerDuration}ms), starting from the beginning")
+                                startPrimeTargetMs = null
+                                // Spec 35: a stream that really starts at 0 may warn about a runtime mismatch.
+                                resumePositionApplied = false
+                                seekTo(0L)
+                                return
+                            }
+                        }
                         val isBuffering = playbackState == Player.STATE_BUFFERING
                         updatePlaybackTimeline(duration = playerDuration.coerceAtLeast(0L))
                         // Only mark playbackEnded for real finishes so PlayerScreen does not
@@ -1615,16 +1670,16 @@ internal fun PlayerRuntimeController.initializePlayer(
                                 if (state.loadingOverlayEnabled && !state.showLoadingOverlay) {
                                     recordLoadingDiagnosticEvent(
                                         phase = "buffering_before_first_frame",
-                                        message = context.getString(R.string.player_loading_buffering),
+                                        message = textContext.getString(R.string.player_loading_buffering),
                                         detail = "overlay_reopened"
                                     )
-                                    state.copy(showLoadingOverlay = true, showControls = false, loadingMessage = context.getString(R.string.player_loading_buffering))
+                                    state.copy(showLoadingOverlay = true, showControls = false, loadingMessage = textContext.getString(R.string.player_loading_buffering))
                                 } else {
                                     recordLoadingDiagnosticEvent(
                                         phase = "buffering_before_first_frame",
-                                        message = context.getString(R.string.player_loading_buffering)
+                                        message = textContext.getString(R.string.player_loading_buffering)
                                     )
-                                    state.copy(loadingMessage = context.getString(R.string.player_loading_buffering))
+                                    state.copy(loadingMessage = textContext.getString(R.string.player_loading_buffering))
                                 }
                             }
                         }
@@ -1905,7 +1960,9 @@ internal fun PlayerRuntimeController.initializePlayer(
                         // nt6: while a track-format AFR switch is settling, hold
                         // the start; resumePlaybackAfterTrackAfrIfHeld() starts
                         // playback when the gate releases (deadline-bounded).
-                        // Spec 62 H1: the preflight settle hold's timer starts it likewise.
+                        // Spec 62 H1: the preflight settle hold's timer starts it likewise. A frame
+                        // ahead of the first READY starts here, and that READY then pauses for its
+                        // hold: known, and kept (Spec 229).
                         if (!startPaused && !userPausedManually && !afrStartGateHeld) {
                             playWhenReady = true
                             play()
@@ -1933,13 +1990,15 @@ internal fun PlayerRuntimeController.initializePlayer(
                             PlayerStartupWatchdogPolicy.keepsBoxOnLateError(
                                 torrentStream = isTorrentStream,
                                 graceStopped = startupGraceStopped,
-                                errorIsWatchdogBox = _uiState.value.error?.fromStartupWatchdog == true,
+                                box = _uiState.value.error,
                                 renderedFirstFrame = hasRenderedFirstFrame,
+                                linkFailure = isLinkFailure(error),
                             )
                         ) {
                             Log.w(
                                 PlayerRuntimeController.TAG,
-                                "STARTUP_WATCHDOG: ${error.errorCodeName} after the box's grace stop; keeping the box"
+                                "STARTUP_WATCHDOG: late ${error.errorCodeName} under the box " +
+                                    "(graceStopped=$startupGraceStopped); keeping the box"
                             )
                             return
                         }
@@ -2057,6 +2116,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                         format: Format,
                         decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?
                     ) {
+                        playbackSpeedAwareAudioSink?.sourceFormat = format
                         refreshOsdTechBadges()
                     }
 
@@ -2363,7 +2423,7 @@ internal fun PlayerRuntimeController.initializePlayer(
             // A superseded init (already cancelled) can still throw a plain
             // exception from its tail; it must not fail over either.
             currentCoroutineContext().ensureActive()
-            val displayError = e.toDisplayMessage(context, context.getString(com.nuvio.tv.R.string.player_error_initialize_failed))
+            val displayError = e.toDisplayMessage(textContext, textContext.getString(com.nuvio.tv.R.string.player_error_initialize_failed))
             val failure = engineFailure(displayError)
             if (attemptStartupExhaustedSourceFailover(failure)) {
                 return@launch
@@ -2483,6 +2543,8 @@ internal fun PlayerRuntimeController.forgetStreamEngineForNewStream() {
     // Spec 85 G1: the new stream (a re-pick of the same URL included) gets its own one automatic
     // engine switch; the guard only has to stop a loop within one stream's starts.
     engineHopStreamUrls.clear()
+    // The previous stream's start: a failure before the new one's own mpv start must not carry it.
+    mpvStartPositionMs = 0L
 }
 
 internal fun resolvePreferredAudioLanguages(
@@ -2557,6 +2619,7 @@ internal fun PlayerRuntimeController.resetAddonSubtitleStateForNewStream() {
     cancelAutomaticSubtitleSync()
     autoSyncStartupClaim = null
     stopSidecarAddonSubtitle(clearView = true)
+    stopSecondSubtitle()
     _uiState.update {
         it.copy(
             addonSubtitles = emptyList(),
@@ -2565,6 +2628,8 @@ internal fun PlayerRuntimeController.resetAddonSubtitleStateForNewStream() {
             isLoadingAddonSubtitles = false
         )
     }
+    // A second one from the phone is here already; one from an addon comes with the list.
+    updateSecondSubtitle()
 }
 
 internal fun PlayerRuntimeController.prepareStreamStartSubtitles(playerSettings: PlayerSettings) {
@@ -2590,17 +2655,17 @@ internal fun PlayerRuntimeController.resetLoadingOverlayForNewStream(streamUrl: 
     cancelFirstFrameWatchdog()
     cancelStallWatchdog()
     cancelStartupWatchdog()
-    val preparingMessage = context.getString(R.string.player_loading_preparing)
+    val preparingMessage = textContext.getString(R.string.player_loading_preparing)
     resetLoadingDiagnostics(
         phase = "preparing",
         message = preparingMessage,
         progress = null
     )
     hasRenderedFirstFrame = false
+    mediaSourceFactory.loadErrorHandlingPolicy.resetRateLimitStreak()
     exoEndOverrunHandled = false
     startPrimeTargetMs = null
     videoNeedsWarmDecoder = false
-    hasMarkedCurrentEpisodeCompleted = false
     // The placeholder probe is a per-stream measurement, not a
     // per-screen one: the reuse path re-enters initializePlayer on the
     // same controller, so without this reset it evaluated only the first
@@ -2634,18 +2699,27 @@ internal fun PlayerRuntimeController.resetLoadingOverlayForNewStream(streamUrl: 
     currentVideoTrackBestSupport = C.FORMAT_UNSUPPORTED_TYPE
     lastLoggedVideoTrackSignature = null
     osdVideoHdrType = null
-    _uiState.update { state ->
-        state.copy(
-            showLoadingOverlay = state.loadingOverlayEnabled,
-            showControls = false,
-            loadingMessage = preparingMessage,
-            loadingProgress = null,
-            osdTechBadges = emptyList(),
-            audioOutputMode = null,
-            isHdrOutput = false
-        )
-    }
+    _uiState.update { it.withLoadingForNewStream(preparingMessage) }
 }
+
+/**
+ * The screen as a player build starts: the controls go, and the More tray with them (left open it
+ * would come back undrawn and hold every key). The loading screen covers the Episodes and Sources
+ * panels, so they close under it; without one they stay (Spec 215 L6-02).
+ */
+internal fun PlayerUiState.withLoadingForNewStream(preparingMessage: String): PlayerUiState = copy(
+    showLoadingOverlay = loadingOverlayEnabled,
+    showControls = false,
+    showMoreDialog = false,
+    showEpisodesPanel = showEpisodesPanel && !loadingOverlayEnabled,
+    showEpisodeStreams = showEpisodeStreams && !loadingOverlayEnabled,
+    showSourcesPanel = showSourcesPanel && !loadingOverlayEnabled,
+    loadingMessage = preparingMessage,
+    loadingProgress = null,
+    osdTechBadges = emptyList(),
+    audioOutputMode = null,
+    isHdrOutput = false
+)
 
 /**
  * The renderer extension mode a build runs: PREFER when software decode must lead (VC-1 fallback,
@@ -2706,7 +2780,11 @@ internal class SubtitleOffsetRenderersFactory(
     private val subtitleDelayUsProvider: () -> Long,
     private val audioDelayUsProvider: () -> Long,
     private val shouldStripSdhProvider: () -> Boolean,
+    /** Spec 172 S4 / Spec 199 S1: how the last text output styles each cue ([exoCueStyle]). */
+    private val cueStyleProvider: () -> ExoCueStyle = { ExoCueStyle(outlineLevel = null, hugBox = false) },
     private val isBuiltInSubtitleProvider: () -> Boolean,
+    /** Changes with the built-in track on screen: right-to-left repair learns each one afresh. Null: it learns nothing. */
+    private val builtInSubtitleKeyProvider: () -> String? = { null },
     private val isSidecarAddonSubtitleActiveProvider: () -> Boolean = { false },
     private val videoBoundsFractionProvider: () -> RectF?,
     private val gainAudioProcessor: GainAudioProcessor,
@@ -2946,9 +3024,12 @@ internal class SubtitleOffsetRenderersFactory(
         extensionRendererMode: Int,
         out: ArrayList<Renderer>
     ) {
+        // Spec 172 S4 / Spec 199 S1: the cue style (outline width and box spans, box-hugging size) goes on last (after merge
+        // and SDH filter, which rebuilds text without spans), as on the sidecar path.
         val normalizingOutput = CueNormalizingTextOutput(
-            delegate = SdhFilteringTextOutput(output, shouldStripSdhProvider),
+            delegate = SdhFilteringTextOutput(ExoCueStyleTextOutput(output, cueStyleProvider), shouldStripSdhProvider),
             isBuiltInSubtitleProvider = isBuiltInSubtitleProvider,
+            builtInSubtitleKeyProvider = builtInSubtitleKeyProvider,
             isSidecarAddonSubtitleActiveProvider = isSidecarAddonSubtitleActiveProvider,
             videoBoundsFractionProvider = videoBoundsFractionProvider
         )
@@ -2976,12 +3057,15 @@ internal class SubtitleOffsetRenderersFactory(
     }
 }
 
-private class CueNormalizingTextOutput(
+internal class CueNormalizingTextOutput(
     private val delegate: TextOutput,
     private val isBuiltInSubtitleProvider: () -> Boolean,
+    private val builtInSubtitleKeyProvider: () -> String?,
     private val isSidecarAddonSubtitleActiveProvider: () -> Boolean,
     private val videoBoundsFractionProvider: () -> RectF?
 ) : TextOutput {
+
+    private val builtInRtlRepair = BuiltInRtlCueRepair()
 
     override fun onCues(cueGroup: CueGroup) {
         if (isSidecarAddonSubtitleActiveProvider()) {
@@ -3033,7 +3117,11 @@ private class CueNormalizingTextOutput(
 
     private fun processCue(cue: Cue): Cue {
         var processed = SubtitleMojibakeSanitizer.sanitizeCue(cue)
-        processed = PlayerSubtitleRtlFix.fixCueText(processed, isBuiltInSubtitleProvider())
+        processed = if (isBuiltInSubtitleProvider()) {
+            builtInRtlRepair.fix(processed, builtInSubtitleKeyProvider())
+        } else {
+            PlayerSubtitleRtlFix.fixCueText(processed)
+        }
         // 0.9.0: normalize line positions for ALL text cues (embedded + addon) — converted
         // subs carrying stray vertical offsets render at the standard position. Bitmap
         // (PGS), vertical-type, and top/middle-placed cues are kept (Spec 36/S3).

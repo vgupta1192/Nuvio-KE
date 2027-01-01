@@ -42,7 +42,7 @@ internal fun credentialFreeSubtitleUrl(
 
 /**
  * Media-reload sidecar subtitles load through the stream's data source, whose default headers
- * (and Authorization interceptor) carry the stream's credentials. This routes each of the item's
+ * (and redirect header interceptor) carry the stream's credentials. This routes each of the item's
  * subtitle URIs on a foreign site to [credentialFree] instead (Spec 68 X1); everything else opens on
  * [upstream] exactly as before.
  */

@@ -1,6 +1,7 @@
 package com.nuvio.tv.livetv.source
 
 import com.nuvio.tv.core.di.NetworkModule
+import com.nuvio.tv.livetv.data.AddressHash
 import com.nuvio.tv.livetv.data.ChannelIdentity
 import com.nuvio.tv.livetv.model.Channel
 import com.nuvio.tv.livetv.model.LiveStream
@@ -10,6 +11,7 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.DecodeSequenceMode
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromStream
@@ -72,8 +74,7 @@ class XtreamAdapter @Inject constructor(private val fetcher: SourceFetcher) {
 
     /** The account facts of a signed-in [user]; throws the refusal when it is refused, expired or disabled. */
     private fun accountOf(user: UserInfoDto, nowMs: Long): XtreamAccountInfo {
-        val auth = user.auth.text()
-        if (auth != "1" && auth != "true") throw SourceFetchException(LOGIN_REFUSED)
+        if (!user.auth.isTrue()) throw SourceFetchException(LOGIN_REFUSED)
         // Seconds; a value past what milliseconds can hold is no date (it would overflow into a false expiry).
         val expiresAtMs = user.expDate.text()?.toLongOrNull()?.takeIf { it in 1..Long.MAX_VALUE / 1000 }?.let { it * 1000 }
         val status = user.status.text()?.lowercase()
@@ -84,7 +85,7 @@ class XtreamAdapter @Inject constructor(private val fetcher: SourceFetcher) {
         return XtreamAccountInfo(
             expiresAtMs = expiresAtMs,
             maxConnections = user.maxConnections.text()?.toIntOrNull()?.takeIf { it > 0 },
-            trial = user.isTrial.text().let { it == "1" || it == "true" }
+            trial = user.isTrial.isTrue()
         )
     }
 
@@ -100,11 +101,12 @@ class XtreamAdapter @Inject constructor(private val fetcher: SourceFetcher) {
         urlOf: (String) -> String
     ): List<Channel> {
         val channels = LinkedHashMap<String, Channel>()
+        val hash = AddressHash()
         var keptChars = 0L
         for (s in items) {
             if (channels.size >= MAX_CHANNELS) break
             val id = s.streamId.text()?.takeIf(::isStreamId) ?: continue
-            val key = ChannelIdentity.xtreamKey(sourceId, id)
+            val key = ChannelIdentity.xtreamKey(sourceId, id, hash)
             if (key in channels) continue
             val categoryIds = s.categoryIds?.mapNotNull { it.text() }?.ifEmpty { null } ?: listOfNotNull(s.categoryId.text())
             val tvgId = s.epgChannelId.text()
@@ -125,7 +127,8 @@ class XtreamAdapter @Inject constructor(private val fetcher: SourceFetcher) {
                 logo = logo,
                 groups = groups,
                 channelNumber = number,
-                streams = listOf(LiveStream(url))
+                streams = listOf(LiveStream(url)),
+                adult = true.takeIf { (s.isAdult as? JsonPrimitive).isTrue() }
             )
         }
         return channels.values.toList()
@@ -202,16 +205,18 @@ class XtreamAdapter @Inject constructor(private val fetcher: SourceFetcher) {
         @SerialName("stream_icon") val icon: JsonPrimitive? = null,
         @SerialName("epg_channel_id") val epgChannelId: JsonPrimitive? = null,
         @SerialName("category_id") val categoryId: JsonPrimitive? = null,
-        @SerialName("category_ids") val categoryIds: List<JsonPrimitive>? = null
+        @SerialName("category_ids") val categoryIds: List<JsonPrimitive>? = null,
+        // Any JSON: an odd value here must not refuse the whole list.
+        @SerialName("is_adult") val isAdult: JsonElement? = null
     )
 
     companion object {
-        const val LOGIN_REFUSED = "The server turned down this username and password"
-        const val EXPIRED = "This account has expired"
-        const val DISABLED = "This account is disabled"
-        const val NOT_XTREAM = "This server didn't answer as an Xtream server"
-        const val NOT_A_SERVER = "Not a server address"
-        const val UNREADABLE = "Unreadable Xtream response"
+        val LOGIN_REFUSED = SourceReason.XTREAM_LOGIN_REFUSED.key
+        val EXPIRED = SourceReason.XTREAM_EXPIRED.key
+        val DISABLED = SourceReason.XTREAM_DISABLED.key
+        val NOT_XTREAM = SourceReason.XTREAM_NOT_XTREAM.key
+        val NOT_A_SERVER = SourceReason.XTREAM_NOT_A_SERVER.key
+        val UNREADABLE = SourceReason.XTREAM_UNREADABLE.key
 
         /** Deepest nesting an Xtream answer needs is 3 (list > stream > category_ids); room to spare. */
         internal const val MAX_DEPTH = 16
@@ -302,6 +307,9 @@ class XtreamAdapter @Inject constructor(private val fetcher: SourceFetcher) {
         /** A scalar's text, trimmed; null for absent, JSON null or blank. */
         private fun JsonPrimitive?.text(): String? =
             if (this == null || this is JsonNull) null else content.trim().ifEmpty { null }
+
+        /** A panel's yes: 1 or true, as a string or not. */
+        private fun JsonPrimitive?.isTrue(): Boolean = text().let { it == "1" || it == "true" }
 
     }
 }

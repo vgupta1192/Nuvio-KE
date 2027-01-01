@@ -5,11 +5,16 @@ import com.nuvio.tv.livetv.parse.EpgSnapshot
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import java.io.File
@@ -28,7 +33,11 @@ internal data class GuideCache(val version: Int = 1, val snapshot: EpgSnapshot)
  * the window runs out (`LiveSourceManager.isStale`). Held snapshots share equal values ([LiveCompact], Spec 143).
  */
 @Singleton
-class GuideRepository internal constructor(private val dir: File, private val io: CoroutineDispatcher) {
+class GuideRepository internal constructor(
+    private val dir: File,
+    private val io: CoroutineDispatcher,
+    private val readCache: (File) -> GuideCache? = { file -> JsonFile(file, GuideCache.serializer()).read() }
+) {
 
     @Inject
     constructor(@ApplicationContext context: Context) : this(File(context.filesDir, "livetv"), Dispatchers.IO)
@@ -40,9 +49,19 @@ class GuideRepository internal constructor(private val dir: File, private val io
     /** Reads the cached snapshots of [sourceIds] not yet in memory; a missing or unreadable cache is skipped. */
     suspend fun load(sourceIds: Collection<String>) = withContext(io) {
         mutex.withLock {
-            val missing = sourceIds.filter { it !in _guides.value }
+            val missing = sourceIds.filter { it !in _guides.value }.distinct()
             if (missing.isEmpty()) return@withLock
-            val read = missing.mapNotNull { id -> fileOf(id)?.read()?.let { id to LiveCompact.guide(it.snapshot) } }
+            // LiveCompact.guide() builds a fresh Pool per call, so bounded parallel decode is safe (Spec 179 P211).
+            val gate = Semaphore(LOAD_CONCURRENCY)
+            val read = coroutineScope {
+                missing.map { id ->
+                    async {
+                        gate.withPermit {
+                            cacheFile(id)?.let(readCache)?.let { id to LiveCompact.guide(it.snapshot) }
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
             if (read.isNotEmpty()) _guides.value = _guides.value + read
         }
     }
@@ -50,7 +69,8 @@ class GuideRepository internal constructor(private val dir: File, private val io
     /** Persists then publishes [snapshot] as [sourceId]'s guide; IOException leaves both as they were. */
     suspend fun put(sourceId: String, snapshot: EpgSnapshot) = withContext(io) {
         mutex.withLock {
-            val file = fileOf(sourceId) ?: throw IOException("Unusable guide id")
+            val file = cacheFile(sourceId)?.let { JsonFile(it, GuideCache.serializer()) }
+                ?: throw IOException("Unusable guide id")
             file.write(GuideCache(snapshot = snapshot))
             _guides.value = _guides.value + (sourceId to LiveCompact.guide(snapshot))
         }
@@ -58,7 +78,7 @@ class GuideRepository internal constructor(private val dir: File, private val io
 
     suspend fun remove(sourceId: String) = withContext(io) {
         mutex.withLock {
-            File(dir, "epg-$sourceId.json").takeIf { SAFE_ID.matches(sourceId) }?.delete()
+            cacheFile(sourceId)?.delete()
             _guides.value = _guides.value - sourceId
         }
     }
@@ -69,10 +89,11 @@ class GuideRepository internal constructor(private val dir: File, private val io
     }
 
     // Ids are app-made (UUIDs, preset constants); the check keeps a tampered list inside dir.
-    private fun fileOf(sourceId: String): JsonFile<GuideCache>? =
-        if (SAFE_ID.matches(sourceId)) JsonFile(File(dir, "epg-$sourceId.json"), GuideCache.serializer()) else null
+    private fun cacheFile(sourceId: String): File? =
+        if (SAFE_ID.matches(sourceId)) File(dir, "epg-$sourceId.json") else null
 
-    private companion object {
-        val SAFE_ID = Regex("[A-Za-z0-9-]{1,64}")
+    internal companion object {
+        const val LOAD_CONCURRENCY = 2
+        private val SAFE_ID = Regex("[A-Za-z0-9-]{1,64}")
     }
 }

@@ -4,10 +4,12 @@ import android.content.Context
 import android.util.Log
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.network.sanitizedFetchMessage
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.data.mapper.toDomain
 import com.nuvio.tv.data.remote.api.AddonApi
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.Meta
+import com.nuvio.tv.domain.model.enabledAddons
 import com.nuvio.tv.domain.repository.AddonRepository
 import com.nuvio.tv.domain.repository.MetaRepository
 import com.nuvio.tv.core.util.safeHost
@@ -20,7 +22,11 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.CacheControl
@@ -231,6 +237,35 @@ class MetaRepositoryImpl @Inject constructor(
         }
     }
 
+    // The last failed getMeta per addon key, for the all-addons lookup a caller runs right after it
+    // (alreadyAskedBaseUrl).
+    private val failedAsks = BoundedMetaCache<String, MetaFetchOutcome.Failed>(
+        maxEntries = 16, ttlMs = 60 * 1000L, now = { nowMs() }
+    )
+
+    /**
+     * Part of every lookup-cache key: raised when the enabled addons or their order change (an install, a
+     * reorder, a profile with other addons), since those caches answer for a list, not one addon. A lookup
+     * still running for the old list then writes under a key nobody reads.
+     */
+    @Volatile private var addonListGeneration = 0
+
+    init {
+        repositoryScope.launch {
+            addonRepository.getInstalledAddons()
+                .map { addons -> addons.enabledAddons().map { addonUrlMatchKey(it.baseUrl) } }
+                .filter { it.isNotEmpty() } // empty = still loading
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    addonListGeneration++
+                    addonMetaCache.clear()
+                    primaryAddonMetaCache.clear()
+                    metaMissCache.clear()
+                }
+        }
+    }
+
     // In-flight deduplication: prevents concurrent coroutines from firing duplicate
     // requests (see getOrStartShared).
     private val inFlightMeta = ConcurrentHashMap<String, Deferred<MetaFetchOutcome>>()
@@ -287,14 +322,15 @@ class MetaRepositoryImpl @Inject constructor(
         val effectiveType = advertisedType ?: requestedType
 
         val cacheKey = addonMetaCacheKey(addonBaseUrl, effectiveType, id)
+        val lookupKey = metaLookupCacheKey(requestedType, id)
 
         emit(NetworkResult.Loading)
 
         val healthT0 = android.os.SystemClock.elapsedRealtime()
         val deferred = inFlightMeta.getOrStartShared(repositoryScope, cacheKey) {
-            fetchMetaOnce(addonBaseUrl, effectiveType, id).also { outcome ->
+            fetchMetaOnce(addonBaseUrl, effectiveType, id, addon?.displayName).also { outcome ->
                 if (outcome is MetaFetchOutcome.Fetched) {
-                    addonMetaCache[metaLookupCacheKey(requestedType, id)] = outcome.cached
+                    addonMetaCache[lookupKey] = outcome.cached
                 }
             }
         }
@@ -305,7 +341,7 @@ class MetaRepositoryImpl @Inject constructor(
             is MetaFetchOutcome.Fetched -> {
                 // Again here: a stale refresh (Spec 95 D4) may own the shared Deferred, and
                 // its block does not write the lookup cache.
-                addonMetaCache[metaLookupCacheKey(requestedType, id)] = outcome.cached
+                addonMetaCache[lookupKey] = outcome.cached
                 healthStore.recordAddonOutcome(addonBaseUrl, HealthOutcome.SUCCESS, healthMs)
                 emit(NetworkResult.Success(outcome.cached.meta))
             }
@@ -313,12 +349,13 @@ class MetaRepositoryImpl @Inject constructor(
             // failure streaks so it can never trip the Down breaker (two misses
             // in a row used to light a healthy addon red).
             is MetaFetchOutcome.Failed -> {
+                failedAsks[failedAskKey(addonBaseUrl, effectiveType, id)] = outcome
                 val health = when (outcome.kind) {
                     MetaFailureKind.MISSING -> HealthOutcome.EMPTY
                     MetaFailureKind.REQUEST_FAILED -> HealthOutcome.FAILURE
                 }
                 healthStore.recordAddonOutcome(addonBaseUrl, health, healthMs)
-                emit(NetworkResult.Error(context.getString(R.string.error_meta_not_found)))
+                emit(NetworkResult.Error(context.appLanguageContext().getString(R.string.error_meta_not_found)))
             }
         }
     }
@@ -326,7 +363,8 @@ class MetaRepositoryImpl @Inject constructor(
     override fun getMetaFromAllAddons(
         type: String,
         id: String,
-        sourceAddonBaseUrl: String?
+        sourceAddonBaseUrl: String?,
+        alreadyAskedBaseUrl: String?
     ): Flow<NetworkResult<Meta>> = flow {
         val cacheKey = metaLookupCacheKey(type, id)
         addonMetaCache.serveCached(cacheKey, refreshIf = { findAddonByBaseUrl(it.sourceBaseUrl) != null })?.let { meta ->
@@ -337,7 +375,7 @@ class MetaRepositoryImpl @Inject constructor(
         if (metaMissCache[cacheKey] != null) {
             // Only every-candidate-answered-missing is stamped (T31), so the replay is a
             // final not-found like the first emission.
-            emit(NetworkResult.Error(context.getString(R.string.error_meta_not_found), NetworkResult.META_NOT_FOUND_CODE))
+            emit(NetworkResult.Error(context.appLanguageContext().getString(R.string.error_meta_not_found), NetworkResult.META_NOT_FOUND_CODE))
             return@flow
         }
 
@@ -357,6 +395,15 @@ class MetaRepositoryImpl @Inject constructor(
         emit(NetworkResult.Loading)
 
         val addons = installedAddonsOrEmpty()
+        val alreadyAskedKey = alreadyAskedBaseUrl?.let(::addonUrlMatchKey)
+        suspend fun ask(addon: Addon, askType: String): MetaFetchOutcome {
+            val justFailed = if (addonUrlMatchKey(addon.baseUrl) == alreadyAskedKey) {
+                failedAsks[failedAskKey(addon.baseUrl, askType, id)]
+            } else {
+                null
+            }
+            return justFailed ?: fetchMetaOnce(addon.baseUrl, askType, id, addon.displayName)
+        }
 
         val inferredType = inferCanonicalType(requestedType, id)
         val attemptedFailures = mutableListOf<MetaAttemptFailure>()
@@ -372,7 +419,7 @@ class MetaRepositoryImpl @Inject constructor(
 
             for (addon in fallbackAddons) {
                 attemptedAddonNames += addon.displayName
-                when (val outcome = fetchMetaOnce(addon.baseUrl, requestedType, id)) {
+                when (val outcome = ask(addon, requestedType)) {
                     is MetaFetchOutcome.Fetched -> {
                         addonMetaCache[cacheKey] = outcome.cached
                         emit(NetworkResult.Success(outcome.cached.meta))
@@ -384,7 +431,7 @@ class MetaRepositoryImpl @Inject constructor(
             }
 
             val fallbackMessage = if (fallbackAddons.isEmpty()) {
-                context.getString(R.string.error_meta_no_supported_addon, requestedType)
+                context.appLanguageContext().getString(R.string.error_meta_no_supported_addon, requestedType)
             } else {
                 buildAggregateFailureMessage(
                     type = requestedType,
@@ -398,6 +445,8 @@ class MetaRepositoryImpl @Inject constructor(
             // item"; only a request failure is retryable.
             val fallbackFinal = fallbackAddons.isEmpty() ||
                 attemptedFailures.all { it.kind == MetaFailureKind.MISSING }
+            // Remembered like the main path's, so a prefetch per focus does not ask again.
+            if (fallbackFinal && fallbackAddons.isNotEmpty()) metaMissCache[cacheKey] = nowMs()
             emit(
                 NetworkResult.Error(
                     fallbackMessage,
@@ -420,13 +469,17 @@ class MetaRepositoryImpl @Inject constructor(
                 // return immediately without making a request and without
                 // trying further addons.
                 if (normalizedSourceUrl != null && addonUrlMatchKey(addon.baseUrl) == normalizedSourceUrl) {
+                    // Not when an addon ahead of it failed: asked again, that one may have more.
+                    if (loopFailures.any { it.kind == MetaFailureKind.REQUEST_FAILED }) {
+                        return@getOrStartShared MetaLookupResult.NotFound(loopAddonNames.toList(), loopFailures)
+                    }
                     Log.d(TAG, "Source addon matched, catalog meta is sufficient addon=${addon.name} type=$candidateType id=$id")
                     return@getOrStartShared MetaLookupResult.SourceSufficient
                 }
 
                 Log.d(TAG, "Trying meta addonId=${addon.id} addonName=${addon.name} type=$candidateType id=$id")
                 loopAddonNames += addon.displayName
-                when (val outcome = fetchMetaOnce(addon.baseUrl, candidateType, id)) {
+                when (val outcome = ask(addon, candidateType)) {
                     is MetaFetchOutcome.Fetched -> {
                         addonMetaCache[cacheKey] = outcome.cached
                         return@getOrStartShared MetaLookupResult.Found(outcome.cached.meta)
@@ -495,7 +548,7 @@ class MetaRepositoryImpl @Inject constructor(
         )
 
         if (candidate == null) {
-            emit(NetworkResult.Error(context.getString(R.string.error_meta_no_supported_addon, requestedType)))
+            emit(NetworkResult.Error(context.appLanguageContext().getString(R.string.error_meta_no_supported_addon, requestedType)))
             return@flow
         }
 
@@ -506,7 +559,7 @@ class MetaRepositoryImpl @Inject constructor(
         )
 
         val deferred = inFlightPrimaryMeta.getOrStartShared(repositoryScope, cacheKey) {
-            when (val outcome = fetchMetaOnce(addon.baseUrl, candidateType, id)) {
+            when (val outcome = fetchMetaOnce(addon.baseUrl, candidateType, id, addon.displayName)) {
                 is MetaFetchOutcome.Fetched -> {
                     primaryAddonMetaCache[cacheKey] = outcome.cached
                     outcome.cached.meta
@@ -533,12 +586,16 @@ class MetaRepositoryImpl @Inject constructor(
         return "$basePath$baseQuery|$type:$id"
     }
 
+    private fun failedAskKey(addonBaseUrl: String, type: String, id: String): String =
+        "${addonUrlMatchKey(addonBaseUrl)}|$type:$id"
+
     /**
      * Key for the caches that are not per addon. Canonicalized so one title asked
-     * for as "tv" and as "series" shares an entry instead of taking two.
+     * for as "tv" and as "series" shares an entry instead of taking two. Take it before a request, not
+     * after: it names the addon list the answer is for ([addonListGeneration]).
      */
     private fun metaLookupCacheKey(type: String, id: String): String =
-        "${inferCanonicalType(type.trim(), id).lowercase()}:$id"
+        "$addonListGeneration|${inferCanonicalType(type.trim(), id).lowercase()}:$id"
 
     /**
      * Installed, enabled addons, waiting up to [INSTALLED_ADDONS_WAIT_MS] for a real
@@ -557,13 +614,13 @@ class MetaRepositoryImpl @Inject constructor(
     /**
      * One meta request, shared by every lookup path, under [META_FETCH_TIMEOUT_MS].
      * A success is written to [metaCache] under this addon's key; callers add their
-     * own lookup cache entry.
+     * own lookup cache entry. [addonName] ends up in the meta ([Meta.sourceAddonName]).
      */
-    private suspend fun fetchMetaOnce(baseUrl: String, type: String, id: String): MetaFetchOutcome {
+    private suspend fun fetchMetaOnce(baseUrl: String, type: String, id: String, addonName: String?): MetaFetchOutcome {
         val url = buildMetaUrl(baseUrl, type, id)
         return try {
             val response = withTimeoutOrNull(META_FETCH_TIMEOUT_MS) { api.getMeta(url) }
-                ?: throw java.io.IOException(context.getString(R.string.network_error_addon_timeout))
+                ?: throw java.io.IOException(context.appLanguageContext().getString(R.string.network_error_addon_timeout))
             val metaDto = if (response.isSuccessful) response.body()?.meta else null
             when {
                 // Spec 95 M1: a 200 whose meta is the addon's own error report. Taken as meta it
@@ -574,7 +631,8 @@ class MetaRepositoryImpl @Inject constructor(
                     MetaFetchOutcome.Failed(MetaFailureKind.REQUEST_FAILED, detail.take(MAX_ERROR_DETAIL_CHARS))
                 }
                 metaDto != null -> {
-                    val meta = metaDto.toDomain(context.getString(R.string.episodes_episode))
+                    // English data value (stored in WatchProgress.episodeTitle); localizeEpisodeTitle translates it at display.
+                    val meta = metaDto.toDomain().copy(sourceAddonName = addonName)
                     val ttlMs = parseMaxAgeMs(response.headers()["Cache-Control"])
                     val cached = CachedMeta(
                         meta = meta,
@@ -600,8 +658,9 @@ class MetaRepositoryImpl @Inject constructor(
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "Meta fetch failed host=${url.safeHost()}: ${e.sanitizedFetchMessage()}")
-            MetaFetchOutcome.Failed(MetaFailureKind.REQUEST_FAILED, e.sanitizedFetchMessage())
+            val detail = e.sanitizedFetchMessage(context)
+            Log.w(TAG, "Meta fetch failed host=${url.safeHost()}: $detail")
+            MetaFetchOutcome.Failed(MetaFailureKind.REQUEST_FAILED, detail)
         }
     }
 
@@ -666,7 +725,7 @@ class MetaRepositoryImpl @Inject constructor(
     }
 
     private fun missingMetaDetail(): String =
-        context.getString(R.string.meta_error_detail_no_metadata_for_id)
+        context.appLanguageContext().getString(R.string.meta_error_detail_no_metadata_for_id)
 
     private fun buildAggregateFailureMessage(
         type: String,
@@ -675,14 +734,14 @@ class MetaRepositoryImpl @Inject constructor(
         failures: List<MetaAttemptFailure>
     ): String {
         if (attemptedAddonNames.isEmpty()) {
-            return context.getString(R.string.error_meta_no_addon_for_id, id, type)
+            return context.appLanguageContext().getString(R.string.error_meta_no_addon_for_id, id, type)
         }
 
         val triedAddons = attemptedAddonNames.joinToString(", ")
         val missingOnly = failures.isNotEmpty() && failures.all { it.kind == MetaFailureKind.MISSING }
 
         return if (missingOnly) {
-            context.getString(R.string.error_meta_tried_none, triedAddons, id, type)
+            context.appLanguageContext().getString(R.string.error_meta_tried_none, triedAddons, id, type)
         } else {
             val issueSummary = failures
                 .filter { it.kind == MetaFailureKind.REQUEST_FAILED }
@@ -690,9 +749,9 @@ class MetaRepositoryImpl @Inject constructor(
                 .take(3)
                 .joinToString("; ") { "${it.addonName}: ${it.detail}" }
             if (issueSummary.isBlank()) {
-                context.getString(R.string.error_meta_tried_generic, triedAddons, id, type)
+                context.appLanguageContext().getString(R.string.error_meta_tried_generic, triedAddons, id, type)
             } else {
-                context.getString(R.string.error_meta_tried_issues, triedAddons, id, type, issueSummary)
+                context.appLanguageContext().getString(R.string.error_meta_tried_issues, triedAddons, id, type, issueSummary)
             }
         }
     }
@@ -718,6 +777,7 @@ class MetaRepositoryImpl @Inject constructor(
         addonMetaCache.clear()
         primaryAddonMetaCache.clear()
         metaMissCache.clear()
+        failedAsks.clear()
         inFlightMeta.clear()
         inFlightAddonMeta.clear()
         inFlightPrimaryMeta.clear()
@@ -781,7 +841,7 @@ class MetaRepositoryImpl @Inject constructor(
             if (!cache.holds(key, stale)) return@launch
             val fetchKey = addonMetaCacheKey(stale.sourceBaseUrl, stale.sourceType, stale.sourceId)
             val outcome = inFlightMeta.getOrStartShared(repositoryScope, fetchKey) {
-                fetchMetaOnce(stale.sourceBaseUrl, stale.sourceType, stale.sourceId)
+                fetchMetaOnce(stale.sourceBaseUrl, stale.sourceType, stale.sourceId, stale.meta.sourceAddonName)
             }.await()
             when {
                 outcome is MetaFetchOutcome.Fetched -> cache.replaceIf(

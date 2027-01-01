@@ -4,7 +4,7 @@ import com.nuvio.tv.data.local.FrameRateMatchingMode
 import com.nuvio.tv.core.player.MemoryBudget
 
 /**
- * Hand-curated one-press preset for the reference device: Shield Android TV
+ * Hand-curated Shield values for the reference device: Shield Android TV
  * 2019 non-Pro (Tegra X1+, 2 GB, armeabi-v7a). Values are FIXED from the measured live
  * profile (2026-08-28: 63 Mbit/s 4K REMUX, 57.3 Mbit/s measured link,
  * stall-heavy, crash under native-memory pressure) rather than derived —
@@ -12,12 +12,14 @@ import com.nuvio.tv.core.player.MemoryBudget
  * whole point. Grounds, memory math and the audit behind each value:
  * docs/project/device-assessment-analysis-2026-08-28.md.
  *
- * Applied through [DeviceAssessmentApplier.apply] so the full
- * snapshot/revert machinery applies. Shares the ONE revert slot with the
- * assessment: applying either replaces the snapshot, so the last apply wins
- * and Revert undoes it. DV / audio-passthrough / denied-codec fields stay
- * null deliberately — those are device-verified live (TrueHD passthrough
- * green) and the assessment owns them.
+ * The device setup applies them (first launch and Settings › This TV "Set up this TV
+ * again", both DeviceSetupFormula.setup): [overlay] on a Shield, plus [plan]'s resolution
+ * matching and auto-switch and [profile]'s kind. DeviceWelcome also quotes
+ * [secondsOfReference4k]. The Settings preset card that applied
+ * [plan] directly was removed in Spec 150 (the setup writes every value it wrote); old undo
+ * snapshots keep their ChangeSource.SHIELD_PRESET label. DV / audio-passthrough /
+ * denied-codec fields stay null deliberately — those are device-verified live (TrueHD
+ * passthrough green) and the assessment owns them.
  *
  * Memory model: 200 MB target + (4+2) x 16 MB parallel overhead = 296 MB
  * nominal, pinned to a 0 back buffer so nothing else erodes the headroom.
@@ -25,14 +27,12 @@ import com.nuvio.tv.core.player.MemoryBudget
  * 2 GB model — MemTotal 1,987,624 kB ≈ 1.9 GiB — so it reads the <2.3 GB
  * RAM rung (safe 250 / warning 325), NOT the <3.2 GB rung the preset was
  * first sized against. There the RAM tier's 100 MB target ceiling binds
- * (Spec 147 D4; the safe-limit clamp alone would give 150 MB): every read
- * of the stored 200 is 100 (196 MB total); [effectiveTargetMb]
- * previews that so the card advertises what apply leaves. On
- * ≥3.2 GB-class devices the values land unclamped at 200/296, inside the
+ * (Spec 147 D4; the safe-limit clamp alone would give 150 MB): [overlay]
+ * writes [effectiveTargetMb] = 100 there (196 MB total). On ≥3.2 GB-class devices the values land unclamped at 200/296, inside the
  * 350/450 tier.
  *
- * Spec 33 D2: first-launch setup reaches the same values as [overlay] on
- * top of DeviceSetupFormula; the Settings card keeps [plan] until D5.
+ * Spec 33 D2: the device setup reaches these values as [overlay] on top of
+ * DeviceSetupFormula.formula.
  */
 object ShieldPreset {
 
@@ -45,43 +45,27 @@ object ShieldPreset {
     val ESTIMATED_PARALLEL_OVERHEAD_MB: Int =
         MemoryBudget.parallelOverheadMb(PARALLEL_CONNECTIONS, PARALLEL_CHUNK_KB / 1024)
 
-    /** Bitrate of the measured reference REMUX the card's seconds figure quotes. */
+    /** Bitrate of the measured reference REMUX the welcome card's seconds figure quotes. */
     const val REFERENCE_REMUX_MBPS = 63
 
     /**
-     * Seconds of the reference REMUX that `mb` buffers — the card's
-     * "≈N s of 4K" suffix. 200 MB → ≈25 s; the 2 GB tier's 100 MB → ≈12 s.
+     * Seconds of the reference REMUX that `mb` buffers — the welcome card's
+     * buffer-row seconds figure. 200 MB → ≈25 s; the 2 GB tier's 100 MB → ≈12 s.
      */
     fun secondsOfReference4k(mb: Int): Int = mb * 8 / REFERENCE_REMUX_MBPS
 
     /**
-     * The target buffer the player gets after apply on a device whose
-     * RAM-tier safe limit is [safeLimitMb] and target ceiling [tierMaxMb]:
-     * the pinned 200 MB unless that limit cannot fit it above the parallel
-     * overhead (largest 25 MB step that fits, the SAME helper
-     * [MemoryBudget.maxSafeTargetMb] the applier's pre-commit re-check uses)
-     * or the tier's ceiling is lower, so the card advertises what apply leaves.
+     * The target [overlay] writes on a device whose RAM-tier safe limit is
+     * [safeLimitMb] and target ceiling [tierMaxMb]: the pinned 200 MB unless
+     * that limit cannot fit it above the parallel overhead (largest 25 MB step
+     * that fits, the SAME helper [MemoryBudget.maxSafeTargetMb] the applier's
+     * pre-commit re-check uses) or the tier's ceiling is lower.
      */
     fun effectiveTargetMb(safeLimitMb: Int, tierMaxMb: Int = MemoryBudget.tierMaxTargetMb): Int =
         minOf(
             TARGET_BUFFER_MB,
             MemoryBudget.maxSafeTargetMb(safeLimitMb, ESTIMATED_PARALLEL_OVERHEAD_MB, tierMaxMb)
         )
-
-    /** Estimated native footprint at [effectiveTargetMb]: target + parallel overhead. */
-    fun effectiveEstimatedNativeMb(safeLimitMb: Int, tierMaxMb: Int = MemoryBudget.tierMaxTargetMb): Int =
-        effectiveTargetMb(safeLimitMb, tierMaxMb) + ESTIMATED_PARALLEL_OVERHEAD_MB
-
-    /**
-     * Written count on a device whose RAM-tier safe limit is [safeLimitMb]:
-     * touchedCount + the profile trio, plus the applier's clamp step. Apply
-     * writes the plan's 200, then its re-check reads it back (capped at
-     * [tierMaxMb]) and clamps only when that read exceeds [effectiveTargetMb];
-     * on the 2 GB tier both are 100, so no clamp step (Spec 147 D4).
-     */
-    fun expectedWriteCount(safeLimitMb: Int, tierMaxMb: Int = MemoryBudget.tierMaxTargetMb): Int =
-        plan.touchedCount + 3 +
-            if (MemoryBudget.tierCappedTargetMb(TARGET_BUFFER_MB, tierMaxMb) > effectiveTargetMb(safeLimitMb, tierMaxMb)) 1 else 0
 
     val plan = AssessmentApplyPlan(
         nuvioPerformanceModeEnabled = true,
@@ -107,8 +91,8 @@ object ShieldPreset {
     )
 
     /**
-     * Stall-resistant trio, pinned. title/subtitle stay empty: the profile is
-     * consumed by the applier as buffer numbers only, never rendered.
+     * Stall-resistant trio, pinned. title/subtitle stay empty, never rendered:
+     * [overlay] reads the three buffer numbers and DeviceSetupFormula.setup the kind.
      */
     val profile = IntentProfileOption(
         kind = ProfileKind.STALL_RESISTANT,

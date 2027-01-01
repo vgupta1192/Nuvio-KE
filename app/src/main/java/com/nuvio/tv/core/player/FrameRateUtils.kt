@@ -229,6 +229,121 @@ object FrameRateUtils {
         return flooredModes.filter { resolutionDistanceSquared(it, targetWidth, targetHeight) == minDistance }
     }
 
+    /**
+     * The mode [matchFrameRateAndWait] picks for [frameRate] on a display showing [activeMode]:
+     * [candidateModes] it chose from, the [choice] (null: no candidates, or a single mode with
+     * resolution matching off) and, when resolution matching gave up its size family for a clean
+     * cadence, the quality that family offered ([widenedFrom]).
+     */
+    internal class ModePlan(
+        val candidateModes: List<Display.Mode>,
+        val choice: ModeChoice?,
+        val widenedFrom: ModeMatchQuality? = null
+    )
+
+    internal fun planDisplayMode(
+        activeMode: Display.Mode,
+        supportedModes: List<Display.Mode>,
+        frameRate: Float,
+        videoWidth: Int?,
+        videoHeight: Int?,
+        resolutionMatchingEnabled: Boolean
+    ): ModePlan {
+        val candidateModes = if (resolutionMatchingEnabled && hasValidVideoSize(videoWidth, videoHeight)) {
+            selectModesForVideoResolution(
+                modes = supportedModes,
+                videoWidth = videoWidth ?: activeMode.physicalWidth,
+                videoHeight = videoHeight ?: activeMode.physicalHeight
+            )
+        } else {
+            supportedModes.filter {
+                it.physicalWidth == activeMode.physicalWidth &&
+                    it.physicalHeight == activeMode.physicalHeight
+            }
+        }
+        if (candidateModes.isEmpty()) return ModePlan(candidateModes, null)
+        if (!resolutionMatchingEnabled && candidateModes.size <= 1) return ModePlan(candidateModes, null)
+
+        val choice = chooseBestModeForFrameRate(
+            activeMode = activeMode,
+            modes = candidateModes,
+            frameRate = frameRate
+        )
+
+        // Resolution matching narrows the candidates to the mode family
+        // nearest the video's own size. When that family cannot serve the
+        // content's cadence, honouring it costs judder for a benefit
+        // nobody asked for.
+        //
+        // Observed 21 Jul 2026 on an LG C9 (S905X5M): a 1920x1080 23.976
+        // title selected the 1080p family, whose only rates are
+        // 59.94 / 60 / 50. No exact or double match exists there, so the
+        // 2.5x branch matched 59.94 and the display sat in 2:3 pulldown -
+        // while 3840x2160 @ 23.976 (modeId 9) went unused one resolution
+        // away. Every rung behaved as written; nothing weighed the two
+        // kinds of match against each other.
+        //
+        // The rule: an exact or double frame-rate match beats a resolution
+        // match. A pulldown or fallback match does not. So resolution
+        // matching keeps working wherever it costs nothing - which is
+        // every 4K case - and stands down only where it would cost cadence.
+        if (resolutionMatchingEnabled && !choice.quality.isCleanCadence()) {
+            val wider = chooseBestModeForFrameRate(
+                activeMode = activeMode,
+                modes = supportedModes,
+                frameRate = frameRate
+            )
+            if (wider.quality.isCleanCadence()) return ModePlan(candidateModes, wider, widenedFrom = choice.quality)
+        }
+        return ModePlan(candidateModes, choice)
+    }
+
+    /**
+     * Main thread only. Whether [matchFrameRateAndWait] would ask for another mode, so a caller can
+     * leave playback and audio alone when nothing will change (upstream ysosrs d14c13cbc, A8 Y1-8).
+     * Null when the display cannot be read.
+     */
+    fun wouldSwitchDisplayMode(
+        activity: Activity,
+        frameRate: Float,
+        videoWidth: Int?,
+        videoHeight: Int?,
+        resolutionMatchingEnabled: Boolean
+    ): Boolean? {
+        if (frameRate < MIN_AFR_SWITCH_FPS) return false
+        return try {
+            val display = activity.window?.decorView?.display ?: return null
+            val activeMode = display.mode
+            val choice = planDisplayMode(
+                activeMode = activeMode,
+                supportedModes = display.supportedModes.toList(),
+                frameRate = frameRate,
+                videoWidth = videoWidth,
+                videoHeight = videoHeight,
+                resolutionMatchingEnabled = resolutionMatchingEnabled
+            ).choice
+            choice != null && choice.mode.modeId != activeMode.modeId
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not read the display to plan a mode switch", e)
+            null
+        }
+    }
+
+    /**
+     * Main thread only. The no-switch counterpart of [matchFrameRateAndWait] (Spec 164 S5, review 17c6d56b): records
+     * the session's original mode as a kept mode does there, which also cancels a previous player's pending exit
+     * restore (it would otherwise switch the display back under this film), and returns the mode shown. Null when the
+     * display cannot be read.
+     */
+    fun keepCurrentDisplayMode(activity: Activity): DisplayModeSwitchResult? {
+        val display = activity.window?.decorView?.display ?: return null
+        recordOriginalMode(display)
+        return DisplayModeSwitchResult(display.mode)
+    }
+
+    /** True 23.976 reads slightly under 23.988; anything from there up snaps to 24.000 and must stay there. */
+    fun prefers23976(rawFps: Float): Boolean = rawFps in 23.95f..23.988f
+
     suspend fun matchFrameRateAndWait(
         activity: Activity,
         frameRate: Float,
@@ -254,86 +369,42 @@ object FrameRateUtils {
             val display = window.decorView.display ?: return@withContext null
             val activeMode = display.mode
 
-            val sameSizeModes = display.supportedModes.filter {
-                it.physicalWidth == activeMode.physicalWidth &&
-                    it.physicalHeight == activeMode.physicalHeight
-            }
-            val candidateModes = if (resolutionMatchingEnabled && hasValidVideoSize(videoWidth, videoHeight)) {
-                selectModesForVideoResolution(
-                    modes = display.supportedModes.toList(),
-                    videoWidth = videoWidth ?: activeMode.physicalWidth,
-                    videoHeight = videoHeight ?: activeMode.physicalHeight
-                )
-            } else {
-                sameSizeModes
-            }
-            if (candidateModes.isEmpty()) {
-                Log.d(
-                    TAG,
-                    "No candidate display modes; leaving the display at " +
-                        "${activeMode.refreshRate}Hz for ${frameRate}fps"
-                )
-                return@withContext Pair<Display.Mode?, DisplayModeSwitchResult?>(
-                    null,
-                    DisplayModeSwitchResult(activeMode)
-                )
-            }
-            if (!resolutionMatchingEnabled && candidateModes.size <= 1) {
-                // Previously a silent return: the app did nothing and said nothing, which
-                // is why a display that can never frame-rate match took a user report to
-                // find.
-                Log.d(
-                    TAG,
-                    "Display offers a single mode at " +
-                        "${activeMode.physicalWidth}x${activeMode.physicalHeight} " +
-                        "(${activeMode.refreshRate}Hz): no app-side frame rate matching is " +
-                        "possible for ${frameRate}fps"
-                )
-                return@withContext Pair<Display.Mode?, DisplayModeSwitchResult?>(
-                    null,
-                    DisplayModeSwitchResult(activeMode)
-                )
-            }
-
-            var choice = chooseBestModeForFrameRate(
+            val plan = planDisplayMode(
                 activeMode = activeMode,
-                modes = candidateModes,
-                frameRate = frameRate
+                supportedModes = display.supportedModes.toList(),
+                frameRate = frameRate,
+                videoWidth = videoWidth,
+                videoHeight = videoHeight,
+                resolutionMatchingEnabled = resolutionMatchingEnabled
             )
-
-            // Resolution matching narrows the candidates to the mode family
-            // nearest the video's own size. When that family cannot serve the
-            // content's cadence, honouring it costs judder for a benefit
-            // nobody asked for.
-            //
-            // Observed 21 Jul 2026 on an LG C9 (S905X5M): a 1920x1080 23.976
-            // title selected the 1080p family, whose only rates are
-            // 59.94 / 60 / 50. No exact or double match exists there, so the
-            // 2.5x branch matched 59.94 and the display sat in 2:3 pulldown -
-            // while 3840x2160 @ 23.976 (modeId 9) went unused one resolution
-            // away. Every rung behaved as written; nothing weighed the two
-            // kinds of match against each other.
-            //
-            // The rule: an exact or double frame-rate match beats a resolution
-            // match. A pulldown or fallback match does not. So resolution
-            // matching keeps working wherever it costs nothing - which is
-            // every 4K case - and stands down only where it would cost cadence.
-            if (resolutionMatchingEnabled && !choice.quality.isCleanCadence()) {
-                val wider = chooseBestModeForFrameRate(
-                    activeMode = activeMode,
-                    modes = display.supportedModes.toList(),
-                    frameRate = frameRate
+            val candidateModes = plan.candidateModes
+            val choice = plan.choice
+            if (choice == null) {
+                // Previously a silent return for a single mode: the app did nothing and said
+                // nothing, which is why a display that can never frame-rate match took a user
+                // report to find.
+                Log.d(
+                    TAG,
+                    if (candidateModes.isEmpty()) {
+                        "No candidate display modes; leaving the display at " +
+                            "${activeMode.refreshRate}Hz for ${frameRate}fps"
+                    } else {
+                        "Display offers a single mode at " +
+                            "${activeMode.physicalWidth}x${activeMode.physicalHeight} " +
+                            "(${activeMode.refreshRate}Hz): no app-side frame rate matching is " +
+                            "possible for ${frameRate}fps"
+                    }
                 )
-                if (wider.quality.isCleanCadence()) {
-                    Log.d(
-                        TAG,
-                        "Resolution-matched modes offer only a ${choice.quality} match for " +
-                            "${frameRate}fps; widening to all display modes for a " +
-                            "${wider.quality} match at ${wider.mode.refreshRate}Hz " +
-                            "(${wider.mode.physicalWidth}x${wider.mode.physicalHeight})"
-                    )
-                    choice = wider
-                }
+                return@withContext SwitchPlan(immediate = DisplayModeSwitchResult(activeMode))
+            }
+            plan.widenedFrom?.let { narrowQuality ->
+                Log.d(
+                    TAG,
+                    "Resolution-matched modes offer only a $narrowQuality match for " +
+                        "${frameRate}fps; widening to all display modes for a " +
+                        "${choice.quality} match at ${choice.mode.refreshRate}Hz " +
+                        "(${choice.mode.physicalWidth}x${choice.mode.physicalHeight})"
+                )
             }
             val modeBest = choice.mode
             recordOriginalMode(display)
@@ -354,10 +425,7 @@ object FrameRateUtils {
                             "${candidateModes.size} candidate modes"
                     }
                 )
-                return@withContext Pair<Display.Mode?, DisplayModeSwitchResult?>(
-                    null,
-                    DisplayModeSwitchResult(activeMode)
-                )
+                return@withContext SwitchPlan(immediate = DisplayModeSwitchResult(activeMode))
             }
 
             Log.d(
@@ -369,13 +437,11 @@ object FrameRateUtils {
             val layoutParams = window.attributes
             layoutParams.preferredDisplayModeId = modeBest.modeId
             window.attributes = layoutParams
-            Pair(modeBest, null)
+            SwitchPlan(expected = modeBest, fromModeId = activeMode.modeId)
         } ?: return null
 
-        val immediateResult = switchPlan.second
-        if (immediateResult != null) return immediateResult
-
-        val expectedMode = switchPlan.first ?: return null
+        switchPlan.immediate?.let { return it }
+        val expectedMode = switchPlan.expected ?: return null
         var stablePolls = 0
         var lastMode: Display.Mode? = null
         val start = System.currentTimeMillis()
@@ -386,9 +452,13 @@ object FrameRateUtils {
             } ?: break
 
             lastMode = mode
-            val modeStable =
-                mode.modeId == expectedMode.modeId ||
-                    matchesTargetRefresh(mode.refreshRate, expectedMode.refreshRate)
+            val modeStable = switchReported(
+                reportedModeId = mode.modeId,
+                reportedHz = mode.refreshRate,
+                expectedModeId = expectedMode.modeId,
+                expectedHz = expectedMode.refreshRate,
+                fromModeId = switchPlan.fromModeId
+            )
             if (modeStable) {
                 stablePolls += 1
                 if (stablePolls >= SWITCH_REQUIRED_STABLE_POLLS) {
@@ -411,6 +481,28 @@ object FrameRateUtils {
         )
         return DisplayModeSwitchResult(fallbackMode)
     }
+
+    /** [matchFrameRateAndWait]'s Main-thread step: a result to return now, or the mode requested from [fromModeId]. */
+    private class SwitchPlan(
+        val immediate: DisplayModeSwitchResult? = null,
+        val expected: Display.Mode? = null,
+        val fromModeId: Int? = null
+    )
+
+    /**
+     * Android has reached the requested mode. A mode within tolerance counts only once the mode id has
+     * left the one active before the request ([fromModeId]): 59.94 and 60, or 23.976 and 24, are within
+     * tolerance of each other, so the old mode would read as "switched" at once and the caller would skip
+     * its settle hold (upstream ysosrs d14c13cbc, A8 Y1-3).
+     */
+    internal fun switchReported(
+        reportedModeId: Int,
+        reportedHz: Float,
+        expectedModeId: Int,
+        expectedHz: Float,
+        fromModeId: Int?
+    ): Boolean = reportedModeId == expectedModeId ||
+        (reportedModeId != fromModeId && matchesTargetRefresh(reportedHz, expectedHz))
 
     fun clearOriginalDisplayMode() {
         cancelPendingRestore()
@@ -553,6 +645,12 @@ object FrameRateUtils {
     fun snapToStandardRate(formatFrameRate: Float): Float {
         if (formatFrameRate <= 0f) return formatFrameRate
         return when {
+            // Frame durations rounded to whole milliseconds: 42 ms (23.810), 33 ms (30.303), 17 ms (58.824).
+            // Each could be either member of its pair; the 1000/1001 rate is by far the common one
+            // (upstream ysosrs d14c13cbc, A8 Y1-9).
+            formatFrameRate in 23.80f..23.82f -> NTSC_FILM_FPS
+            formatFrameRate in 30.29f..30.32f -> 30000f / 1001f
+            formatFrameRate in 58.81f..58.84f -> 60000f / 1001f
             formatFrameRate in 23.90f..23.988f -> NTSC_FILM_FPS
             formatFrameRate in 23.988f..24.1f -> CINEMA_24_FPS
             formatFrameRate in 24.9f..25.1f -> 25f

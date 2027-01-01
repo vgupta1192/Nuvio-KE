@@ -190,6 +190,11 @@ internal class AddonHostGuardInterceptor(
     private val guard: AddonHostGuard,
     /** False while the device has no network: failures then are the TV's, not the host's (red team 0da94ac6). */
     private val deviceOnline: () -> Boolean = { true },
+    /**
+     * The synthetic answer's reason phrase, which safeApiCall and MetaRepositoryImpl show as the error: resolved per
+     * call in the app language (Spec 192 D10); empty where nothing shows it (rating posters, tests).
+     */
+    private val skippedMessage: (rateLimited: Boolean) -> String = { "" },
 ) : Interceptor {
 
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -261,14 +266,12 @@ internal class AddonHostGuardInterceptor(
             .request(request)
             .protocol(Protocol.HTTP_1_1)
             .code(if (rateLimited) 429 else 503)
-            .message(if (rateLimited) SKIPPED_RATE_LIMITED else SKIPPED_BREAKER_OPEN)
+            .message(skippedMessage(rateLimited))
             .body("".toResponseBody(null))
             .build()
     }
 
     companion object {
         private const val CALL_TIMEOUT_SLACK_NS = 1_000_000_000L
-        const val SKIPPED_RATE_LIMITED = "Addon server asked to slow down; skipped for now"
-        const val SKIPPED_BREAKER_OPEN = "Addon server is failing; skipped for now"
     }
 }

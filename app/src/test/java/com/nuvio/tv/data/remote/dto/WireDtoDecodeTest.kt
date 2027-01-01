@@ -12,7 +12,7 @@ import org.junit.Test
 
 /**
  * Moshi retirement M2: decode/encode fixtures for the small-endpoint services
- * (introDb, seriesGraph, imdbTapframe, trailer, parentalGuide). The encodeDefaults
+ * (introDb, seriesGraph, trailer, parentalGuide). The encodeDefaults
  * pin lives in WireJsonParityTest. All use NetworkModule.provideWireJson — the
  * single wire-Json home.
  */

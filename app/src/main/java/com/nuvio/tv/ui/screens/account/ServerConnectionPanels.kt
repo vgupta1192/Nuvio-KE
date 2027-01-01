@@ -18,6 +18,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.ServerConfiguration
@@ -130,8 +131,11 @@ private fun ServerFlowPanels(
         }
         ServerFlow.OFFICIAL -> MarqueeConfirmPanel(
             eyebrow = stringResource(R.string.official_server_title),
-            body = listOfNotNull(stringResource(R.string.official_server_description), uiState.error)
-                .joinToString("\n\n"),
+            body = listOfNotNull(
+                stringResource(R.string.official_server_description),
+                stringResource(R.string.account_sign_out_erases),
+                uiState.error
+            ).joinToString("\n\n"),
             confirmLabel = stringResource(
                 if (uiState.isSwitching) R.string.custom_server_switching else R.string.official_server_action
             ),
@@ -186,6 +190,9 @@ private fun ServerAddressPanel(
     }
 }
 
+/** Wide enough that the panel, which does not scroll, keeps its buttons on screen in every language (Spec 202 D7). */
+private val TRUST_PANEL_WIDTH = 640.dp
+
 /** Review custom server: what was discovered, the trust warning, the error; Cancel focused, then I trust this server. */
 @Composable
 private fun ServerTrustPanel(
@@ -206,17 +213,23 @@ private fun ServerTrustPanel(
     MarqueeCentredPanel(
         onDismissRequest = onDismiss,
         veil = collections.panelVeil,
-        width = collections.importWidth,
+        width = TRUST_PANEL_WIDTH,
         initialFocus = cancelFocus
     ) {
         PanelEyebrow(text = stringResource(R.string.custom_server_review_title))
         Column(verticalArrangement = Arrangement.spacedBy(collections.panelGap)) {
-            PanelBodyText(stringResource(R.string.custom_server_review_description))
-            PanelDetail(label = stringResource(R.string.custom_server_verified_label), value = server.backendUrl)
-            PanelDetail(
-                label = stringResource(R.string.custom_server_key_label),
-                value = stringResource(R.string.custom_server_key_discovered)
+            PanelBodyText(
+                stringResource(R.string.custom_server_review_description) + "\n\n" +
+                    stringResource(R.string.account_sign_out_erases)
             )
+            PanelDetail(label = stringResource(R.string.custom_server_verified_label), value = server.backendUrl)
+            // Makes room for the error line: the panel does not scroll (Spec 202 D8).
+            if (error == null) {
+                PanelDetail(
+                    label = stringResource(R.string.custom_server_key_label),
+                    value = stringResource(R.string.custom_server_key_discovered)
+                )
+            }
             Column(modifier = Modifier.padding(horizontal = NuvioTheme.marquee.stream.dialogTextInset)) {
                 Text(
                     text = stringResource(R.string.custom_server_warning_title),

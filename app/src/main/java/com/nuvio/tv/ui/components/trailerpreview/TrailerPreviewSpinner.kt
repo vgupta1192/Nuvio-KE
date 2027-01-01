@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import kotlinx.coroutines.delay
@@ -164,8 +165,10 @@ private fun SpinnerDisc(
         val a = alpha() * fade
         if (a <= 0f) return@drawBehind
         val disc = SPINNER_DISC.toPx()
+        // The glyph's corner: bottom-end of the card, the left in RTL (Spec 192 D13, TP1).
+        val endInset = SPINNER_END.toPx() + disc / 2
         val center = Offset(
-            card.right - SPINNER_END.toPx() - disc / 2,
+            if (layoutDirection == LayoutDirection.Rtl) card.left + endInset else card.right - endInset,
             card.bottom - SPINNER_BOTTOM.toPx() - disc / 2
         ) - origin()
         drawCircle(DISC_FILL, radius = disc / 2, center = center, alpha = a)

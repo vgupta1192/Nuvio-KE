@@ -356,6 +356,8 @@ internal class HlsParameterSetInitDataSource(
 
     private var playlist: ByteArray? = null
     private var playlistReadPosition = 0
+    /** [playlist] is only the start of the body; the rest comes from [upstream]. */
+    private var restFromUpstream = false
 
     override fun addTransferListener(transferListener: TransferListener) {
         upstream.addTransferListener(transferListener)
@@ -364,12 +366,19 @@ internal class HlsParameterSetInitDataSource(
     override fun open(dataSpec: DataSpec): Long {
         playlist = null
         playlistReadPosition = 0
+        restFromUpstream = false
         val length = upstream.open(dataSpec)
         if (dataSpec.position != 0L || !isPlaylist(dataSpec.uri, upstream.responseHeaders)) return length
         // Spec 90 L3: a body a playlist never reaches (a segment mislabeled as one) streams through untouched.
         if (length != C.LENGTH_UNSET.toLong() && length > MAX_PLAYLIST_BYTES) return length
 
-        val body = readAll(upstream)
+        val body = readUpTo(upstream, MAX_PLAYLIST_BYTES)
+        // The same without a stated length: an endless one must not fill the heap (Spec 215 L6-10).
+        if (body.size > MAX_PLAYLIST_BYTES) {
+            playlist = body
+            restFromUpstream = true
+            return length
+        }
         val baseUri = (upstream.uri ?: dataSpec.uri).toString()
         val text = body.toString(Charsets.UTF_8)
         // Spec 90 L3 (red team m6): only an eligible playlist (finished, clear, no init of its own) pays
@@ -389,7 +398,7 @@ internal class HlsParameterSetInitDataSource(
         val data = playlist ?: return upstream.read(buffer, offset, length)
         if (length == 0) return 0
         val remaining = data.size - playlistReadPosition
-        if (remaining <= 0) return C.RESULT_END_OF_INPUT
+        if (remaining <= 0) return if (restFromUpstream) upstream.read(buffer, offset, length) else C.RESULT_END_OF_INPUT
         val count = minOf(length, remaining)
         data.copyInto(buffer, offset, playlistReadPosition, playlistReadPosition + count)
         playlistReadPosition += count
@@ -450,10 +459,11 @@ internal class HlsParameterSetInitDataSource(
             }
         }
 
-        fun readAll(source: DataSource): ByteArray {
+        /** [source]'s bytes to its end, or the first ones (over [limit]) of a longer body. */
+        fun readUpTo(source: DataSource, limit: Long): ByteArray {
             val out = ByteArrayOutputStream()
             val chunk = ByteArray(16 * 1024)
-            while (true) {
+            while (out.size() <= limit) {
                 val read = source.read(chunk, 0, chunk.size)
                 if (read == C.RESULT_END_OF_INPUT) break
                 out.write(chunk, 0, read)

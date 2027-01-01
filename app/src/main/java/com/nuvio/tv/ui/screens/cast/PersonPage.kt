@@ -74,6 +74,8 @@ internal interface PersonCopy {
     fun asRole(roles: String): String
     fun episodes(count: Int): String
     fun type(series: Boolean): String
+    /** A TMDB department's label ([tmdbDepartmentRes]); the name as sent when it has none. */
+    fun department(name: String): String
 }
 
 private const val SEPARATOR = " \u00B7 "
@@ -134,7 +136,7 @@ internal fun orderedDepartments(departments: List<PersonDepartment>, preferred: 
 internal fun personEyebrow(person: PersonDetail, copy: PersonCopy): String? {
     val department = person.knownFor?.trim()?.takeIf { it.isNotBlank() } ?: person.departments.firstOrNull()?.name
     val total = person.departments.sumOf { it.credits.size }
-    return listOfNotNull(department, total.takeIf { it > 0 }?.let(copy::credits))
+    return listOfNotNull(department?.let(copy::department), total.takeIf { it > 0 }?.let(copy::credits))
         .joinToString(SEPARATOR)
         .takeIf { it.isNotBlank() }
 }
@@ -174,7 +176,7 @@ internal fun personFacts(
     val born = tmdbDate(person.birthday)
     val died = tmdbDate(person.deathday)
     val departmentCounts = person.departments.takeIf { it.size > 1 }
-        ?.joinToString(", ", prefix = " (", postfix = ")") { "${it.name} ${it.credits.size}" }
+        ?.joinToString(", ", prefix = " (", postfix = ")") { "${copy.department(it.name)} ${it.credits.size}" }
         .orEmpty()
     return listOfNotNull(
         personEyebrow(person, copy)?.let { PersonFact(PersonFactKind.KNOWN_FOR, it + departmentCounts) },

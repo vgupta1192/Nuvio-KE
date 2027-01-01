@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -50,6 +51,7 @@ import com.nuvio.tv.ui.components.marquee.MarqueeSourceBadges
 import com.nuvio.tv.ui.components.marquee.rememberMarqueeLongPress
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 
 private const val DETAIL_MAX_LINES = 2
 private const val ADDON_TEXT_MAX_LINES = 4
@@ -67,9 +69,10 @@ private val FAILURE_MARK_GAP = 5.dp
  * [streamRowDetailText]; the side column holds the [marker] ("Last played", "Preferred", or the
  * player's "Playing" with a play icon, u6 stage 1) in the ambient [accent], the addon (for AIOStreams the
  * upstream that found the stream, Spec 42 D6), the size ([showSize], the "Size badges" setting), and
- * the languages + the stream kind ("EN · PM") with a bolt when the debrid file is cached. [useAddonFormatting]: the name and the addon's own
+ * the languages + the stream kind ("EN · PM"; any torrent row "P2P", Spec 165 D3) with a bolt when
+ * the debrid file is cached. [useAddonFormatting]: the name and the addon's own
  * description (line breaks kept, up to 4 lines); the side column keeps the marker and the
- * addon only (QU5-11).
+ * addon only (QU5-11), plus "P2P" on a torrent row (Spec 165 D4).
  * [overLimitMbps] / [overResolutionCap] (a stream the limits hide, listed in a hidden view, Spec 51
  * P6, Spec 58 D3): the side column ends on why, in amber behind a warning icon ("109 Mbps", "Over
  * 1080p", or both), in place of the languages line. [decode] (Spec 65 P8, D15): a stream this
@@ -132,7 +135,7 @@ internal fun StreamSourceRow(
     } else {
         null
     }
-    val kind = if (useAddonText) null else streamKindLabel(stream.streamData, hideNames)
+    val kind = if (useAddonText) null else streamRowKind(stream, hideNames)
     val languageLine = facts?.let { streamRowLanguageLine(streamRowLanguages(it.languages), kind) }
     val cached = !useAddonText && stream.streamData?.cached == true
     var focused by remember { mutableStateOf(false) }
@@ -185,7 +188,7 @@ internal fun StreamSourceRow(
                     Text(
                         // One line, as the mockup's nowrap name: "Torrentio\n4k DV" reads "Torrentio 4k DV".
                         text = name.oneLine(),
-                        style = styles.rowTitle,
+                        style = styles.rowTitle.forContent(),
                         color = NuvioPrimitives.white,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -195,7 +198,7 @@ internal fun StreamSourceRow(
                 if (detailText != null) {
                     Text(
                         text = detailText,
-                        style = if (useAddonText) styles.addonText else styles.caption,
+                        style = (if (useAddonText) styles.addonText else styles.caption).forContent(),
                         color = if (focused) marquee.onImage2 else marquee.onImage3,
                         maxLines = if (useAddonText) ADDON_TEXT_MAX_LINES else DETAIL_MAX_LINES,
                         overflow = TextOverflow.Ellipsis,
@@ -217,19 +220,31 @@ internal fun StreamSourceRow(
                 if (!hideNames) {
                     Text(
                         text = stream.streamData?.upstream ?: stream.addonName,
-                        style = styles.caption.copy(fontWeight = FontWeight.SemiBold),
+                        // End in the style, so forContent keeps it on the layout's end side.
+                        style = styles.caption.copy(fontWeight = FontWeight.SemiBold, textAlign = TextAlign.End).forContent(),
                         color = marquee.onImage2,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.End,
                         modifier = Modifier.widthIn(max = tokens.rowSideMaxWidth)
                     )
                 }
                 if (sizeLabel != null) {
                     Text(text = sizeLabel, style = styles.caption, color = marquee.onImage3, maxLines = 1)
                 }
+                val usenetPostedAt = stream.usenet?.postedAtMs?.takeIf { it > 0L }
                 if (overLimitMbps != null || overResolutionCap != null) {
                     OverLimitLabel(overLimitMbps, overResolutionCap)
+                } else if (usenetPostedAt != null) {
+                    // Spec 163 U6: a built-in Usenet row names its post age where an addon row has its languages.
+                    Text(
+                        text = usenetAgeLabel(usenetPostedAt),
+                        style = styles.sideLabel.copy(fontWeight = FontWeight.Medium, letterSpacing = 0.sp),
+                        color = marquee.onImage3,
+                        maxLines = 1
+                    )
+                } else if (useAddonText && stream.isTorrent()) {
+                    // Spec 165 D4: the addon's own text names no kind; a torrent row still says P2P.
+                    Text(text = P2P_KIND, style = styles.sideLabel, color = marquee.onImage2, maxLines = 1)
                 } else if (languageLine != null || cached) {
                     Row(
                         modifier = Modifier.widthIn(max = tokens.rowSideMaxWidth),
@@ -450,6 +465,23 @@ internal fun streamRowDetailText(
 /** Line breaks and the blank space around them read as one space (the mockup's nowrap / flow text). */
 private fun String.oneLine(): String = lines().map(String::trim).filter(String::isNotEmpty).joinToString(" ")
 
+/** Whole days since [postedAtMs] (epoch ms), never negative (a clock behind the indexer's). */
+internal fun usenetAgeDays(postedAtMs: Long, nowMs: Long): Long = ((nowMs - postedAtMs) / 86_400_000L).coerceAtLeast(0L)
+
+/** Usenet retention is about 17 years; a date past that is the indexer's error, kept on one line. */
+private const val MAX_AGE_DAYS = 99_999L
+
+/** "3 days old" (mockup U6), "Posted today" under a day. */
+@Composable
+private fun usenetAgeLabel(postedAtMs: Long): String {
+    val days = usenetAgeDays(postedAtMs, System.currentTimeMillis()).coerceAtMost(MAX_AGE_DAYS).toInt()
+    return if (days == 0) {
+        stringResource(R.string.stream_usenet_posted_today)
+    } else {
+        pluralStringResource(R.plurals.stream_usenet_days_old, days, days)
+    }
+}
+
 /** The side column's languages (P7): "EN · NL", "MULTI"; null when the release names none. */
 internal fun streamRowLanguages(languages: List<String>): String? =
     languages.takeIf { it.isNotEmpty() }?.joinToString(" $SIDE_SEPARATOR ")
@@ -467,9 +499,21 @@ internal fun streamRowLanguageLine(languages: String?, kind: String?): String? =
 internal fun streamKindLabel(data: AioStreamData?, hideNames: Boolean = false): String? = when (data?.type) {
     "debrid" -> if (hideNames) null else DEBRID_SHORT_NAMES[data.serviceId] ?: "DEBRID"
     "http" -> "WEB"
-    "p2p" -> "P2P"
+    "p2p" -> P2P_KIND
     else -> null
 }
+
+/**
+ * The row's kind (Spec 165 D3): the AIOStreams kind ([streamKindLabel]), else P2P for any other
+ * torrent row ([Stream.isTorrent]: it plays only with P2P streaming on), else null. One kind per row.
+ * A debrid row hidden by [hideNames] falls through to the torrent check: with an http url it shows no
+ * kind; without one it would go to TorrServer, so P2P is true for it.
+ */
+internal fun streamRowKind(stream: Stream, hideNames: Boolean = false): String? =
+    streamKindLabel(stream.streamData, hideNames) ?: P2P_KIND.takeIf { stream.isTorrent() }
+
+/** A kind word, not a name: untranslated, kept with Hide names on (Spec 97 X6). */
+private const val P2P_KIND = "P2P"
 
 private val DEBRID_SHORT_NAMES = mapOf(
     "premiumize" to "PM",

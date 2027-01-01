@@ -45,10 +45,11 @@ class SubtitleReleaseTest {
     fun `route codec carries the release fields`() {
         val subtitle = Subtitle(
             id = "1", url = "https://subs.example/1.srt", lang = "eng", addonName = "OpenSubtitles", addonLogo = null,
-            releaseName = "Tears.of.Steel.2012.UHD-FraMeSToR", releaseGroup = "FraMeSToR"
+            releaseName = "Tears.of.Steel.2012.UHD-FraMeSToR", releaseGroup = "FraMeSToR", label = "SDH · Netflix"
         )
         val decoded = decodeStreamSubtitlesArg(encodeStreamSubtitlesArg(listOf(subtitle)), "OpenSubtitles", null).single()
         assertEquals(subtitle.releaseName, decoded.releaseName)
         assertEquals(subtitle.releaseGroup, decoded.releaseGroup)
+        assertEquals(subtitle.label, decoded.label)
     }
 }

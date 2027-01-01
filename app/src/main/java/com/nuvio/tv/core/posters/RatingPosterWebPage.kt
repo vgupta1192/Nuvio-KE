@@ -2,8 +2,10 @@ package com.nuvio.tv.core.posters
 
 import android.content.Context
 import com.nuvio.tv.R
+import com.nuvio.tv.core.server.htmlLangDir
+import com.nuvio.tv.core.server.RTL_INPUT_CSS
 import com.nuvio.tv.core.server.jsEscaped
-import com.nuvio.tv.core.server.withAppLocale
+import com.nuvio.tv.core.util.withAppLocale
 
 /**
  * The phone page of [RatingPosterServer] (sandbox `s114-rating-posters` stages 3 and 7, the Spec 52 phone
@@ -20,13 +22,14 @@ object RatingPosterWebPage {
         fun text(id: Int): String = context.getString(id).jsEscaped()
         return """
 <!DOCTYPE html>
-<html>
+<html ${context.htmlLangDir()}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title></title>
 <style>
+${RTL_INPUT_CSS}
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
   [hidden] { display: none !important; }
   html, body { background: #000; color: #fff; min-height: 100%; }
@@ -73,7 +76,7 @@ object RatingPosterWebPage {
       <h1 id="rejectedTitle" class="c"></h1>
       <p id="rejectedBody" class="sub c"></p>
     </div>
-    <textarea id="address" class="fld" rows="5" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="$MAX_INPUT_LENGTH"></textarea>
+    <textarea id="address" dir="ltr" class="fld" rows="5" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="$MAX_INPUT_LENGTH"></textarea>
     <p id="hint" class="hint"></p>
     <div class="actions">
       <div id="conn" class="conn"><i></i><span data-t="connected"></span></div>

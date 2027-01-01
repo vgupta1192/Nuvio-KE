@@ -66,7 +66,7 @@ class UpdateControllerTest {
     private val updatesDir by lazy { File(tmp.root, UPDATES_DIR) }
     private val installed = mutableListOf<File>()
     @Volatile private var install: (File) -> Boolean = { file -> installed += file; true }
-    @Volatile private var archiveIdentity: ApkIdentity? = ApkIdentity("com.nuvio.tv.ke", 1392)
+    @Volatile private var archiveIdentity: ApkIdentity? = ApkIdentity("com.nuvio.tv.ke", 1392, SIGNERS)
 
     /** The asset URL is https (the offer's rule); this client sends every request to the mock server. */
     private val toServer = OkHttpClient.Builder()
@@ -84,7 +84,7 @@ class UpdateControllerTest {
         panelShown: Boolean = true
     ) = UpdateController(
         api, over, UpdateFeed(supported, "Arshad-Kamal", "Nuvio-KE", installedCode, listOf("armeabi-v7a")), scope, now::get,
-        ApkDownloader(toServer, updatesDir, "com.nuvio.tv.ke") { archiveIdentity },
+        ApkDownloader(toServer, updatesDir, "com.nuvio.tv.ke", { SIGNERS }) { archiveIdentity },
         { file -> install(file) }
     ).also { it.setPanelShown(panelShown) }
 
@@ -367,7 +367,7 @@ class UpdateControllerTest {
     fun `a file that does not match its digest, or is another build, fails and drops the known release`() =
         runBlocking<Unit> {
             for (digestMatches in listOf(false, true)) {
-                archiveIdentity = if (digestMatches) ApkIdentity("com.nuvio.tv.ke", 1391) else ApkIdentity("com.nuvio.tv.ke", 1392)
+                archiveIdentity = if (digestMatches) ApkIdentity("com.nuvio.tv.ke", 1391, SIGNERS) else ApkIdentity("com.nuvio.tv.ke", 1392, SIGNERS)
                 downloadable(sha256 = if (digestMatches) apkSha256 else "cd".repeat(32))
                 serveApk()
                 val controller = controller()

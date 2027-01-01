@@ -29,6 +29,11 @@ class LoggingDataSource(
         }
     }
     override fun close() = upstream.close()
+
+    // A9 Y1-6: interface delegation covers abstract members only, so the Java default
+    // (an empty map) answered every caller. Media3's progressive loads read these headers
+    // for the extractor's Content-Type hint and for ICY metadata.
+    override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
 }
 
 @OptIn(UnstableApi::class)

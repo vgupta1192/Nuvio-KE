@@ -2,24 +2,36 @@ package com.nuvio.tv.core.server
 
 import android.content.Context
 import com.nuvio.tv.R
+import com.nuvio.tv.core.util.withAppLocale
+import com.nuvio.tv.data.local.MyPhotoGroup
 import com.nuvio.tv.data.local.MyPhotoKind
+import kotlin.io.encoding.Base64
 
 /**
- * The phone page of [PhotoUploadServer] (sandbox u44 stage 4): pick Avatar or Background, choose a
- * photo, crop it (drag, pinch, slider) straight into a D6-size canvas (no full-size copy: iOS
+ * The phone page of [PhotoUploadServer] (sandbox u44 stage 4): pick Avatar or Background (a session of
+ * one kind, the poster maker's, asks nothing: Spec 212 H2, its own words), choose a
+ * photo, crop it (drag, pinch, slider) straight into a canvas of the kind's size (no full-size copy: iOS
  * canvas memory), send it as a JPEG. Inline only (the server's CSP allows nothing else). Every
  * text is an app string in the app's language, set through textContent from one escaped JS
  * object, so no text (and never a file name or a server answer) is parsed as HTML.
  */
 object PhotoUploadWebPage {
-    fun html(appContext: Context): String {
+    fun html(appContext: Context, kinds: Set<MyPhotoKind>): String {
         val context = appContext.withAppLocale()
         fun text(id: Int): String = context.getString(id).jsEscaped()
-        val avatar = MyPhotoKind.Avatar
-        val background = MyPhotoKind.Background
+        val first = kinds.first()
+        // Inside the page, as it may load nothing. assets/brand/ke/ke-icon-1024.png at four times its size on the page.
+        val icon = Base64.encode(context.resources.openRawResource(R.raw.ke_icon_page).use { it.readBytes() })
+        val poster = first.group == MyPhotoGroup.Poster
+        val choice = if (kinds.size < 2) "" else kinds.joinToString("", """<div class="seg">""", "</div>") {
+            """<button type="button"${if (it == first) " class=\"sel\"" else ""} data-kind="${it.prefix}" data-t="${it.prefix}"></button>"""
+        }
+        val sizes = kinds.joinToString(",\n") {
+            "  '${it.prefix}': { w: ${it.width}, h: ${it.height}, round: ${it == MyPhotoKind.Avatar}, crop: '${text(cropTitle(it))}' }"
+        }
         return """
 <!DOCTYPE html>
-<html>
+<html ${context.htmlLangDir()}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -31,7 +43,8 @@ object PhotoUploadWebPage {
   html, body { background: #000; color: #fff; min-height: 100%; }
   body { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
   .pg { max-width: 480px; min-height: 100vh; min-height: 100dvh; margin: 0 auto; padding: 20px 18px 24px; display: flex; flex-direction: column; gap: 14px; }
-  .brand { font-size: 15px; line-height: 20px; font-weight: 700; color: #fff; }
+  .brand { display: flex; align-items: center; gap: 10px; font-size: 15px; line-height: 20px; font-weight: 700; color: #fff; }
+  .brand img { width: 25px; height: 25px; border-radius: 7px; }
   section { flex: 1; display: flex; flex-direction: column; gap: 14px; }
   h1 { font-size: 26px; line-height: 32px; font-weight: 700; letter-spacing: -0.3px; }
   .sub { font-size: 13px; line-height: 18px; color: rgba(255,255,255,.5); text-align: center; }
@@ -60,13 +73,10 @@ object PhotoUploadWebPage {
 </head>
 <body>
 <main class="pg">
-  <div class="brand" data-t="app"></div>
+  <div class="brand"><img src="data:image/webp;base64,$icon" alt=""><span data-t="app"></span></div>
   <section id="pick">
     <h1 data-t="title"></h1>
-    <div class="seg">
-      <button type="button" class="sel" data-kind="${avatar.prefix}" data-t="avatar"></button>
-      <button type="button" data-kind="${background.prefix}" data-t="background"></button>
-    </div>
+    $choice
     <label class="drop">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg>
       <b data-t="choose"></b>
@@ -97,30 +107,27 @@ object PhotoUploadWebPage {
 'use strict';
 const T = {
   app: '${text(R.string.app_name)}',
-  title: '${text(R.string.web_photo_title)}',
+  title: '${text(if (poster) R.string.web_poster_photo_title else R.string.web_photo_title)}',
   avatar: '${text(R.string.profile_editor_tab_avatar)}',
   background: '${text(R.string.profile_editor_tab_background)}',
   choose: '${text(R.string.web_photo_choose)}',
   chooseSub: '${text(R.string.web_photo_choose_sub)}',
   connected: '${text(R.string.web_photo_connected)}',
-  cropAvatar: '${text(R.string.web_photo_crop_avatar)}',
-  cropBackground: '${text(R.string.web_photo_crop_background)}',
   hint: '${text(R.string.web_photo_crop_hint)}',
   send: '${text(R.string.web_photo_send)}',
   sending: '${text(R.string.web_photo_sending)}',
   chooseAnother: '${text(R.string.web_photo_choose_another)}',
   sentTitle: '${text(R.string.web_photo_sent_title)}',
-  sentBody: '${text(R.string.web_photo_sent_body)}',
-  addAnother: '${text(R.string.web_photo_add_another)}',
+  sentBody: '${text(if (poster) R.string.web_poster_photo_sent_body else R.string.web_photo_sent_body)}',
+  addAnother: '${text(if (poster) R.string.web_poster_photo_another else R.string.web_photo_add_another)}',
   cantOpen: '${text(R.string.web_photo_error_open)}',
   expired: '${text(R.string.web_photo_error_expired)}',
-  full: '${text(R.string.profile_my_photos_full)}',
+  full: '${text(if (poster) R.string.web_photo_error_send else R.string.profile_my_photos_full)}',
   busy: '${text(R.string.web_photo_error_busy)}',
   failed: '${text(R.string.web_photo_error_send)}'
 };
 const SIZES = {
-  '${avatar.prefix}': { w: ${avatar.width}, h: ${avatar.height}, round: true },
-  '${background.prefix}': { w: ${background.width}, h: ${background.height}, round: false }
+$sizes
 };
 const MAX_BYTES = ${PhotoUploadServer.MAX_PHOTO_BYTES};
 const MIN_ZOOM = 1, MAX_ZOOM = 4, SEND_TIMEOUT_MS = 30000;
@@ -131,7 +138,7 @@ const canvas = byId('canvas'), ctx = canvas.getContext('2d'), zoomInput = byId('
 document.title = T.title;
 document.querySelectorAll('[data-t]').forEach((el) => { el.textContent = T[el.dataset.t]; });
 
-let kind = '${avatar.prefix}';
+let kind = '${first.prefix}';
 // The chosen photo and its placement in output pixels: (cx, cy) is the photo's centre in the
 // output frame, zoom 1 = the smallest scale that covers the frame.
 let img = null, imgUrl = null, zoom = 1, cx = 0, cy = 0;
@@ -162,16 +169,18 @@ function setZoom(next) {
 
 function layout() {
   const s = size(), width = canvas.clientWidth || canvas.parentElement.clientWidth;
-  const margin = Math.round(width * 0.06), fw = width - 2 * margin, fh = fw * s.h / s.w;
+  const margin = Math.round(width * 0.06), room = width - 2 * margin;
+  // An upright frame leaves the buttons on the screen, and shows what lies beside it.
+  const fh = s.h > s.w ? width * 0.7 : room * s.h / s.w, fw = fh * s.w / s.h;
   const height = Math.round(fh + 2 * margin), dpr = window.devicePixelRatio || 1;
   canvas.style.height = height + 'px';
   canvas.width = Math.round(width * dpr);
   canvas.height = Math.round(height * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  view = { fx: margin, fy: margin, fw: fw, fh: fh, d: fw / s.w, width: width, height: height };
+  view = { fx: (width - fw) / 2, fy: margin, fw: fw, fh: fh, d: fw / s.w, width: width, height: height };
 }
 
-// The crop frame: a circle for an avatar (how it shows on the TV), else the 16:9 rectangle.
+// The crop frame: a circle for an avatar (how it shows on the TV), else the kind's rectangle.
 function framePath(v) {
   if (size().round) ctx.arc(v.fx + v.fw / 2, v.fy + v.fh / 2, v.fw / 2, 0, Math.PI * 2);
   else ctx.rect(v.fx, v.fy, v.fw, v.fh);
@@ -223,7 +232,7 @@ byId('file').addEventListener('change', async (event) => {
   const s = size();
   cx = s.w / 2; cy = s.h / 2;
   zoomInput.value = '100';
-  byId('cropTitle').textContent = s.round ? T.cropAvatar : T.cropBackground;
+  byId('cropTitle').textContent = s.crop;
   show('crop');
   layout();
   draw();
@@ -308,5 +317,11 @@ byId('again').addEventListener('click', backToPick);
 </body>
 </html>
 """.trimIndent()
+    }
+
+    private fun cropTitle(kind: MyPhotoKind): Int = when (kind) {
+        MyPhotoKind.Avatar -> R.string.web_photo_crop_avatar
+        MyPhotoKind.Background -> R.string.web_photo_crop_background
+        MyPhotoKind.Poster, MyPhotoKind.Landscape -> R.string.web_poster_photo_crop
     }
 }

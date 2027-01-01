@@ -18,11 +18,14 @@ import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -150,11 +153,11 @@ class MetaRepositoryStaleWhileRevalidateTest {
     fun `a stale entry from an addon since removed is dropped, not refreshed`() = runTest {
         val api = mockk<AddonApi>()
         coEvery { api.getMeta(any()) } returns metaResponse("v1")
-        val installed = MutableStateFlow(listOf(addon()))
-        val (repository, clock) = newRepository(api, installed)
+        var addons = listOf(addon())
+        val (repository, clock) = newRepository(api, listUnseenByWatcher { addons })
 
         repository.getMetaFromAllAddons("series", contentId).last()
-        installed.value = listOf(addon(id = "other", url = "https://other.example"))
+        addons = listOf(addon(id = "other", url = "https://other.example"))
         clock[0] = start + pastFresh
         repository.getMetaFromAllAddons("series", contentId).last()
 
@@ -167,8 +170,8 @@ class MetaRepositoryStaleWhileRevalidateTest {
         val calls = AtomicInteger()
         val api = mockk<AddonApi>()
         coEvery { api.getMeta(any()) } coAnswers { metaResponse("v${calls.incrementAndGet()}") }
-        val installed = MutableStateFlow(listOf(addon()))
-        val (repository, clock) = newRepository(api, installed)
+        var addons = listOf(addon())
+        val (repository, clock) = newRepository(api, listUnseenByWatcher { addons })
 
         repository.getMetaFromPrimaryAddon("series", contentId).last()
         clock[0] = start + pastFresh
@@ -183,7 +186,7 @@ class MetaRepositoryStaleWhileRevalidateTest {
         coVerify(exactly = 2) { api.getMeta(any()) }
 
         // Another addon becomes primary: the next stale read drops the entry instead.
-        installed.value = listOf(addon(id = "other", url = "https://other.example"), addon())
+        addons = listOf(addon(id = "other", url = "https://other.example"), addon())
         clock[0] = start + 2 * pastFresh
         repository.getMetaFromPrimaryAddon("series", contentId).last()
         clock[0] = start
@@ -278,6 +281,64 @@ class MetaRepositoryStaleWhileRevalidateTest {
 
         assertEquals(null, repository.getCachedMeta("series", contentId))
     }
+
+    // Spec 217 L15-08: the lookup caches answer for one addon list.
+
+    @Test
+    fun `another addon list drops the lookup caches, an unchanged or loading one keeps them`() = runTest {
+        val api = mockk<AddonApi>()
+        coEvery { api.getMeta(any()) } coAnswers { metaResponse(if ("other" in firstArg<String>()) "other" else "first") }
+        val installed = MutableStateFlow(listOf(addon()))
+        val (repository, _) = newRepository(api, installed)
+        // The list watcher runs in the repository's IO scope: let it take the first list.
+        awaitUntil("both readers subscribed") { installed.subscriptionCount.value > 0 }
+        repository.getMetaFromAllAddons("series", contentId).last()
+
+        // A pause after each value, so the watcher sees it (a StateFlow skips values replaced at once).
+        for (list in listOf(emptyList(), listOf(addon().copy(version = "1.0.1")))) {
+            installed.value = list
+            Thread.sleep(100)
+            assertEquals("first", repository.getCachedMeta("series", contentId)?.name)
+        }
+
+        installed.value = listOf(addon(id = "other", url = "https://other.example"), addon())
+        awaitCachedName(repository, null)
+        val result = repository.getMetaFromAllAddons("series", contentId).last()
+        assertEquals("other", (result as NetworkResult.Success).data.name)
+    }
+
+    @Test
+    fun `a lookup still running for the old addon list is not served to the new one`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val api = mockk<AddonApi>()
+        coEvery { api.getMeta(any()) } coAnswers {
+            val url = firstArg<String>()
+            if ("other" in url || "tt0000009" in url) return@coAnswers metaResponse("other")
+            gate.await()
+            metaResponse("first")
+        }
+        val installed = MutableStateFlow(listOf(addon()))
+        val (repository, _) = newRepository(api, installed)
+        awaitUntil("the list watcher subscribed") { installed.subscriptionCount.value > 0 }
+        repository.getMetaFromAllAddons("series", "tt0000009").last()
+        val old = async { repository.getMetaFromAllAddons("series", contentId).last() }
+        runCurrent()
+        coVerify(exactly = 1, timeout = VERIFY_TIMEOUT_MS) { api.getMeta(match { contentId in it }) }
+
+        installed.value = listOf(addon(id = "other", url = "https://other.example"))
+        awaitCachedName(repository, null, "tt0000009") // the new list was seen
+        assertEquals("other", (repository.getMetaFromAllAddons("series", contentId).last() as NetworkResult.Success).data.name)
+        gate.complete(Unit)
+        old.await()
+        assertEquals("other", repository.getCachedMeta("series", contentId)?.name)
+    }
+
+    /**
+     * The addon list as each read finds it, one value per collector, so the repository's list watcher never sees it
+     * change. These tests are about the stale entry's own check; the watcher drops the whole cache, and when it came
+     * first the stale read became an ordinary fetch, whose entry then stayed (seen under load, Spec 211).
+     */
+    private fun listUnseenByWatcher(list: () -> List<Addon>): Flow<List<Addon>> = flow { emit(list()) }
 
     /** Polls [condition] in real time: refreshes run in the repository's own IO scope. */
     private inline fun awaitUntil(what: String, condition: () -> Boolean) {

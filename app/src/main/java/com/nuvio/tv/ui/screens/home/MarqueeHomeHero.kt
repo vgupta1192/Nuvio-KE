@@ -37,10 +37,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.tv.material3.Text
+import com.nuvio.tv.ui.artwork.BackdropArt
 import com.nuvio.tv.ui.components.TrailerPlayer
 import com.nuvio.tv.ui.components.marquee.BACKDROP_FOCAL
 import com.nuvio.tv.ui.components.marquee.MarqueeBackdropImage
 import com.nuvio.tv.ui.components.marquee.MarqueeCreditLine
+import com.nuvio.tv.ui.components.marquee.MarqueeEyebrow
 import com.nuvio.tv.ui.components.marquee.MarqueeLogoTitle
 import com.nuvio.tv.ui.components.marquee.MarqueeMetaRow
 import com.nuvio.tv.ui.components.marquee.MarqueeProgress
@@ -49,7 +51,9 @@ import com.nuvio.tv.ui.components.marquee.marqueeStaggered
 import com.nuvio.tv.ui.components.marquee.hasCredit
 import com.nuvio.tv.ui.components.marquee.rememberMarqueeEnter
 import com.nuvio.tv.ui.components.marquee.titleTypeEyebrow
+import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.localizedGenreLabel
 
 private const val TRAILER_CROSSFADE_MS = 480
@@ -70,10 +74,12 @@ internal data class HeroMediaState(
  * Full-bleed backdrop of the settled item, crossfading on change, with the hero media fading in
  * over it once its first frame renders, under `media.scrimLeft` + `media.scrimBottom`. The top
  * bar owns `media.scrimTop` on Home; pushed screens pass [drawTopScrim] for their top line.
+ * [pickedUrl]: the title's picked backdrop, drawn over [backdrop]'s own (Spec 211).
  */
 @Composable
 internal fun MarqueeBackdrop(
-    backdropUrl: String?,
+    backdrop: BackdropArt?,
+    pickedUrl: String?,
     media: () -> HeroMediaState,
     drawTopScrim: Boolean,
     onMediaEnded: () -> Unit
@@ -88,13 +94,14 @@ internal fun MarqueeBackdrop(
         label = "heroMediaAlpha"
     )
     // Seeds this hero on return; the Detail hand-off is written at click time (P32).
-    LaunchedEffect(backdropUrl) {
-        if (!backdropUrl.isNullOrBlank()) HeroBackdropState.lastDisplayedUrl = backdropUrl
+    LaunchedEffect(backdrop) {
+        if (backdrop != null) HeroBackdropState.lastDisplayed = backdrop
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
         MarqueeBackdropImage(
-            url = backdropUrl,
+            url = backdrop?.url,
+            pickedUrl = pickedUrl,
             focal = BACKDROP_FOCAL,
             modifier = Modifier.fillMaxSize(),
             alpha = { 1f - mediaAlpha }
@@ -141,7 +148,7 @@ internal data class MarqueeHeroContent(
  * [Constraints.maxHeight] the description and credit are dropped (top never above y 80).
  * [titleStyle]: Search/Discover's results hero passes `stateTitle`. Search's compact hero (Spec 38
  * Q4 B) also passes its own [gap], [width], [descriptionWidth] and [eyebrowContext] (joined after the
- * eyebrow: the catalog it came from).
+ * eyebrow: the catalog it came from). [pickedLogo]: the title's picked logo, drawn over its own (Spec 211 D23).
  */
 @Composable
 internal fun MarqueeHeroBlock(
@@ -153,7 +160,8 @@ internal fun MarqueeHeroBlock(
     gap: Dp = NuvioTheme.marquee.home.heroGap,
     width: Dp = NuvioTheme.marquee.home.heroWidth,
     descriptionWidth: Dp = NuvioTheme.marquee.home.heroDescriptionWidth,
-    eyebrowContext: String? = null
+    eyebrowContext: String? = null,
+    pickedLogo: String? = null
 ) {
     val home = NuvioTheme.marquee.home
     val preview = content.preview
@@ -173,23 +181,19 @@ internal fun MarqueeHeroBlock(
     Layout(
         modifier = modifier.width(width),
         content = {
-            Text(
-                text = eyebrow.orEmpty().uppercase(),
-                style = NuvioTheme.textStyles.eyebrow,
-                color = accent(),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.staggered(0)
-            )
+            // Reads the accent at draw (Spec 181 P104): its tween no longer recomposes this block.
+            MarqueeEyebrow(text = eyebrow.orEmpty(), accent = accent, modifier = Modifier.staggered(0))
             MarqueeLogoTitle(
                 title = preview.title,
                 logo = preview.logo,
                 logoHeight = home.heroLogoMaxHeight,
                 logoMaxWidth = home.heroLogoMaxWidth,
                 textStyle = titleStyle,
-                modifier = Modifier.staggered(1)
+                modifier = Modifier.staggered(1),
+                pickedLogo = pickedLogo
             )
             HeroMetaRow(preview = preview, showImdbRatings = showImdbRatings, modifier = Modifier.staggered(2))
+            val premiereLine = preview.premiereLine?.takeIf { it.isNotBlank() }
             val pickReason = preview.pickReason?.takeIf { it.isNotBlank() }
             if (progress != null || progressLabel != null) {
                 MarqueeProgress(
@@ -199,6 +203,8 @@ internal fun MarqueeHeroBlock(
                     width = home.heroProgressWidth,
                     modifier = Modifier.staggered(3)
                 )
+            } else if (premiereLine != null) {
+                PremiereLine(text = premiereLine, modifier = Modifier.staggered(3))
             } else if (pickReason != null) {
                 PickReasonLine(watched = pickReason, accent = accent, modifier = Modifier.staggered(3))
             }
@@ -207,7 +213,7 @@ internal fun MarqueeHeroBlock(
                     if (description != null) {
                         Text(
                             text = description,
-                            style = NuvioTheme.textStyles.bodyHome,
+                            style = NuvioTheme.textStyles.bodyHome.forContent(),
                             color = NuvioTheme.marquee.onImageBody,
                             maxLines = if (showCredit) 1 else 2,
                             overflow = TextOverflow.Ellipsis
@@ -272,6 +278,29 @@ private fun PickReasonLine(watched: String, accent: () -> Color, modifier: Modif
 
 /** The reason line's dot (sandbox s100-scout-lite `.s100why .d`, 6 dp). */
 private val PICK_REASON_DOT = 6.dp
+
+/**
+ * Spec 175 D8: Continue Watching premiere dot line in the hero progress slot
+ * ("Premieres Fri 18 Dec · 21:00" / "Premieres today · 21:00").
+ */
+@Composable
+private fun PremiereLine(text: String, modifier: Modifier) {
+    val marquee = NuvioTheme.marquee
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(marquee.metaGap)
+    ) {
+        Box(modifier = Modifier.size(PICK_REASON_DOT).drawBehind { drawCircle(NuvioPrimitives.violet300) })
+        Text(
+            text = text,
+            style = NuvioTheme.textStyles.metadata,
+            color = NuvioPrimitives.violetOnTint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
 
 /** One line: episode label, year, age rating, genres, runtime, IMDb, separated by 3 dp dots. */
 @Composable

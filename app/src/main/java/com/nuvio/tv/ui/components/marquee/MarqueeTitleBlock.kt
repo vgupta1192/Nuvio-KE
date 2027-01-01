@@ -16,6 +16,7 @@ import androidx.tv.material3.Text
 import com.nuvio.tv.R
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.formatRuntimeMinutes
 import com.nuvio.tv.ui.util.localizeEpisodeTitle
 import com.nuvio.tv.ui.util.localizedContentType
@@ -33,7 +34,7 @@ private const val EYEBROW_SEPARATOR = " \u00b7 "
  * logo or title, the episode name, the meta line (year, runtime, two genres, IMDb; [imdb] is
  * already formatted, null hides it; [tmdb] stands in under its own mark without one), then
  * [footer]: the plot on Stream, the hand-off status
- * while a source loads.
+ * while a source loads. [pickedLogo] is the viewer's pick (Spec 224), drawn instead of [logo].
  */
 @Composable
 internal fun MarqueeTitleBlock(
@@ -51,6 +52,7 @@ internal fun MarqueeTitleBlock(
     imdb: String? = null,
     tmdb: String? = null,
     eyebrowStatus: String? = null,
+    pickedLogo: String? = null,
     footer: @Composable ColumnScope.() -> Unit = {}
 ) {
     val marquee = NuvioTheme.marquee
@@ -79,12 +81,13 @@ internal fun MarqueeTitleBlock(
             logo = logo,
             logoHeight = home.heroLogoMaxHeight,
             logoMaxWidth = home.heroLogoMaxWidth,
-            textStyle = NuvioTheme.textStyles.heroTitle
+            textStyle = NuvioTheme.textStyles.heroTitle,
+            pickedLogo = pickedLogo
         )
         if (episodeTitle != null) {
             Text(
                 text = episodeTitle,
-                style = NuvioTheme.textStyles.episodeName,
+                style = NuvioTheme.textStyles.episodeName.forContent(),
                 color = NuvioPrimitives.white,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis

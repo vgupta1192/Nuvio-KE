@@ -85,7 +85,7 @@ class WatchedArtworkHydrator @Inject constructor(
     init {
         // Each run's own merges re-emit; that next run plans nothing new and ends at once.
         scope.launch {
-            // distinct: the store also re-emits on its cursor and watermark writes.
+            // distinct: the store also re-emits on its cursor and unsent-list writes.
             watchedItemsPreferences.allItems
                 .distinctUntilChanged()
                 .debounce(WATCHED_ARTWORK_SETTLE_MS)

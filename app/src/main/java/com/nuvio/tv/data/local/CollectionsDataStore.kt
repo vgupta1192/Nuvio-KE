@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.nuvio.tv.R
 import com.nuvio.tv.core.profile.ProfileManager
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.domain.model.AddonCatalogCollectionSource
 import com.nuvio.tv.domain.model.Collection
 import com.nuvio.tv.domain.model.CollectionFolder
@@ -56,7 +57,7 @@ class CollectionsDataStore @Inject constructor(
         factory.get(profileId, FEATURE)
 
     private val collectionsKey = stringPreferencesKey("collections_json")
-    private fun string(resId: Int, vararg args: Any): String = appContext.getString(resId, *args)
+    private fun string(resId: Int, vararg args: Any): String = appContext.appLanguageContext().getString(resId, *args)
 
     val collections: Flow<List<Collection>> =
         profileManager.activeProfileId.flatMapLatest { pid ->
@@ -79,7 +80,7 @@ class CollectionsDataStore @Inject constructor(
         }
     }
 
-    /** Upsert: a repeated add of the same id replaces it in place (L4-24/86). */
+    /** Replaces the collection with this id in place, or appends it: a new one, or one a sync removed meanwhile (L11-02). */
     suspend fun addCollection(collection: Collection) {
         upsertCollections(listOf(collection))
     }
@@ -115,14 +116,6 @@ class CollectionsDataStore @Inject constructor(
             if (moved) current.toMutableList().apply { add(target, removeAt(index)) } else null
         }
         return moved
-    }
-
-    // Always writes, even an empty list ("[]") or an unknown id (re-encoded list).
-    suspend fun updateCollection(collection: Collection) {
-        editCollections(removeKeyWhenEmpty = false) { current ->
-            // parseCollections de-duplicates by id, so at most one entry matches.
-            current.map { if (it.id == collection.id) collection else it }
-        }
     }
 
     suspend fun removeCollection(collectionId: String) {
@@ -172,54 +165,54 @@ class CollectionsDataStore @Inject constructor(
     }
 
     fun validateCollectionsJson(json: String): ValidationResult {
-        if (json.isBlank()) return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_empty_input))
+        if (json.isBlank()) return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_empty_input))
         val parsed = runCatching { localStoreJson.parseToJsonElement(json).jsonArray }
             .getOrElse { e ->
-                return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_json_parse, e.message.orEmpty()))
+                return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_json_parse, e.message.orEmpty()))
             }
-        if (parsed.isEmpty()) return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_empty_array))
+        if (parsed.isEmpty()) return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_empty_array))
 
         var folderCount = 0
         val validShapes = setOf("POSTER", "LANDSCAPE", "SQUARE", "poster", "wide", "square")
 
         for ((i, element) in parsed.withIndex()) {
             val item = element as? JsonObject
-                ?: return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_json_parse, "item ${i + 1} is not an object"))
+                ?: return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_json_parse, string(com.nuvio.tv.R.string.collections_import_error_item_not_object, i + 1)))
             val id = item.stringField("id")
-            if (id.isNullOrBlank()) return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_missing_id, i + 1))
+            if (id.isNullOrBlank()) return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_missing_id, i + 1))
             val title = item.stringField("title")
-                ?: return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_missing_title, id))
+                ?: return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_missing_title, id))
             val folders = item["folders"] as? JsonArray
-                ?: return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_folders_array, title))
+                ?: return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_folders_array, title))
 
             for ((j, f) in folders.withIndex()) {
                 val folder = f as? JsonObject
-                    ?: return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_folder_invalid, title, j + 1))
+                    ?: return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_folder_invalid, title, j + 1))
                 val folderId = folder.stringField("id")
-                if (folderId.isNullOrBlank()) return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_folder_missing_id, title, j + 1))
+                if (folderId.isNullOrBlank()) return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_folder_missing_id, title, j + 1))
                 val folderTitle = folder.stringField("title")
-                    ?: return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_folder_missing_title, title, folderId))
+                    ?: return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_folder_missing_title, title, folderId))
                 val sources = (folder["sources"] as? JsonArray) ?: (folder["catalogSources"] as? JsonArray)
-                    ?: return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_sources_array, title, folderTitle))
+                    ?: return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_sources_array, title, folderTitle))
                 val shape = folder.stringField("tileShape")
                 if (shape != null && shape !in validShapes) {
-                    return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_invalid_tile_shape, title, folderTitle, shape))
+                    return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_invalid_tile_shape, title, folderTitle, shape))
                 }
                 for ((k, s) in sources.withIndex()) {
                     val source = s as? JsonObject
-                        ?: return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_source_invalid, title, folderTitle, k + 1))
+                        ?: return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_source_invalid, title, folderTitle, k + 1))
                     val provider = source.stringField("provider")?.lowercase()
                     val isAddonSource = provider == null || provider == "addon"
                     val isTmdbSource = provider == "tmdb"
                     val isTraktSource = provider == "trakt"
                     if (isAddonSource && (source.stringField("addonId") == null || source.stringField("type") == null || source.stringField("catalogId") == null)) {
-                        return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_source_required_fields, title, folderTitle, k + 1))
+                        return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_source_required_fields, title, folderTitle, k + 1))
                     }
                     if (isTmdbSource && source.stringField("tmdbSourceType") == null) {
-                        return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_missing_tmdb_type, title, folderTitle, k + 1))
+                        return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_missing_tmdb_type, title, folderTitle, k + 1))
                     }
                     if (isTraktSource && source.numberField("traktListId") == null) {
-                        return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_missing_trakt_list_id, title, folderTitle, k + 1))
+                        return ValidationResult(false, string(com.nuvio.tv.R.string.collections_import_error_missing_trakt_list_id, title, folderTitle, k + 1))
                     }
                 }
                 folderCount++

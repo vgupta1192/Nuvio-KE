@@ -1,5 +1,9 @@
 package com.nuvio.tv.ui.util
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.runtime.withFrameNanos
 
@@ -23,4 +27,18 @@ suspend fun FocusRequester.requestFocusAfterFrames(frames: Int = 2): Boolean {
         }
     }
     return false
+}
+
+/**
+ * The `focusRestorer(fallback)` target of a lazy list, computed by [target] inside a
+ * `derivedStateOf` (Spec 181 P101). [target] reads scroll state (`layoutInfo.visibleItemsInfo`,
+ * the remembered row or item); read straight in composition, every scroll frame recomposed the
+ * list. Here the caller recomposes only when the resolved requester changes, and the restorer
+ * still gets the same requester it would have computed in composition (focusRestorer's
+ * lambda overload runs its lambda at once in Compose UI 1.12.1, so it cannot defer the read).
+ */
+@Composable
+fun rememberFocusRestorerTarget(target: () -> FocusRequester): FocusRequester {
+    val latestTarget = rememberUpdatedState(target)
+    return remember { derivedStateOf { latestTarget.value() } }.value
 }

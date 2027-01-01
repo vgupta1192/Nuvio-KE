@@ -27,7 +27,7 @@ private const val MIN_POSITIVE_SEEDS = 3
 /**
  * A title the profile watched or rated that steers the picks: [weight] > 0 asks TMDB for more like it (and
  * names the reason), < 0 pushes its recommendations down. [rated]: the weight is the profile's own rating;
- * [tmdbId]: the TMDB id that rating stored (D6), so the build asks no lookup for it.
+ * [tmdbId]: the TMDB id that rating stored (D6) or the tracker gave (Spec 139), so the build asks no lookup for it.
  */
 data class ScoutSeed(
     val contentId: String,
@@ -44,17 +44,24 @@ data class ScoutSeed(
  * left before a fifth, is a mild minus. Newer counts more. A detail rating ([ratings], Spec 100 D3) replaces
  * what the history says for its title (Love > rewatched > Like > finished; Not for me the strongest minus),
  * matched by exact id only ([ScoutRatingEntry.keys], D6), and a rated title with no history seeds too, at full
- * weight. At most [SCOUT_MAX_POSITIVE_SEEDS] positive, heaviest first, then at most [SCOUT_MAX_NEGATIVE_SEEDS]
- * negative, Not for me first.
+ * weight. A title on the tracker's Dropped list ([dropped], Spec 139 C1) is [SCOUT_STOPPED] unless rated, history or
+ * not, matched the same way. At most [SCOUT_MAX_POSITIVE_SEEDS] positive, heaviest first, then at most
+ * [SCOUT_MAX_NEGATIVE_SEEDS] negative, Not for me first.
  */
 fun scoutSeeds(
     watched: List<WatchedItem>,
     progress: List<WatchProgress>,
     now: Long,
-    ratings: List<ScoutRatingEntry> = emptyList()
+    ratings: List<ScoutRatingEntry> = emptyList(),
+    dropped: List<ScoutDropped> = emptyList()
 ): List<ScoutSeed> {
     val rated = ratings.filter { it.contentId.isNotBlank() }
-    fun ratingOf(contentId: String, type: String) = rated.ratingFor(scoutContentKeys(contentId, type.isTv()))
+    val ratingIndex = scoutKeyIndex(rated) { it.keys }
+    val droppedIndex = scoutKeyIndex(dropped.filter { it.contentId.isNotBlank() }) { it.keys }
+    fun ratingOf(contentId: String, type: String) =
+        scoutContentKeys(contentId, type.isTv()).firstNotNullOfOrNull(ratingIndex::get)
+    fun droppedOf(contentId: String, type: String) =
+        scoutContentKeys(contentId, type.isTv()).firstNotNullOfOrNull(droppedIndex::get)
     // A seed names the reason ("Because you watched X"): its name is the newest non-blank one among the
     // title's rows, and a title with none cannot seed. Untitled rows still count as evidence.
     val progressById = progress.filter { it.contentId.isNotBlank() }.groupBy { it.contentId }
@@ -64,15 +71,18 @@ fun scoutSeeds(
         .mapNotNull { (id, items) ->
             val newest = items.maxBy { it.watchedAt }
             val rating = ratingOf(id, newest.contentType)
+            // A rating says more than the list: a rated Dropped title takes its rating.
+            val drop = if (rating == null) droppedOf(id, newest.contentType) else null
             val name = items.filter { it.title.isNotBlank() }.maxByOrNull { it.watchedAt }?.title
                 ?: progressById[id].orEmpty().filter { it.name.isNotBlank() }.maxByOrNull { it.lastWatched }?.name
                 ?: rating?.name?.takeIf { it.isNotBlank() }
+                ?: drop?.name?.takeIf { it.isNotBlank() }
                 ?: return@mapNotNull null
             if (rating != null) matched += rating
-            HistoryTitle(newest, items, name, rating)
+            HistoryTitle(newest, items, name, rating, drop)
         }
         .sortedByDescending { it.newest.watchedAt }
-        .mapIndexed { index, (newest, items, name, rating) ->
+        .mapIndexed { index, (newest, items, name, rating, drop) ->
             val tv = newest.contentType.isTv()
             val episodes = items.filter { it.episode != null }.distinctBy { it.season to it.episode }.size
             val rows = progressById[newest.contentId].orEmpty()
@@ -82,15 +92,14 @@ fun scoutSeeds(
             val lastTouched = maxOf(newest.watchedAt, lastPlayed ?: 0L)
             val weight = when {
                 rating != null -> rating.rating.weight
+                drop != null -> SCOUT_STOPPED
                 again -> SCOUT_REWATCHED
                 tv && episodes in 1..STOPPED_EPISODES && now - lastTouched > STOPPED_AFTER_MS -> SCOUT_STOPPED
                 else -> SCOUT_FINISHED
             }
-            // A stored TMDB id is the rating's, resolved for the rating's type, so the seed takes that type with it.
-            ScoutSeed(
-                newest.contentId, rating?.takeIf { it.tmdbId != null }?.tv ?: tv, name, weight * DECAY.pow(index),
-                rated = rating != null, tmdbId = rating?.tmdbId
-            )
+            ScoutSeed(newest.contentId, tv, name, weight * DECAY.pow(index), rated = rating != null)
+                .withStoredId(rating?.tv, rating?.tmdbId)
+                .withStoredId(drop?.tv, drop?.tmdbId)
         }
     val known = history.mapTo(HashSet()) { it.contentId }
     // Rated without a finished episode or film: the rating alone, newest first; untitled cannot seed.
@@ -102,32 +111,64 @@ fun scoutSeeds(
         .mapNotNull { (id, rows) ->
             val newest = rows.maxBy { it.lastWatched }
             if (ratingOf(id, newest.contentType) != null) return@mapNotNull null
-            val name = rows.filter { it.name.isNotBlank() }.maxByOrNull { it.lastWatched }?.name ?: return@mapNotNull null
-            Triple(newest, rows, name)
+            val drop = droppedOf(id, newest.contentType)
+            val name = rows.filter { it.name.isNotBlank() }.maxByOrNull { it.lastWatched }?.name
+                ?: drop?.name?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            Started(newest, rows, name, drop)
         }
-        .sortedByDescending { (row, _, _) -> row.lastWatched }
-    val (quit, started) = startedOnly.partition { (row, rows, _) -> row.isQuit(rows, now) }
-    val stopped = quit.map { (row, _, name) -> ScoutSeed(row.contentId, row.contentType.isTv(), name, SCOUT_STOPPED) }
+        .sortedByDescending { it.newest.lastWatched }
+    val (quit, started) = startedOnly.partition { it.drop != null || it.newest.isQuit(it.rows, now) }
+    val stopped = quit.map { (row, _, name, drop) ->
+        ScoutSeed(row.contentId, row.contentType.isTv(), name, SCOUT_STOPPED).withStoredId(drop?.tv, drop?.tmdbId)
+    }
+    // Dropped with no history or progress here (a film given up elsewhere): the list alone, newest first. Its keys
+    // meet no watched or started id (those took it above) and no rating (a rating says more).
+    val seenKeys = HashSet<String>()
+    watched.forEach { seenKeys += scoutContentKeys(it.contentId, it.contentType.isTv()) }
+    progress.forEach { seenKeys += scoutContentKeys(it.contentId, it.contentType.isTv()) }
+    val droppedOnly = dropped.filter { it.contentId.isNotBlank() && it.name.isNotBlank() }
+        .filter { drop -> drop.keys.none { it in seenKeys || it in ratingIndex } }
+        .sortedByDescending { it.at }
+        .map { ScoutSeed(it.contentId, it.tv, it.name, SCOUT_STOPPED, tmdbId = it.tmdbId) }
     val watching = started
-        .mapIndexed { index, (row, _, name) ->
+        .mapIndexed { index, (row, _, name, _) ->
             ScoutSeed(row.contentId, row.contentType.isTv(), name, SCOUT_WATCHING * DECAY.pow(index))
         }
 
     val signals = history + ratedOnly
     val positive = signals.filter { it.weight > 0 }.sortedByDescending { it.weight }.take(SCOUT_MAX_POSITIVE_SEEDS)
     val fill = if (positive.size < MIN_POSITIVE_SEEDS) watching.take(SCOUT_MAX_POSITIVE_SEEDS - positive.size) else emptyList()
-    // Not for me first (strongest first), then the history's own minuses and the quits in their S1 order.
+    // Not for me first (strongest first), then the history's own minuses and the quits in their S1 order, then
+    // titles only the tracker's Dropped list knows.
     val notForMe = signals.filter { it.weight < 0 && it.rated }.sortedBy { it.weight }
-    val negative = (notForMe + history.filter { it.weight < 0 && !it.rated } + stopped).take(SCOUT_MAX_NEGATIVE_SEEDS)
+    val negative = (notForMe + history.filter { it.weight < 0 && !it.rated } + stopped + droppedOnly)
+        .take(SCOUT_MAX_NEGATIVE_SEEDS)
     return positive + fill + negative
 }
+
+/**
+ * This seed with a TMDB id a rating or the tracker stored ([tmdbId] for [tv]): the id is resolved for that type, so
+ * the seed takes the type with it and the build asks no lookup. Unchanged with no id, or when one is already set.
+ */
+private fun ScoutSeed.withStoredId(tv: Boolean?, tmdbId: Int?): ScoutSeed =
+    if (this.tmdbId != null || tv == null || tmdbId == null) this else copy(tv = tv, tmdbId = tmdbId)
 
 /** One watched title's rows before weighting. */
 private data class HistoryTitle(
     val newest: WatchedItem,
     val items: List<WatchedItem>,
     val name: String,
-    val rating: ScoutRatingEntry?
+    val rating: ScoutRatingEntry?,
+    val drop: ScoutDropped?
+)
+
+/** One started-only title's rows before weighting. */
+private data class Started(
+    val newest: WatchProgress,
+    val rows: List<WatchProgress>,
+    val name: String,
+    val drop: ScoutDropped?
 )
 
 /** Left and not touched for two weeks: a show after at most two episodes, a film before a fifth of it. */

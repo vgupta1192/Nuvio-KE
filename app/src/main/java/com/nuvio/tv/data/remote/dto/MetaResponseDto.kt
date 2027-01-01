@@ -94,7 +94,8 @@ data class VideoDto(
     @SerialName("overview") val overview: String? = null,
     @SerialName("description") val description: String? = null,
     @SerialName("runtime") val runtime: String? = null,
-    @SerialName("rating") val rating: String? = null,
+    // Number or string per episode (Cinemeta, AIOMetadata's IMDb source; Spec 210). Raw, read by the mapper.
+    @SerialName("rating") val rating: JsonElement? = null,
     @SerialName("available") val available: Boolean? = null
 )
 

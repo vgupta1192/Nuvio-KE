@@ -46,6 +46,19 @@ class TitleTagCacheTest {
     }
 
     @Test
+    fun `preload reads the file in the background, with no reader asking`() = runTest {
+        val file = File(folder.root, "tags.json")
+        cache(file).apply { ensureLoaded(); putTags(TitleKind.MOVIE, 603, sample); flush() }
+        val fresh = cache(file)
+        fresh.preload()
+        assertEquals("returns at once", false, fresh.isLoaded)
+        // backgroundScope work runs on runCurrent, not advanceUntilIdle.
+        testScheduler.runCurrent()
+        assertTrue("loaded", fresh.isLoaded)
+        assertTrue("tags read back", fresh.read(movie) is CachedTags.Tags)
+    }
+
+    @Test
     fun `movie and tv with the same id are different titles`() = runTest {
         val cache = cache().apply { ensureLoaded() }
         cache.putTags(TitleKind.MOVIE, 603, sample)
@@ -127,6 +140,27 @@ class TitleTagCacheTest {
         testScheduler.runCurrent()
         assertTrue(file.exists())
         assertTrue(cache(file).apply { ensureLoaded() }.read(movie) is CachedTags.Tags)
+    }
+
+    @Test
+    fun `leaving the app writes a pending snapshot before its delay`() = runTest {
+        // Spec 180 S3: the delay is long; UI hidden must not wait it out.
+        val file = File(folder.root, "tags.json")
+        val cache = TitleTagCache(file, { now }, backgroundScope, StandardTestDispatcher(testScheduler), writeDelayMs = 60_000)
+        cache.ensureLoaded()
+        cache.onAppHidden()
+        testScheduler.runCurrent()
+        assertTrue("nothing pending, nothing written", !file.exists())
+        cache.putTags(TitleKind.MOVIE, 603, sample)
+        cache.onAppHidden()
+        testScheduler.runCurrent()
+        assertTrue(file.exists())
+        assertTrue(cache(file).apply { ensureLoaded() }.read(movie) is CachedTags.Tags)
+        // A put after the early write still gets its own delayed write.
+        cache.putTags(TitleKind.MOVIE, 604, sample)
+        testScheduler.advanceTimeBy(60_001)
+        testScheduler.runCurrent()
+        assertTrue(cache(file).apply { ensureLoaded() }.read(TitleRef(TitleKind.MOVIE, "tmdb:604")) is CachedTags.Tags)
     }
 
     @Test

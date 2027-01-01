@@ -1,7 +1,9 @@
 package com.nuvio.tv.livetv.source
 
 import com.nuvio.tv.core.di.UNTRUSTED_JSON_MAX_DEPTH
+import com.nuvio.tv.livetv.data.AddressHash
 import com.nuvio.tv.livetv.data.ChannelIdentity
+import com.nuvio.tv.livetv.data.addressFreeKey
 import com.nuvio.tv.livetv.model.Channel
 import com.nuvio.tv.livetv.model.LiveStream
 import com.nuvio.tv.livetv.parse.M3uParser
@@ -12,7 +14,6 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.BufferedReader
-import java.security.MessageDigest
 import java.util.Locale
 
 /** A pack stream's monitor state (Spec 60 D22: the states the pack keeps). */
@@ -60,11 +61,9 @@ object ChannelPack {
     const val STREAMS_URL = BASE_URL + "pool/streams.tsv"
     const val SUMMARY_URL = BASE_URL + "monitor/pack.json"
 
-    internal const val FORMAT_CHANGED = "Channel pack format changed"
+    internal val FORMAT_CHANGED = SourceReason.PACK_FORMAT_CHANGED.key
 
     private const val SUMMARY_VERSION = 1
-    private const val SCAN_KEY_BYTES = 8
-    private const val HEX = "0123456789abcdef"
     private val HEADER_NAMES = mapOf("referer" to "Referer", "user-agent" to "User-Agent", "origin" to "Origin")
     private val YOUTUBE_HOSTS = listOf("youtube.com", "youtu.be")
 
@@ -100,6 +99,7 @@ object ChannelPack {
     fun readStreams(reader: BufferedReader, state: Map<String, PackState>): List<PackChannel> {
         val columns = Columns(reader.readLine(), "name", "url", "country", "category", "headers", "channel")
         val byKey = LinkedHashMap<String, Building>()
+        val hash = AddressHash()
         reader.forEachLine { line ->
             val cells = columns.cells(line) ?: return@forEachLine
             val url = cells[columns["url"]]
@@ -107,7 +107,7 @@ object ChannelPack {
             val name = cell(cells[columns["name"]]) ?: return@forEachLine
             val country = country(cell(cells[columns["country"]]))
             val channel = cell(cells[columns["channel"]])
-            val key = channelKey(channel, name, country) ?: return@forEachLine
+            val key = channelKey(channel, name, country, hash) ?: return@forEachLine
             val building = byKey.getOrPut(key) {
                 Building(
                     PackChannel(
@@ -135,14 +135,16 @@ object ChannelPack {
 
     /**
      * What Live TV lists of the pack (D1, S3a): each channel with its [visibleStreams], channels
-     * with none left out until a scan from this TV proves one.
+     * with none left out until a scan from this TV proves one. The stored pack may have been read by
+     * 1.4.0 or older, so its keys are converted here too.
      */
-    fun listing(pack: List<PackChannel>, results: Map<String, PackScanResult> = emptyMap()): List<Channel> =
-        pack.mapNotNull { ch ->
+    fun listing(pack: List<PackChannel>, results: Map<String, PackScanResult> = emptyMap()): List<Channel> {
+        val hash = AddressHash()
+        return pack.mapNotNull { ch ->
             val visible = visibleStreams(ch, results)
             if (visible.isEmpty()) return@mapNotNull null
             Channel(
-                key = ch.key,
+                key = addressFreeKey(ch.key, hash),
                 sourceId = SOURCE_ID,
                 name = ch.name,
                 tvgId = ch.tvgId,
@@ -151,6 +153,7 @@ object ChannelPack {
                 streams = visible.map { LiveStream(it.url, it.headers.orEmpty()) }
             )
         }
+    }
 
     /**
      * The one rule for what Live TV lists of [channel] (D1, S3a): a stream this TV scanned counts
@@ -161,16 +164,7 @@ object ChannelPack {
         channel.streams.filter { results[scanKey(it.url)]?.ok ?: (it.state == PackState.ALIVE) }
 
     /** A stream's key in the scan store: the first 16 hex digits of its URL's SHA-256. */
-    fun scanKey(url: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
-        val key = CharArray(SCAN_KEY_BYTES * 2)
-        for (i in 0..<SCAN_KEY_BYTES) {
-            val byte = digest[i].toInt() and 0xff
-            key[2 * i] = HEX[byte ushr 4]
-            key[2 * i + 1] = HEX[byte and 0x0f]
-        }
-        return String(key)
-    }
+    fun scanKey(url: String): String = AddressHash().of(url)
 
     /** `monitor/pack.json` (D9: version 1, channels, countries, bytes); null when it is anything else. */
     fun readSummary(text: String): PackSummary? {
@@ -188,10 +182,10 @@ object ChannelPack {
      * provider id; feeds stay apart, as the approved figures count them), else name + country.
      * Null when neither gives one (a name of symbols only).
      */
-    internal fun channelKey(channel: String?, name: String, country: String?): String? {
-        if (channel != null) return "$SOURCE_ID#ch:${channel.lowercase(Locale.ROOT)}"
+    internal fun channelKey(channel: String?, name: String, country: String?, hash: AddressHash = AddressHash()): String? {
+        if (channel != null) return addressFreeKey("$SOURCE_ID#ch:${channel.lowercase(Locale.ROOT)}", hash)
         val normalized = ChannelIdentity.normalizeName(name).ifEmpty { return null }
-        return "$SOURCE_ID#nc:$normalized|${country.orEmpty()}"
+        return addressFreeKey("$SOURCE_ID#nc:$normalized|${country.orEmpty()}", hash)
     }
 
     /** An iptv-org channel id (`Name.cc` with an optional `@feed`), not a provider id (`plex:...`). */

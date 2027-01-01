@@ -6,6 +6,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import com.nuvio.tv.BuildConfig
+import com.nuvio.tv.core.logging.forLog
 import com.nuvio.tv.core.sync.SyncClientIdentity
 import com.nuvio.tv.domain.model.AuthState
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -66,6 +67,9 @@ class DeviceSessionRegistration @Inject constructor(
 
     internal suspend fun registerIfAuthenticated(force: Boolean = false): Boolean {
         if (authManager.authState.value !is AuthState.FullAccount) return false
+        // No live session: the call would go out anonymously and fail; the live FullAccount that follows re-runs the
+        // forced registration from the collector (Spec 162 S6 F2).
+        if (!authManager.hasLiveSession()) return false
 
         return registrationMutex.withLock {
             if (authManager.authState.value !is AuthState.FullAccount) {
@@ -90,7 +94,7 @@ class DeviceSessionRegistration @Inject constructor(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
-                Log.w(TAG, "Device session registration failed", error)
+                Log.w(TAG, "Device session registration failed", error.forLog())
                 false
             }
         }

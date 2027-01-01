@@ -150,7 +150,7 @@ fun FolderDetailScreen(
                 onRetryTab = viewModel::retrySource,
                 onAddTmdbKey = onAddTmdbKey,
                 onBack = onBack,
-                onPrefetch = viewModel::preloadAdjacentItem,
+                onPrefetch = viewModel::onItemFocused,
                 onLongPress = { item, addonBaseUrl -> viewModel.posterOptions.show(item, addonBaseUrl) },
                 onNavigateToDetail = onNavigateToDetail,
                 posterOptionsHost = posterOptionsHost
@@ -229,6 +229,9 @@ private fun FolderTabsContent(
     val landscapeSetting = uiState.layoutPrefs?.modernLandscapePostersEnabled == true
     val isItemWatched = rememberFolderWatched(uiState.movieWatchedStatus)
 
+    // The All tab's row carries its first source's address: there each title names its own addon.
+    val addonOf = { meta: MetaPreview, rowAddon: String -> if (tab.isAllTab) meta.sourceAddonBaseUrl.orEmpty() else rowAddon }
+
     val listState = rememberLazyListState()
     val tabRequesters = remember(uiState.tabs.size) { List(uiState.tabs.size) { FocusRequester() } }
     val selectedTabRequester = tabRequesters[tabIndex]
@@ -244,10 +247,10 @@ private fun FolderTabsContent(
         isItemWatched = isItemWatched,
         onLoadMore = { onLoadMore(tabIndex) },
         onPrefetch = onPrefetch,
-        onLongPress = onLongPress,
+        onLongPress = { meta, addonBaseUrl -> onLongPress(meta, addonOf(meta, addonBaseUrl)) },
         onOpenDetail = { meta, addonBaseUrl ->
             HeroBackdropState.updateForTitle(meta.id, meta.apiType, meta.backdropUrl)
-            onNavigateToDetail(meta.id, meta.apiType, addonBaseUrl)
+            onNavigateToDetail(meta.id, meta.apiType, addonOf(meta, addonBaseUrl))
         }
     )
     // A tab that settles without cards on the first open: its tab takes focus (no card will).
@@ -295,9 +298,10 @@ private fun FolderTabsContent(
                 eyebrow = listOfNotNull(tab.label, folderTabTypeSuffix(tab)).joinToString(FACT_SEPARATOR),
                 title = stringResource(R.string.folder_detail_tab_error_title, tab.label),
                 body = tab.error?.takeIf { it.isNotBlank() } ?: stringResource(R.string.folder_detail_load_error_message),
-                // Retry leaves with the message: focus goes back to the (already selected) tab.
+                // Retry leaves with the message: focus goes back to the (already selected) tab and stays there.
                 onRetry = {
                     runCatching { selectedTabRequester.requestFocus() }
+                    band.cancelInitialFocus()
                     onRetryTab(tabIndex)
                 },
                 // The tabs select on focus: a focused Retry would pull focus off them.
@@ -341,8 +345,11 @@ private fun FolderTabsContent(
                             selectedIndex = tabIndex,
                             showTypeSuffix = uiState.catalogTypeSuffixEnabled,
                             tabRequesters = tabRequesters,
-                            onSelect = onSelectTab,
-                            onTabFocused = band::cancelInitialFocus,
+                            onSelect = { index ->
+                                // A real move, not the row's default focus: card 1 no longer takes focus.
+                                if (index != tabIndex) band.cancelInitialFocus()
+                                onSelectTab(index)
+                            },
                             modifier = Modifier.onFocusChanged { tabRowHasFocus = it.hasFocus }
                         )
                     }
@@ -369,7 +376,6 @@ private fun FolderTabRow(
     showTypeSuffix: Boolean,
     tabRequesters: List<FocusRequester>,
     onSelect: (Int) -> Unit,
-    onTabFocused: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val marquee = NuvioTheme.marquee
@@ -393,12 +399,7 @@ private fun FolderTabRow(
                     onClick = { onSelect(index) },
                     modifier = Modifier
                         .focusRequester(tabRequesters[index])
-                        .onFocusChanged {
-                            if (it.isFocused) {
-                                onTabFocused()
-                                onSelect(index)
-                            }
-                        }
+                        .onFocusChanged { if (it.isFocused) onSelect(index) }
                 )
             }
         }

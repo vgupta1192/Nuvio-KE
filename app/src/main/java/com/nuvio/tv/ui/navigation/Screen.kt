@@ -180,6 +180,7 @@ sealed class Screen(val route: String) {
         fun createRoute(add: Boolean, scan: Boolean = false): String = "live_tv_sources?add=$add&scan=$scan"
     }
     data object Library : Screen("library")
+    data object Calendar : Screen("calendar")
     data object Settings : Screen("settings") {
         /**
          * SavedStateHandle key of a one-shot deep entry (Spec 33 D5, SettingsEntry name): set on

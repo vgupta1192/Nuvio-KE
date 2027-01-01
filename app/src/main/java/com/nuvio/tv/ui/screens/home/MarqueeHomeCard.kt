@@ -9,10 +9,13 @@ package com.nuvio.tv.ui.screens.home
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -49,11 +52,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
+import coil3.imageLoader
 import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import coil3.request.transformations
 import coil3.size.Scale
+import com.nuvio.tv.core.artwork.ArtworkPickFailureMemory
+import com.nuvio.tv.core.artwork.ArtworkPickFallback
+import com.nuvio.tv.core.artwork.ArtworkPicks
+import com.nuvio.tv.core.artwork.artworkPickFailures
 import com.nuvio.tv.core.posters.PosterContentIds
 import com.nuvio.tv.core.posters.PosterContentType
 import com.nuvio.tv.core.posters.RatingPosterFailureMemory
@@ -67,6 +75,8 @@ import com.nuvio.tv.domain.model.ContinueWatchingItem
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.domain.model.isPlaceholder
+import com.nuvio.tv.ui.artwork.LocalArtworkPicks
+import com.nuvio.tv.ui.artwork.NoArtworkPicks
 import com.nuvio.tv.ui.components.MonochromePosterPlaceholder
 import com.nuvio.tv.ui.components.WatchedMarker
 import com.nuvio.tv.ui.components.brokenImageUrls
@@ -78,9 +88,11 @@ import com.nuvio.tv.ui.components.marquee.MarqueeCardChip
 import com.nuvio.tv.ui.components.marquee.MarqueeCardProgress
 import com.nuvio.tv.ui.components.marquee.MarqueeCardProgressBar
 import com.nuvio.tv.ui.components.marquee.MarqueeCardTitle
+import com.nuvio.tv.ui.components.marquee.MarqueeChip
 import com.nuvio.tv.ui.components.continueWatchingImageCacheKey
 import com.nuvio.tv.ui.components.continueWatchingImageModel
 import com.nuvio.tv.ui.components.continueWatchingShouldBlur
+import com.nuvio.tv.ui.components.continueWatchingShowsEpisodePicture
 import com.nuvio.tv.ui.components.continueWatchingUsesEpisodeThumbnails
 import com.nuvio.tv.ui.components.rememberFolderCoverFallback
 import com.nuvio.tv.ui.components.trailerpreview.LocalTrailerPreview
@@ -108,6 +120,8 @@ private const val DIMMED_CARD_ALPHA = 0.55f
 
 private val CARD_BACKING = NuvioPrimitives.neutral900
 private val CARD_BACKING_PAINTER = ColorPainter(CARD_BACKING)
+// Spec 175 D7: 1 dp inset edge on black .60 chip fill for PREMIERE.
+private val PREMIERE_CHIP_BORDER = BorderStroke(1.dp, NuvioPrimitives.violet300.copy(alpha = 0.50f))
 
 /**
  * Card size on the Marquee row band (Spec 41 D2, u41-addon-card-shapes v2): every card in a
@@ -233,15 +247,33 @@ internal data class MarqueeImageSpec(
     val height: Dp,
     val blur: Boolean,
     val continueWatching: Boolean,
-    /** Spec 114: when [url] is a rating poster, the addon's own art, loaded if it fails (P0-3). */
+    /**
+     * What loads if [url] fails: after a rating poster the addon's own art (Spec 114 P0-3), after a pick the title's
+     * next picture (Spec 211 P4).
+     */
     val fallback: MarqueeImageSpec? = null,
-    /** The rating poster's template ([com.nuvio.tv.core.posters.RatingPosterTemplate.fingerprint]); set with [fallback]. */
+    /** The rating poster's template ([com.nuvio.tv.core.posters.RatingPosterTemplate.fingerprint]); set with its [fallback]. */
     val templateFingerprint: String? = null,
-    /** Spec 114 P0-4: the rating-poster setting is still loading; the card shows its backing, nothing loads. */
-    val pending: Boolean = false
+    /**
+     * The rating-poster setting (Spec 114 P0-4) or whether this profile may see its picks (Spec 211 P2) is still being
+     * read; the card shows its backing, nothing loads.
+     */
+    val pending: Boolean = false,
+    /** Spec 211: [url] is the viewer's picked picture. */
+    val isPick: Boolean = false,
+    /** A pick with the title drawn on it, so a landscape card drops its own title text (Spec 211 D11). */
+    val titled: Boolean = false
 ) {
-    /** The addon's own art: what a failed load means is broken (a rating poster already fell back to it, P0-3). */
-    val addonUrl: String get() = fallback?.url ?: url
+    /** The end of the chain: what a failed load means is broken (everything before it already fell back to it). */
+    val addonUrl: String get() = fallback?.addonUrl ?: url
+
+    private val chain: Sequence<MarqueeImageSpec> get() = generateSequence(this) { it.fallback }
+
+    /** Whether any picture of the chain has the title on it, so the card needs to know which one loaded. */
+    val anyTitled: Boolean get() = chain.any { it.titled }
+
+    /** Whether the picture that loaded, by its address, has the title on it: a failed one is swapped for the next silently. */
+    fun isTitled(loaded: Any): Boolean = chain.firstOrNull { it.url == loaded }?.titled == true
 
     fun cacheKey(widthPx: Int, heightPx: Int): String =
         if (continueWatching) continueWatchingImageCacheKey(url, widthPx, heightPx, blur)
@@ -257,19 +289,35 @@ internal data class MarqueeImageSpec(
             .scale(Scale.FILL)
             .apply { if (blur) transformations(BlurTransformation()) }
             .apply {
-                if (fallback != null && templateFingerprint != null) {
-                    extras[RatingPosterFallback.KEY] = RatingPosterFallback(
-                        url = fallback.url,
-                        memoryCacheKey = fallback.cacheKey(widthPx, heightPx),
-                        fingerprint = templateFingerprint
-                    )
-                }
+                // A pick's request names only the pick's fallback; the rating poster's comes with the next picture.
+                if (isPick) extras[ArtworkPickFallback.KEY] = pickFallback(widthPx, heightPx)
+                else ratingFallback(widthPx, heightPx)?.let { extras[RatingPosterFallback.KEY] = it }
             }
+
+    private fun ratingFallback(widthPx: Int, heightPx: Int): RatingPosterFallback? {
+        if (fallback == null || templateFingerprint == null) return null
+        return RatingPosterFallback(
+            url = fallback.url,
+            memoryCacheKey = fallback.cacheKey(widthPx, heightPx),
+            fingerprint = templateFingerprint
+        )
+    }
+
+    private fun pickFallback(widthPx: Int, heightPx: Int): ArtworkPickFallback = ArtworkPickFallback(
+        fallback?.let { next ->
+            ArtworkPickFallback.Next(
+                url = next.url,
+                memoryCacheKey = next.cacheKey(widthPx, heightPx),
+                pick = if (next.isPick) next.pickFallback(widthPx, heightPx) else null,
+                rating = next.ratingFallback(widthPx, heightPx)
+            )
+        }
+    )
 
     // A rating poster's URL holds the user's key (Spec 114 P0-6): name the host only.
     override fun toString(): String =
         "MarqueeImageSpec(host=${url.toHttpUrlOrNull()?.host}, ${width}x$height, blur=$blur, " +
-            "continueWatching=$continueWatching, fallback=${fallback != null}, pending=$pending)"
+            "continueWatching=$continueWatching, fallback=${fallback != null}, pending=$pending, isPick=$isPick)"
 }
 
 internal fun ModernCarouselItem.marqueeImageRequestSpec(
@@ -279,9 +327,33 @@ internal fun ModernCarouselItem.marqueeImageRequestSpec(
     blurUnwatchedEpisodes: Boolean,
     home: NuvioMarqueeHomeTokens,
     ratingPosters: RatingPosterState,
-    failures: RatingPosterFailureMemory = ratingPosterFailures
+    failures: RatingPosterFailureMemory = ratingPosterFailures,
+    picks: ArtworkPicks = NoArtworkPicks,
+    pickFailures: ArtworkPickFailureMemory = artworkPickFailures
 ): MarqueeImageSpec? {
     val size = marqueeCardSize(landscapeRow, continueWatchingPoster, home)
+    val automatic = automaticImageSpec(
+        size, landscapeRow, continueWatchingPoster, useEpisodeThumbnails, blurUnwatchedEpisodes, ratingPosters, failures
+    )
+    // Spec 211 D12: the picture of the episode the viewer is in stays, when that setting is on.
+    val entry = (payload as? ModernPayload.ContinueWatching)?.item
+    if (entry != null) {
+        val usesThumbs = useEpisodeThumbnails && !continueWatchingPoster
+        if (continueWatchingShowsEpisodePicture(entry, usesThumbs, continueWatchingPoster)) return automatic
+    }
+    return withArtworkPicks(automatic, size, landscapeRow, continueWatchingPoster, picks, pickFailures)
+}
+
+/** The card's picture without the viewer's picks (Spec 211): the rating poster or the addon's own art. */
+private fun ModernCarouselItem.automaticImageSpec(
+    size: ModernCatalogCardMetrics,
+    landscapeRow: Boolean,
+    continueWatchingPoster: Boolean,
+    useEpisodeThumbnails: Boolean,
+    blurUnwatchedEpisodes: Boolean,
+    ratingPosters: RatingPosterState,
+    failures: RatingPosterFailureMemory
+): MarqueeImageSpec? {
     val cw = payload as? ModernPayload.ContinueWatching
     if (cw != null) {
         val cwStyle = if (continueWatchingPoster) ContinueWatchingCardStyle.POSTER else ContinueWatchingCardStyle.CARD
@@ -312,8 +384,9 @@ internal fun ModernCarouselItem.marqueeImageRequestSpec(
  * Spec 114 P0-2..P0-4: [this] (the addon's art) as a rating poster with this spec as its fallback, when the
  * setting is on, the title is a movie or series with a usable id, and neither the URL nor the template's key
  * is known bad. While the setting loads, a card that could qualify waits ([MarqueeImageSpec.pending]).
+ * Shared with the artwork panel's Automatic poster (Spec 211).
  */
-private fun MarqueeImageSpec.withRatingPoster(
+internal fun MarqueeImageSpec.withRatingPoster(
     state: RatingPosterState,
     failures: RatingPosterFailureMemory,
     metaId: String,
@@ -397,7 +470,9 @@ internal fun MarqueeRowItem(
     val focusKey = when (val payload = item.payload) {
         is ModernPayload.Catalog -> payload.focusKey
         is ModernPayload.CollectionFolder -> payload.focusKey
-        is ModernPayload.ContinueWatching -> item.key
+        // The row key is the show (A8 N1-50); the episode rides here so a card that moves on while focused
+        // reports its selection again (CW stream prefetch).
+        is ModernPayload.ContinueWatching -> "${item.key}|${payload.item.season()}|${payload.item.episode()}"
     }
     LaunchedEffect(focusEventId, isFocused, focusKey) {
         if (focusEventId == 0 || !isFocused) return@LaunchedEffect
@@ -417,13 +492,16 @@ internal fun MarqueeRowItem(
     val folder = item.payload as? ModernPayload.CollectionFolder
     val isContinueWatching = item.payload is ModernPayload.ContinueWatching
     val isPlaceholder = item.isPlaceholderCard()
-    // Bumped when CW art fails: the URL is blacklisted and the spec re-resolves to the next
-    // candidate in continueWatchingImageModel's chain (as the deleted ContinueWatchingCard did).
-    var continueWatchingArtFailures by remember(item.key) { mutableIntStateOf(0) }
+    // Bumped when CW art or a pick fails to the end of its chain: the URL is blacklisted and the spec re-resolves to
+    // the next candidate in continueWatchingImageModel's chain, or to the card without its pick.
+    var artFailures by remember(item.key) { mutableIntStateOf(0) }
+    val picks = LocalArtworkPicks.current
     // Spec 114 P0-4: a change re-keys the spec at once ("cards use it from now on").
     val ratingPosters by RatingPosters.state.collectAsState()
-    val spec = remember(item, landscapeRow, continueWatchingPoster, useEpisodeThumbnails, blurUnwatchedEpisodes, continueWatchingArtFailures, ratingPosters) {
-        item.marqueeImageRequestSpec(landscapeRow, continueWatchingPoster, useEpisodeThumbnails, blurUnwatchedEpisodes, home, ratingPosters)
+    val spec = remember(item, landscapeRow, continueWatchingPoster, useEpisodeThumbnails, blurUnwatchedEpisodes, artFailures, ratingPosters, picks.drawn) {
+        item.marqueeImageRequestSpec(
+            landscapeRow, continueWatchingPoster, useEpisodeThumbnails, blurUnwatchedEpisodes, home, ratingPosters, picks = picks
+        )
     }
     val folderCoverFallback = rememberFolderCoverFallback(if (folder != null) spec?.url else null)
     val pendingArt = spec?.pending == true
@@ -435,11 +513,12 @@ internal fun MarqueeRowItem(
             it.request(context, widthPx, heightPx).crossfade(false).build()
         }
     }
+    var titledPickShown by rememberTitledPickShown(spec, imageModel)
     val isLandscapeCard = size.width > size.height
     // Landscape cards and folder tiles carry their title (under the card when captioned); posters
-    // show it in their art.
+    // and titled picks show it in their art.
     val cardTitle = item.title.takeIf {
-        !captioned && (isLandscapeCard || folder != null) && !isPlaceholder && it.isNotBlank()
+        !captioned && !titledPickShown && (isLandscapeCard || folder != null) && !isPlaceholder && it.isNotBlank()
     }
     val isWatched = item.metaPreview?.let(isCatalogItemWatched) ?: false
     val glowEnabled = folder?.focusGlowEnabled ?: true
@@ -448,11 +527,15 @@ internal fun MarqueeRowItem(
     val preview = LocalTrailerPreview.current
     // Built only for the focused card; unfocused cards pay nothing while rows scroll.
     val previewCandidate = if (isFocused && preview != null && LocalTrailerPreviewEnabled.current && !captioned && !dimUntilFocused) {
-        remember(item, imageModel, cardSize) { item.trailerPreviewCandidate()?.copy(poster = imageModel?.takeIf { cardSize != null }) }
+        remember(item, imageModel, cardSize, picks.profileId) {
+            item.trailerPreviewCandidate()
+                ?.copy(poster = imageModel?.takeIf { cardSize != null }, profileId = picks.profileId)
+        }
     } else null
     // Only the focused card reads the host's state, so a preview recomposes one card.
     val previewState = if (preview != null && previewCandidate != null && isFocused) preview.state.value else null
     val previewPlaying = previewState != null && previewState.candidate.key == previewCandidate?.key &&
+        previewState.candidate.profileId == picks.profileId &&
         previewState.stage != TrailerPreviewStage.LOADING
     val gridForm = cardSize != null
     val rowPreview = previewPlaying && !gridForm
@@ -466,8 +549,10 @@ internal fun MarqueeRowItem(
         // runtime, rating, trailer ids) and must not close or restart its preview. The candidate registered is the
         // one at focus; the machine keeps the first candidate of a key by design (P3 round 4).
         val cardMode = preview.cardMode.value
+        // Keyed on the picks' profile too (Spec 211 P2): the candidate holds the picture it registered with, so another
+        // profile's id ends the preview, waiting or open, and the wait starts afresh.
         val latestOnClick by rememberUpdatedState(onClick)
-        DisposableEffect(previewCandidate.key, cardMode) {
+        DisposableEffect(previewCandidate.key, cardMode, picks.profileId) {
             val token = preview.register(previewCandidate) { latestOnClick() }
             onDispose { preview.unregister(token) }
         }
@@ -590,12 +675,16 @@ internal fun MarqueeRowItem(
                         error = CARD_BACKING_PAINTER,
                         // Every image covers its card, folder covers included (Spec 41 D4).
                         contentScale = ContentScale.Crop,
+                        onSuccess = if (!spec.anyTitled) null else { loaded ->
+                            titledPickShown = spec.isTitled(loaded.result.request.data)
+                        },
                         onError = when {
                             folder != null -> { _ -> folderCoverFallback.onCoverError(spec.url) }
                             isContinueWatching -> { _ ->
                                 brokenImageUrls.add(spec.addonUrl)
-                                continueWatchingArtFailures++
+                                artFailures++
                             }
+                            spec.isPick -> { _ -> artFailures++ }
                             else -> null
                         }
                     )
@@ -627,7 +716,27 @@ internal fun MarqueeRowItem(
                 item.filterHits.isNotEmpty() -> MarqueeCardBandFoot(item.filterHits, bandProgress)
             }
 
-            item.cornerLabel?.takeIf { it.isNotBlank() }?.let { MarqueeCardChip(it) }
+            // Spec 175 D7: two chips with 6 dp gap, the countdown in its tone; a poster card shows one (Spec 191 D1).
+            val chips = item.cornerChips(posterCard = !isLandscapeCard)
+            if (chips.isNotEmpty()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                ) {
+                    chips.forEach { chip ->
+                        when (chip.tone) {
+                            CardChipTone.PREMIERE -> MarqueeChip(
+                                text = chip.text,
+                                color = NuvioPrimitives.violetOnTint,
+                                border = PREMIERE_CHIP_BORDER
+                            )
+                            CardChipTone.DEFAULT -> MarqueeChip(text = chip.text)
+                        }
+                    }
+                }
+            }
 
             if (focusChip != null && isFocused) {
                 MarqueeCardChip(

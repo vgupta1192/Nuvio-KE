@@ -1,5 +1,6 @@
 package com.nuvio.tv.data.local
 
+import com.nuvio.tv.domain.artwork.PosterImage
 import java.io.File
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -113,6 +114,37 @@ class MyPhotosStoreTest {
         val reloaded = store()
         assertFalse(leftover.exists())
         assertEquals(listOf(kept), reloaded.photos.value)
+    }
+
+    @Test
+    fun `poster photos have their own list and their own cap, and sign-out takes them too`() = runTest {
+        val store = store()
+        repeat(12) { store.addOk(MyPhotoKind.Avatar) }
+        val upright = store.addOk(MyPhotoKind.Poster)
+        repeat(11) { store.addOk(MyPhotoKind.Landscape) }
+        assertEquals(12, store.photos.value!!.size)
+        assertTrue(store.photos.value!!.all { it.kind == MyPhotoKind.Avatar })
+        assertEquals(12, store.posterPhotos.value!!.size)
+        assertEquals(upright, store.posterPhotos.value!!.last())
+        assertEquals(MyPhotoAddResult.Full, store.add(MyPhotoKind.Poster, jpeg))
+        assertEquals(store.photos.value to store.posterPhotos.value, store().let { it.photos.value to it.posterPhotos.value })
+        assertTrue(store.remove(upright.id))
+        assertEquals(12 to 11, store.photos.value!!.size to store.posterPhotos.value!!.size)
+        assertEquals(MyPhotoAddResult.Failed, store.add(MyPhotoKind.Poster, ByteArray(MyPhotoGroup.Poster.maxBytes + 1)))
+        assertTrue(store.add(MyPhotoKind.Poster, ByteArray(MyPhotoGroup.Poster.maxBytes)) is MyPhotoAddResult.Added)
+        store.deleteAll()
+        assertEquals(emptyList<MyPhoto>() to emptyList<MyPhoto>(), store.photos.value to store.posterPhotos.value)
+    }
+
+    @Test
+    fun `a poster photo's id is one a recipe may name, a profile photo's and a path are not`() = runTest {
+        val store = store()
+        for (kind in MyPhotoKind.entries) {
+            val id = store.addOk(kind).id
+            assertEquals("$kind", kind.group == MyPhotoGroup.Poster, PosterImage.photo(id) != null)
+        }
+        val id = store.addOk(MyPhotoKind.Poster).id
+        for (bad in listOf("", "../$id", "$id.jpg", "$id/..", "x$id", "$id\n", id.uppercase())) assertNull(bad, PosterImage.photo(bad))
     }
 
     @Test

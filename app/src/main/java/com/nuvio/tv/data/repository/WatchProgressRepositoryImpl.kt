@@ -18,27 +18,23 @@ import com.nuvio.tv.core.tracking.mergeProgressProjection
 import com.nuvio.tv.core.tracking.mergeWatchedItemProjection
 import com.nuvio.tv.core.tracking.projectProgressEntry
 import com.nuvio.tv.core.tracking.watchedEpisodesByShow
-import android.os.SystemClock
 import android.util.Log
 import com.nuvio.tv.data.local.ContinueWatchingSettingsDataStore
 import com.nuvio.tv.data.local.WatchProgressPreferences
 import com.nuvio.tv.data.local.WatchedItemsPreferences
+import com.nuvio.tv.data.local.key
 import com.nuvio.tv.core.util.parseRuntimeMinutes
 import com.nuvio.tv.domain.model.WatchProgress
 import com.nuvio.tv.domain.model.WatchedItem
 import com.nuvio.tv.domain.model.progressKey
-import com.nuvio.tv.domain.model.watchProgressKey
 import com.nuvio.tv.core.tmdb.TmdbService
 import com.nuvio.tv.domain.repository.MetaRepository
 import com.nuvio.tv.domain.repository.WatchProgressRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.FlowPreview
@@ -52,12 +48,13 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
-private const val REMOTE_PROGRESS_WRITE_DEDUP_WINDOW_MS = 5_000L
 private const val PROGRESS_ARTWORK_HYDRATION_BATCH = 10
 
 /**
@@ -80,42 +77,6 @@ internal fun planProgressArtworkHydrationBatch(
     .take(PROGRESS_ARTWORK_HYDRATION_BATCH)
 
 internal fun progressHydrationClaim(profileId: Int, contentId: String): String = "$profileId:$contentId"
-
-private data class RemoteProgressWriteKey(
-    val profileId: Int,
-    val progressKey: String
-)
-
-private data class RemoteProgressWrite(
-    val progress: WatchProgress,
-    val sentAtMs: Long
-)
-
-internal class RemoteProgressWriteDeduplicator(
-    private val windowMs: Long = REMOTE_PROGRESS_WRITE_DEDUP_WINDOW_MS
-) {
-    private val lock = Any()
-    private val recentWrites = mutableMapOf<RemoteProgressWriteKey, RemoteProgressWrite>()
-
-    fun shouldSend(
-        profileId: Int,
-        progressKey: String,
-        progress: WatchProgress,
-        nowMs: Long
-    ): Boolean = synchronized(lock) {
-        recentWrites.entries.removeAll { (_, write) ->
-            val elapsedMs = nowMs - write.sentAtMs
-            elapsedMs < 0L || elapsedMs >= windowMs
-        }
-        val key = RemoteProgressWriteKey(profileId, progressKey)
-        val normalizedProgress = progress.copy(lastWatched = 0L)
-        if (recentWrites[key]?.progress == normalizedProgress) {
-            return@synchronized false
-        }
-        recentWrites[key] = RemoteProgressWrite(normalizedProgress, nowMs)
-        true
-    }
-}
 
 @Singleton
 class WatchProgressRepositoryImpl @Inject constructor(
@@ -153,28 +114,36 @@ class WatchProgressRepositoryImpl @Inject constructor(
     private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // Read in allProgress.onEach on collector threads and written there too: concurrent set.
     private val hydrationClaims: MutableSet<String> = ConcurrentHashMap.newKeySet()
-    private var syncJob: Job? = null
-    private var watchedItemsSyncJob: Job? = null
-    private val pendingWatchedItemsLock = Any()
-    private val pendingWatchedItems = linkedMapOf<WatchedItemSyncKey, WatchedItem>()
-    private val remoteProgressWriteDeduplicator = RemoteProgressWriteDeduplicator()
-    @Volatile
-    var isSyncingFromRemote = false
-    // Written by StartupSyncService / AccountViewModel, read by the sync triggers on other threads.
-    @Volatile
-    var hasCompletedInitialPull = false
-    @Volatile
-    var hasCompletedInitialWatchedItemsPull = false
 
-    // Optimistic watched-movie toggles, keyed by the profile that made them (Spec 48 P2, NM 198acd375).
-    private val optimisticWatchedMovieAdditions = MutableStateFlow<Map<Int, Set<String>>>(emptyMap())
-    private val optimisticWatchedMovieRemovals = MutableStateFlow<Map<Int, Set<String>>>(emptyMap())
+    /** The watched film ids as stored (or a tracker's), numbered in the order they were read. */
+    private class StoredWatchedMovies(val ids: Set<String>, val number: Long)
+
+    /**
+     * A film's watched toggle shown before the stores say so; [ids] are its known id variants (tmdb:, tt).
+     * [settledBy] = the number of the first stored state that agreed with it: it overrules older ones only.
+     */
+    private data class WatchedMovieToggle(
+        val profileId: Int,
+        val ids: Set<String>,
+        val watched: Boolean,
+        val settledBy: Long? = null
+    ) {
+        fun appliesTo(stored: StoredWatchedMovies) = settledBy == null || stored.number < settledBy
+
+        fun agreesWith(stored: StoredWatchedMovies) =
+            if (watched) stored.ids.containsAll(ids) else ids.none { it in stored.ids }
+    }
+
+    // Per profile that made them (Spec 48 P2, NM 198acd375). A settled one stays listed, at most one per film: every
+    // screen reads the stores at its own pace, and removing it would show the old state on those still behind.
+    private val watchedMovieToggles = MutableStateFlow<List<WatchedMovieToggle>>(emptyList())
+    private val storedWatchedMoviesCount = AtomicLong()
 
     /**
      * Drops the launcher Watch Next rows of items whose progress was removed or finished, so
      * a row cannot relaunch them: an episode's row when season/episode are given, else the
      * whole title; one launcher scan per call. Callers run it LAST, so a cancellation here can
-     * only skip the prune, never their remote delete or sync trigger; a launcher failure is
+     * only skip the prune, never their remote delete or upload; a launcher failure is
      * logged and never fails the repository operation.
      */
     private suspend fun pruneWatchNext(removals: List<WatchNextRemoval>) {
@@ -187,54 +156,37 @@ class WatchProgressRepositoryImpl @Inject constructor(
         }
     }
 
-    private fun triggerRemoteSync(profileId: Int = profileManager.activeProfileId.value) {
+    /**
+     * Sends these just-saved rows; the caller does not wait. A row removed meanwhile is not sent, and one that
+     * cannot be sent now stays on its store's unsent list for the next pull.
+     */
+    private fun sendUnsent(progress: List<WatchProgress>, watched: List<WatchedItem>, profileId: Int) {
         if (!authManager.isAuthenticated) return
-        if (isSyncingFromRemote || !hasCompletedInitialPull) {
-            // The change stays local for now: keep the watermark below it until a full push.
-            watchProgressSyncService.markPushSkipped(profileId)
-            return
-        }
-        syncJob?.cancel()
-        syncJob = syncScope.launch {
-            delay(2000)
-            withContext(NonCancellable) {
-                watchProgressSyncService.pushToRemote(profileId)
+        syncScope.launch {
+            watchProgressSyncService.pushUnsentToRemote(progress.mapTo(HashSet()) { it.progressKey }, profileId)
+            if (watched.isNotEmpty()) {
+                watchedItemsSyncService.pushUnsentToRemote(watched.mapTo(HashSet()) { it.key() }, profileId)
             }
         }
     }
 
-    private fun triggerWatchedItemsSync(
-        items: Collection<WatchedItem>,
-        profileId: Int = profileManager.activeProfileId.value
-    ) {
-        if (items.isEmpty()) return
-        if (!authManager.isAuthenticated) return
-        if (isSyncingFromRemote || !hasCompletedInitialWatchedItemsPull) {
-            // The change stays local for now: keep the watermark below it until a full push.
-            watchedItemsSyncService.markPushSkipped(profileId)
-            return
-        }
-        synchronized(pendingWatchedItemsLock) {
-            items.forEach { item ->
-                pendingWatchedItems[item.syncKey(profileId)] = item
-            }
-        }
-        watchedItemsSyncJob?.cancel()
-        watchedItemsSyncJob = syncScope.launch {
-            delay(2000)
-            // Pending items keep the profile they were marked under: a re-trigger after a
-            // profile switch must not push profile A's items as profile B's.
-            val batchesByProfile = synchronized(pendingWatchedItemsLock) {
-                pendingWatchedItems.entries
-                    .groupBy({ it.key.profileId }, { it.value })
-                    .also { pendingWatchedItems.clear() }
-            }
-            if (batchesByProfile.isEmpty()) return@launch
-            withContext(NonCancellable) {
-                batchesByProfile.forEach { (batchProfileId, batch) ->
-                    watchedItemsSyncService.pushItemsToRemote(batch, profileId = batchProfileId)
-                }
-            }
+    /**
+     * Runs a removal on both stores and sends the deletes they queued. Leaving the screen cannot stop it half way, and
+     * the caller does not wait for the server: a delete that cannot be sent now stays queued for the next pull.
+     * Progress first: the server adds a watched item for a completed progress row that a push still in flight brings.
+     */
+    private suspend fun removeAndSend(
+        profileId: Int,
+        removeProgress: suspend (recordDeletes: Boolean) -> Set<String>,
+        unmark: suspend (recordDeletes: Boolean) -> Set<String> = { emptySet() }
+    ) = withContext(NonCancellable) {
+        val signedIn = authManager.isAuthenticated
+        val progressKeys = removeProgress(signedIn)
+        val watchedKeys = unmark(signedIn)
+        if (progressKeys.isEmpty() && watchedKeys.isEmpty()) return@withContext
+        syncScope.launch {
+            if (progressKeys.isNotEmpty()) watchProgressSyncService.sendDeletesToRemote(progressKeys, profileId)
+            if (watchedKeys.isNotEmpty()) watchedItemsSyncService.sendDeletesToRemote(watchedKeys, profileId)
         }
     }
 
@@ -413,57 +365,74 @@ class WatchProgressRepositoryImpl @Inject constructor(
         ) { progressList, watchedItems ->
             val completedIds = mutableSetOf<String>()
             val replayingIds = mutableSetOf<String>()
+            val filmIds = mutableSetOf<String>()
             for (progress in progressList) {
                 if (progress.isCompleted()) {
                     completedIds.add(progress.contentId)
+                    if (progress.contentType.equals("movie", ignoreCase = true)) filmIds.add(progress.contentId)
                 } else if (progress.position > 0L ||
                     progress.progressPercent?.let { it > 0f } == true
                 ) {
                     replayingIds.add(progress.contentId)
                 }
             }
-            val watchedItemIds = watchedItems
-                .filter { it.season == null && it.episode == null }
-                .map { it.contentId }
-                .toSet()
-            (completedIds + watchedItemIds) - replayingIds
+            val watchedTitles = watchedItems.filter { it.season == null && it.episode == null }
+            watchedTitles.filter { it.contentType.equals("movie", ignoreCase = true) }.mapTo(filmIds) { it.contentId }
+            val watchedIds = (completedIds + watchedTitles.map { it.contentId }) - replayingIds
+            // The local set also holds series ids, and a film and a series can share a TMDB number.
+            watchedIds + tmdbAliases(filmIds - replayingIds)
         }.debounce(500)
         val routedBase = trackingRouter.project(baseFlow, { watchedMovieIds }) { tracker, local ->
-            tracker + local.filter(this::retainsLocal)
+            tracker + tmdbAliases(tracker) + local.filter(this::retainsLocal)
         }
-        return combine(
-            routedBase,
-            profileManager.activeProfileId,
-            optimisticWatchedMovieAdditions,
-            optimisticWatchedMovieRemovals
-        ) { base, profileId, additions, removals ->
-            (base + additions[profileId].orEmpty()) - removals[profileId].orEmpty()
+            .map { StoredWatchedMovies(it, storedWatchedMoviesCount.incrementAndGet()) }
+            .onEach(::settleWatchedMovieToggles)
+        return combine(routedBase, profileManager.activeProfileId, watchedMovieToggles) { stored, profileId, toggles ->
+            toggles.filter { it.profileId == profileId && it.appliesTo(stored) }
+                .fold(stored.ids) { ids, toggle -> if (toggle.watched) ids + toggle.ids else ids - toggle.ids }
         }.distinctUntilChanged()
     }
 
-    override fun applyOptimisticWatchedMovie(ids: Set<String>, add: Boolean) {
+    /**
+     * The "tmdb:" forms of those [filmIds] whose TMDB number is known without a network call (Spec 201 L8-11): cast,
+     * studio and collection rows name films that way, the stores by their IMDb id.
+     */
+    private fun tmdbAliases(filmIds: Set<String>): List<String> = filmIds.mapNotNull { id ->
+        if (id.startsWith("tt")) tmdbService.cachedTmdbId(id)?.let { "tmdb:$it" } else null
+    }
+
+    /**
+     * Ends the toggles [stored] agrees with, or they would overrule every later change until the app restarts (Spec 201
+     * L16-11). A state read before a toggle shows what the toggle changed, so it does not agree. One exception, accepted:
+     * a tracker's side has no debounce, so a second toggle within half a second of the first, on a film the tracker
+     * cannot hold, may settle early and show the old tick until the stores catch up.
+     */
+    private fun settleWatchedMovieToggles(stored: StoredWatchedMovies) {
         val profileId = profileManager.activeProfileId.value
-        if (add) {
-            optimisticWatchedMovieAdditions.update { it.plusIds(profileId, ids) }
-            optimisticWatchedMovieRemovals.update { it.minusIds(profileId, ids) }
-        } else {
-            optimisticWatchedMovieRemovals.update { it.plusIds(profileId, ids) }
-            optimisticWatchedMovieAdditions.update { it.minusIds(profileId, ids) }
+        watchedMovieToggles.update { toggles ->
+            toggles.map {
+                if (it.settledBy == null && it.profileId == profileId && it.agreesWith(stored)) it.copy(settledBy = stored.number) else it
+            }
+        }
+    }
+
+    /** [contentId] is about to be marked or unmarked as a title ([watched]): a toggle saying the opposite is out of date. */
+    private fun dropOppositeToggle(profileId: Int, contentId: String, watched: Boolean) {
+        watchedMovieToggles.update { toggles ->
+            toggles.filterNot { it.profileId == profileId && it.watched != watched && contentId in it.ids }
+        }
+    }
+
+    override fun applyOptimisticWatchedMovie(ids: Set<String>, add: Boolean) {
+        val toggle = WatchedMovieToggle(profileManager.activeProfileId.value, ids, watched = add)
+        watchedMovieToggles.update { toggles ->
+            toggles.filterNot { it.profileId == toggle.profileId && it.ids.any(ids::contains) } + toggle
         }
     }
 
     override fun revertOptimisticWatchedMovie(ids: Set<String>, add: Boolean) {
         // The active profile may have changed since the toggle, so revert it wherever it is.
-        val target = if (add) optimisticWatchedMovieAdditions else optimisticWatchedMovieRemovals
-        target.update { byProfile -> byProfile.keys.fold(byProfile) { acc, profileId -> acc.minusIds(profileId, ids) } }
-    }
-
-    private fun Map<Int, Set<String>>.plusIds(profileId: Int, ids: Set<String>): Map<Int, Set<String>> =
-        this + (profileId to (this[profileId].orEmpty() + ids))
-
-    private fun Map<Int, Set<String>>.minusIds(profileId: Int, ids: Set<String>): Map<Int, Set<String>> {
-        val remaining = this[profileId].orEmpty() - ids
-        return if (remaining.isEmpty()) this - profileId else this + (profileId to remaining)
+        watchedMovieToggles.update { toggles -> toggles.filterNot { it.watched == add && it.ids.any(ids::contains) } }
     }
 
     override suspend fun getWatchedShowEpisodes(): Map<String, Set<Pair<Int, Int>>> {
@@ -512,37 +481,14 @@ class WatchProgressRepositoryImpl @Inject constructor(
             continueWatchingSettings.removeDismissedNextUpKeysForContent(progress.contentId)
         }
         val profileId = profileManager.activeProfileId.value
-        val progressKey = progress.progressKey
-        val shouldPushRemote = syncRemote &&
-            authManager.isAuthenticated &&
-            remoteProgressWriteDeduplicator.shouldSend(
-                profileId = profileId,
-                progressKey = progressKey,
-                progress = progress,
-                nowMs = SystemClock.elapsedRealtime()
-            )
         // Read next to the profile capture, before the local write (see markOnTrackers).
         trackingRouter.activeProvider()?.applyOptimisticProgress(progress)
+        if (progress.isCompleted() && progress.season == null) dropOppositeToggle(profileId, progress.contentId, watched = true)
         watchProgressPreferences.saveProgress(progress, profileId = profileId)
 
-        if (shouldPushRemote) {
-            syncScope.launch {
-                withContext(NonCancellable) {
-                    watchProgressSyncService.pushSingleToRemote(progressKey, progress, profileId)
-                        .onFailure { error ->
-                            Log.w(TAG, "Failed single progress push; falling back to full sync next cycle", error)
-                        }
-                }
-            }
-        }
-
-        if (progress.isCompleted()) {
-            val watchedItem = progress.toWatchedItem()
-            watchedItemsPreferences.markAsWatched(watchedItem, profileId = profileId)
-            if (shouldPushRemote) {
-                triggerWatchedItemsSync(listOf(watchedItem), profileId = profileId)
-            }
-        }
+        val watchedItem = if (progress.isCompleted()) progress.toWatchedItem() else null
+        if (watchedItem != null) watchedItemsPreferences.markAsWatched(watchedItem, profileId = profileId)
+        if (syncRemote) sendUnsent(listOf(progress), listOfNotNull(watchedItem), profileId)
     }
 
     override suspend fun mergeContinueWatchingMetadata(enriched: List<WatchProgress>, profileId: Int) {
@@ -551,17 +497,12 @@ class WatchProgressRepositoryImpl @Inject constructor(
 
     override suspend fun removeProgress(contentId: String, season: Int?, episode: Int?) {
         val profileId = profileManager.activeProfileId.value
-        // Read next to the profile capture, before the network delete (see markOnTrackers).
+        // Read next to the profile capture, before the local removal (see markOnTrackers).
         removeTrackerProgress(profileId, contentId, listOf(season to episode))
-        val remoteDeleteKeys = resolveRemoteDeleteKeys(contentId, season, episode, profileId = profileId)
-        watchProgressPreferences.removeProgress(contentId, season, episode, profileId = profileId)
-        if (authManager.isAuthenticated && remoteDeleteKeys.isNotEmpty()) {
-            watchProgressSyncService.deleteFromRemote(remoteDeleteKeys, profileId = profileId)
-                .onFailure { error ->
-                    Log.w(TAG, "removeProgress remote delete failed; relying on push sync", error)
-                }
-        }
-        triggerRemoteSync(profileId = profileId)
+        removeAndSend(
+            profileId,
+            removeProgress = { watchProgressPreferences.removeProgress(contentId, season, episode, it, profileId) }
+        )
         pruneWatchNext(listOf(WatchNextRemoval(contentId, season, episode)))
     }
 
@@ -576,22 +517,12 @@ class WatchProgressRepositoryImpl @Inject constructor(
         val videoIds = if (season != null && episode != null && videoId != null) mapOf((season to episode) to videoId) else emptyMap()
         unmarkOnTrackers(profileId, contentId, listOf(season to episode), contentType, videoIds)
         removeTrackerProgress(profileId, contentId, listOf(season to episode))
-        val remoteDeleteKeys = resolveRemoteDeleteKeys(contentId, season, episode, profileId = profileId)
-        watchProgressPreferences.removeProgress(contentId, season, episode, profileId = profileId)
-        watchedItemsPreferences.unmarkAsWatched(contentId, season, episode, profileId = profileId)
-        if (authManager.isAuthenticated && remoteDeleteKeys.isNotEmpty()) {
-            watchProgressSyncService.deleteFromRemote(remoteDeleteKeys, profileId = profileId)
-                .onFailure { error ->
-                    Log.w(TAG, "removeFromHistory remote delete failed; relying on push sync", error)
-                }
-        }
-        if (authManager.isAuthenticated) {
-            watchedItemsSyncService.deleteFromRemote(contentId, season, episode, profileId = profileId)
-                .onFailure { error ->
-                    Log.w(TAG, "removeFromHistory watched item remote delete failed", error)
-                }
-        }
-        triggerRemoteSync(profileId = profileId)
+        if (season == null) dropOppositeToggle(profileId, contentId, watched = false)
+        removeAndSend(
+            profileId,
+            removeProgress = { watchProgressPreferences.removeProgress(contentId, season, episode, it, profileId) },
+            unmark = { watchedItemsPreferences.unmarkAsWatched(contentId, season, episode, it, profileId) }
+        )
         pruneWatchNext(listOf(WatchNextRemoval(contentId, season, episode)))
     }
 
@@ -605,20 +536,11 @@ class WatchProgressRepositoryImpl @Inject constructor(
         val profileId = profileManager.activeProfileId.value
         unmarkOnTrackers(profileId, contentId, episodes, contentType, videoIds)
         removeTrackerProgress(profileId, contentId, episodes)
-        watchProgressPreferences.removeProgressBatch(contentId, episodes, profileId = profileId)
-        watchedItemsPreferences.unmarkAsWatchedBatch(contentId, episodes, profileId = profileId)
-        val remoteDeleteKeys = episodes.map { (season, episode) ->
-            watchProgressKey(contentId, season, episode)
-        } + contentId
-        if (authManager.isAuthenticated) {
-            watchProgressSyncService.deleteFromRemote(remoteDeleteKeys.distinct(), profileId = profileId)
-                .onFailure { error -> Log.w(TAG, "removeFromHistoryBatch remote delete failed", error) }
-            watchedItemsSyncService.deleteFromRemoteBatch(contentId, episodes, profileId = profileId)
-                .onFailure { error ->
-                    Log.w(TAG, "removeFromHistoryBatch watched item remote delete failed", error)
-                }
-        }
-        triggerRemoteSync(profileId = profileId)
+        removeAndSend(
+            profileId,
+            removeProgress = { watchProgressPreferences.removeProgressBatch(contentId, episodes, it, profileId) },
+            unmark = { watchedItemsPreferences.unmarkAsWatchedBatch(contentId, episodes, it, profileId) }
+        )
         pruneWatchNext(episodes.map { (season, episode) -> WatchNextRemoval(contentId, season, episode) })
     }
 
@@ -630,11 +552,11 @@ class WatchProgressRepositoryImpl @Inject constructor(
             progress.contentType.equals("tv", ignoreCase = true)) {
             continueWatchingSettings.removeDismissedNextUpKeysForContent(progress.contentId)
         }
+        if (progress.season == null) dropOppositeToggle(profileId, progress.contentId, watched = true)
         watchProgressPreferences.markAsCompleted(progress, profileId = profileId)
         val watchedItem = progress.toWatchedItem(watchedAt = now)
         watchedItemsPreferences.markAsWatched(watchedItem, profileId = profileId)
-        triggerRemoteSync(profileId = profileId)
-        triggerWatchedItemsSync(listOf(watchedItem), profileId = profileId)
+        sendUnsent(listOf(progress), listOf(watchedItem), profileId)
         pruneWatchNext(listOf(WatchNextRemoval(progress.contentId, progress.season, progress.episode)))
     }
 
@@ -651,8 +573,7 @@ class WatchProgressRepositoryImpl @Inject constructor(
         watchProgressPreferences.markAsCompletedBatch(progressList, profileId = profileId)
         val watchedItems = progressList.map { progress -> progress.toWatchedItem(watchedAt = now) }
         watchedItemsPreferences.markAsWatchedBatch(watchedItems, profileId = profileId)
-        triggerRemoteSync(profileId = profileId)
-        triggerWatchedItemsSync(watchedItems, profileId = profileId)
+        sendUnsent(progressList, watchedItems, profileId)
         pruneWatchNext(progressList.map { WatchNextRemoval(it.contentId, it.season, it.episode) })
     }
 
@@ -760,16 +681,6 @@ class WatchProgressRepositoryImpl @Inject constructor(
             watchedAt = watchedAt
         )
 
-    private fun WatchedItem.syncKey(profileId: Int): WatchedItemSyncKey =
-        WatchedItemSyncKey(profileId, contentId, season, episode)
-
-    private data class WatchedItemSyncKey(
-        val profileId: Int,
-        val contentId: String,
-        val season: Int?,
-        val episode: Int?
-    )
-
     /** [items] is a claimed batch from [planProgressArtworkHydrationBatch] for [profileId]. */
     private suspend fun hydrateProgressArtwork(items: List<WatchProgress>, profileId: Int) {
         items.forEach { progress ->
@@ -815,29 +726,4 @@ class WatchProgressRepositoryImpl @Inject constructor(
             }
         }
     }
-
-    private suspend fun resolveRemoteDeleteKeys(
-        contentId: String,
-        season: Int?,
-        episode: Int?,
-        profileId: Int = profileManager.activeProfileId.value
-    ): List<String> {
-        val rawEntries = watchProgressPreferences.getAllRawEntries(profileId)
-        val keys = if (season != null && episode != null) {
-            listOf(watchProgressKey(contentId, season, episode), contentId)
-        } else {
-            val matchingLocalKeys = rawEntries
-                .keys
-                .filter { key ->
-                    key == contentId || key.startsWith("${contentId}_")
-                }
-            matchingLocalKeys + contentId
-        }
-        val resolvedKeys = keys
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-        return resolvedKeys
-    }
-
 }

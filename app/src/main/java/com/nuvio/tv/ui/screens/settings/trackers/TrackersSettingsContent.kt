@@ -83,12 +83,12 @@ private enum class SourcePicker { PROGRESS, LIBRARY }
  * that connects with a pasted key its key panel (Spec 105 E1-E4, [TrackerKeyPanel]); on a
  * connected one its account panel (A3: Sync now, Disconnect with its confirm, A4; Spec 106 E2/E5's allowance box and
  * K5's setup row). Then the two source pickers (C1, C2),
- * dimmed with their reason until a tracker is connected, Spec 106's More like this source (E1/E6; dimmed until Simkl is
- * connected), and Transfer library (D1-D4, [LibraryTransferPanel]). The sign-in polls only
+ * dimmed with their reason until a tracker is connected, Spec 106's More like this source (E1/E6, Spec 166 A6; dimmed until Simkl
+ * or WeTrakr is connected), and Transfer library (D1-D4, [LibraryTransferPanel]). The sign-in polls only
  * while it is open: leaving Settings or the app closes it. [openMdbListAccount] (Settings' entry
  * [com.nuvio.tv.ui.screens.settings.SettingsEntry.MDBLIST_ACCOUNT], once MDBList's row has focus; Spec 105 D28) opens
- * MDBList's account panel when it is connected; [onMdbListAccountOpened] clears it. MDBList's panel carries Lists on
- * Home (Spec 105 S5b2, A2/E3, [ListsOnHomeViewModel]), which opens Home catalog order ([onOpenHomeCatalogOrder]); Back
+ * MDBList's account panel when it is connected; [onMdbListAccountOpened] clears it. MDBList's and WeTrakr's panels carry
+ * Lists on Home (Spec 105 S5b2, A2/E3; Spec 166 A2; [ListsOnHomeViewModel]), which opens Home catalog order ([onOpenHomeCatalogOrder]); Back
  * returns focus to MDBList's row.
  */
 @Composable
@@ -154,7 +154,7 @@ internal fun TrackersSettingsContent(
         }
     }
 
-    val names = state.rows.map { it.name }
+    val names = trackerSubtitleNames(state.rows.map { it.name })
     SettingsPane(
         title = stringResource(R.string.settings_trackers),
         subtitle = when (names.size) {
@@ -209,7 +209,7 @@ internal fun TrackersSettingsContent(
             item(key = "trackers_related_source") {
                 MarqueeValueRow(
                     label = stringResource(R.string.trackers_related_source_title),
-                    value = relatedSourceName(state.relatedSource, state),
+                    value = relatedSourceName(state.relatedSourceInUse(), state),
                     onClick = { relatedPickerOpen = true },
                     helper = stringResource(
                         if (state.relatedSourceEnabled) R.string.trackers_related_source_subtitle else R.string.trackers_needs_tracker
@@ -247,7 +247,7 @@ internal fun TrackersSettingsContent(
                 animePickerOpen = true
             },
             onSyncNow = { viewModel.syncNow(panelRow.id) },
-            listsOnHome = listsOnHomeState?.takeIf { panelRow.id == TrackingProviderId.MDBLIST },
+            listsOnHome = listsOnHomeState[panelRow.id],
             onListsOnHome = {
                 accountPanelFor = null
                 returnFocus.markLaunch(trackerRowKey(panelRow.id))
@@ -337,11 +337,12 @@ internal fun TrackersSettingsContent(
                         when (source) {
                             RelatedTitlesSource.TMDB -> R.string.trackers_related_option_tmdb
                             RelatedTitlesSource.SIMKL -> R.string.trackers_related_option_simkl
+                            RelatedTitlesSource.WETRAKR -> R.string.trackers_related_option_wetrakr
                         }
                     )
                 )
             },
-            selectedValue = state.relatedSource,
+            selectedValue = state.relatedSourceInUse(),
             onSelect = { source ->
                 viewModel.selectRelatedSource(source)
                 relatedPickerOpen = false
@@ -400,10 +401,22 @@ private fun sourceName(source: TrackingSource, state: TrackersUiState): String {
     return state.rows.firstOrNull { it.id == id }?.name ?: source.storageId
 }
 
+/** Every tracker's name in the one or two places a subtitle has: "A, B" and "C" for three. */
+internal fun trackerSubtitleNames(names: List<String>): List<String> =
+    if (names.size <= 2) names else listOf(names.dropLast(1).joinToString(", "), names.last())
+
+/**
+ * The source Details reads now ([RelatedTitlesSource.effective]): TMDB while the chosen tracker is not connected. The
+ * choice itself is kept and applies again on reconnect (Spec 106 S4a).
+ */
+internal fun TrackersUiState.relatedSourceInUse(): RelatedTitlesSource =
+    relatedSource.takeIf { it in relatedChoices } ?: RelatedTitlesSource.TMDB
+
 @Composable
 private fun relatedSourceName(source: RelatedTitlesSource, state: TrackersUiState): String = when (source) {
     RelatedTitlesSource.TMDB -> stringResource(R.string.settings_tmdb_name)
     RelatedTitlesSource.SIMKL -> sourceName(TrackingSource.SIMKL, state)
+    RelatedTitlesSource.WETRAKR -> sourceName(TrackingSource.WETRAKR, state)
 }
 
 /** The sync line of a connected tracker: Syncing..., or how long ago it last synced. */
@@ -429,11 +442,17 @@ private fun TrackerAccountRow(row: TrackerRowUi, nowEpochMs: Long, onClick: () -
     val marquee = NuvioTheme.marquee
     val tokens = marquee.formRow
     var lit by remember { mutableStateOf(false) }
-    val pausedUntil = row.accountStatus?.takeIf { row.status == TrackerStatus.CONNECTED }?.pausedUntil(nowEpochMs)
+    val status = row.accountStatus?.takeIf { row.status == TrackerStatus.CONNECTED }
+    val keyOff = status?.keyOff == true
+    val pausedUntil = status?.takeUnless { keyOff }?.pausedUntil(nowEpochMs)
     val subtitle = when {
         row.status == TrackerStatus.NEEDS_SETUP -> row.setup?.let { stringResource(it.rowLine) }.orEmpty()
         row.status == TrackerStatus.NOT_CONNECTED -> stringResource(row.keyText?.rowLine ?: R.string.trackers_row_summary)
         row.status == TrackerStatus.REVOKED -> stringResource(R.string.trackers_row_signed_out_subtitle, row.name)
+        keyOff -> stringResource(R.string.wetrakr_key_off_row_line)
+        // Mockup 166 A3 words WeTrakr's line its own way; Simkl's stays as built.
+        pausedUntil != null && row.id == TrackingProviderId.WETRAKR ->
+            stringResource(R.string.wetrakr_paused_row_line, timeLeftLabel(pausedUntil - nowEpochMs))
         pausedUntil != null -> stringResource(R.string.trackers_paused_row_line, row.name, timeLeftLabel(pausedUntil - nowEpochMs))
         else -> syncLine(row, nowEpochMs)
     }
@@ -461,7 +480,11 @@ private fun TrackerAccountRow(row: TrackerRowUi, nowEpochMs: Long, onClick: () -
             Text(
                 text = subtitle,
                 style = NuvioTheme.textStyles.panelHelper,
-                color = if (amber) NuvioPrimitives.warning else marquee.onImage3,
+                color = when {
+                    keyOff -> NuvioPrimitives.errorOnImage
+                    amber -> NuvioPrimitives.warning
+                    else -> marquee.onImage3
+                },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -477,7 +500,14 @@ private fun TrackerAccountRow(row: TrackerRowUi, nowEpochMs: Long, onClick: () -
                 dimmed = false,
                 lit = lit
             )
-            TrackerStatus.CONNECTED -> if (pausedUntil != null) {
+            TrackerStatus.CONNECTED -> if (keyOff) {
+                Text(
+                    text = stringResource(R.string.wetrakr_key_off),
+                    style = NuvioTheme.textStyles.meta,
+                    color = NuvioPrimitives.errorOnImage,
+                    maxLines = 1
+                )
+            } else if (pausedUntil != null) {
                 Text(
                     text = stringResource(R.string.trackers_paused),
                     style = NuvioTheme.textStyles.meta,
@@ -552,7 +582,9 @@ private fun SourceRow(
  * E3, a key tracker: the head names the key's last four (Syncing... while a sync runs), the allowance box (with A2's
  * Plan line) sits above Sync now, Disconnect forgets the key, and the foot note says how to stop the key everywhere.
  * [listsOnHome] non-null: S5b2's Lists on Home row ("6 of 9 lists shown", chevron) after Sync now; OK runs
- * [onListsOnHome].
+ * [onListsOnHome]. Spec 166 A4, the service turned off this TV's app key ([TrackingAccountStatus.keyOff]): the head
+ * says Key off in red, Sync now is dimmed with the reason, no allowance box, and focus opens on the app key row
+ * (red Off) whose panel replaces the key.
  */
 @Composable
 private fun TrackerAccountPanel(
@@ -569,10 +601,23 @@ private fun TrackerAccountPanel(
 ) {
     val marquee = NuvioTheme.marquee
     val syncFocus = remember { FocusRequester() }
-    val pausedUntil = row.accountStatus?.pausedUntil(nowEpochMs)
-    val connected = stringResource(if (pausedUntil != null) R.string.trackers_paused else R.string.trackers_panel_connected)
+    val setupFocus = remember { FocusRequester() }
+    val keyOff = row.accountStatus?.keyOff == true
+    val pausedUntil = row.accountStatus?.takeUnless { keyOff }?.pausedUntil(nowEpochMs)
+    val connected = stringResource(
+        when {
+            keyOff -> R.string.wetrakr_key_off
+            pausedUntil != null -> R.string.trackers_paused
+            else -> R.string.trackers_panel_connected
+        }
+    )
+    val headColor = when {
+        keyOff -> NuvioPrimitives.errorOnImage
+        pausedUntil != null -> NuvioPrimitives.warning
+        else -> NuvioPrimitives.successOnImage
+    }
     val headLine = buildAnnotatedString {
-        withStyle(SpanStyle(color = if (pausedUntil != null) NuvioPrimitives.warning else NuvioPrimitives.successOnImage)) {
+        withStyle(SpanStyle(color = headColor)) {
             append(connected)
         }
         append(" \u00b7 ")
@@ -586,7 +631,7 @@ private fun TrackerAccountPanel(
         onDismissRequest = onDismiss,
         width = marquee.settings.pickerWidth,
         insetVertical = marquee.collections.sidePanelInset,
-        initialFocus = syncFocus
+        initialFocus = if (keyOff && row.setupHint != null) setupFocus else syncFocus
     ) {
         PanelEyebrow(text = row.name)
         Row(
@@ -606,17 +651,20 @@ private fun TrackerAccountPanel(
                 Text(text = headLine, style = NuvioTheme.textStyles.caption, color = marquee.onImage2, maxLines = 1)
             }
         }
-        if (keyTracker) row.accountStatus?.let { status -> TrackerAccountStatusBox(row.name, status, nowEpochMs) }
+        val shownStatus = row.accountStatus?.takeUnless { keyOff }
+        if (keyTracker) shownStatus?.let { status -> TrackerAccountStatusBox(row.name, status, nowEpochMs) }
         PlayerPanelRow(
             title = stringResource(R.string.account_sync_now_title),
-            subtitle = if (pausedUntil == null) stringResource(R.string.trackers_panel_sync_now_subtitle) else null,
-            subtitleMark = pausedUntil?.let {
-                stringResource(R.string.trackers_paused_sync_now, row.name, timeLeftLabel(it - nowEpochMs))
+            subtitle = if (pausedUntil == null && !keyOff) stringResource(R.string.trackers_panel_sync_now_subtitle) else null,
+            subtitleMark = when {
+                keyOff -> stringResource(R.string.wetrakr_key_off_sync_now)
+                pausedUntil != null -> stringResource(R.string.trackers_paused_sync_now, row.name, timeLeftLabel(pausedUntil - nowEpochMs))
+                else -> null
             },
-            markColor = { NuvioPrimitives.warning },
+            markColor = { if (keyOff) NuvioPrimitives.errorOnImage else NuvioPrimitives.warning },
             selected = false,
             onClick = onSyncNow,
-            enabled = pausedUntil == null,
+            enabled = pausedUntil == null && !keyOff,
             focusRequester = syncFocus,
             subtitleMaxLines = 2
         )
@@ -642,13 +690,28 @@ private fun TrackerAccountPanel(
             )
         }
         if (row.setup != null && row.setupHint != null) {
+            val offLabel = stringResource(R.string.wetrakr_key_off_value)
             PlayerPanelRow(
                 title = stringResource(row.setup.valueName),
-                subtitle = stringResource(R.string.trackers_setup_row_subtitle, row.setupHint),
-                titleEnd = stringResource(R.string.trackers_setup_row_value),
+                subtitle = stringResource(
+                    if (keyOff) R.string.wetrakr_key_off_setup_row else R.string.trackers_setup_row_subtitle,
+                    row.setupHint
+                ),
+                titleEnd = if (keyOff) null else stringResource(R.string.trackers_setup_row_value),
                 selected = false,
                 onClick = onSetup,
-                subtitleMaxLines = 2
+                focusRequester = setupFocus,
+                subtitleMaxLines = 2,
+                trailing = if (keyOff) {
+                    { focused ->
+                        Text(
+                            text = offLabel,
+                            style = NuvioTheme.textStyles.caption,
+                            color = if (focused) NuvioPrimitives.errorOnLight else NuvioPrimitives.errorOnImage,
+                            maxLines = 1
+                        )
+                    }
+                } else null
             )
         }
         PlayerPanelRow(
@@ -660,10 +723,15 @@ private fun TrackerAccountPanel(
             destructive = true,
             subtitleMaxLines = 2
         )
-        if (!keyTracker) row.accountStatus?.let { status -> TrackerAccountStatusBox(row.name, status, nowEpochMs) }
+        if (!keyTracker) shownStatus?.let { status -> TrackerAccountStatusBox(row.name, status, nowEpochMs) }
         Spacer(modifier = Modifier.weight(1f))
         Text(
-            text = row.keyText?.let { stringResource(it.note) } ?: stringResource(R.string.trackers_panel_note, row.name),
+            text = when {
+                row.keyText != null -> stringResource(row.keyText.note)
+                keyOff -> stringResource(R.string.wetrakr_key_off_note)
+                row.id == TrackingProviderId.WETRAKR -> stringResource(R.string.wetrakr_panel_note)
+                else -> stringResource(R.string.trackers_panel_note, row.name)
+            },
             style = NuvioTheme.textStyles.settingsNote,
             color = marquee.onImage2,
             modifier = Modifier.padding(horizontal = marquee.settings.panelTextInset, vertical = 4.dp)

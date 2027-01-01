@@ -8,11 +8,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Pins the hand-built Shield preset (docs/design/mockups/shield-preset.webp;
- * docs/project/device-assessment-analysis-2026-08-28.md): the approved values,
- * the memory math shown on the card, and the untouched device-verified fields.
+ * Pins the hand-built Shield values the device setup overlays on a Shield
+ * (docs/project/device-assessment-analysis-2026-08-28.md): the approved values,
+ * the memory math, and the untouched device-verified fields.
  */
 class ShieldPresetTest {
+
+    /** Target the overlay writes plus the parallel pipe: the native footprint it leaves. */
+    private fun effectiveNativeMb(safe: Int, tierMax: Int) =
+        ShieldPreset.effectiveTargetMb(safe, tierMax) + ShieldPreset.ESTIMATED_PARALLEL_OVERHEAD_MB
 
     @Test
     fun `plan carries the approved Shield values`() {
@@ -52,7 +56,7 @@ class ShieldPresetTest {
     }
 
     @Test
-    fun `memory math matches the card and stays inside the 3 GB tier limits`() {
+    fun `memory math stays inside the 3 GB tier limits`() {
         val plan = ShieldPreset.plan
         val overheadMb = MemoryBudget.parallelOverheadMb(
             plan.parallelConnectionCount ?: 0,
@@ -60,7 +64,7 @@ class ShieldPresetTest {
         )
         val totalMb = (plan.targetBufferSizeMb ?: 0) + overheadMb
         // Unclamped on a tier whose safe limit fits the pinned target (350 MB).
-        assertEquals(ShieldPreset.effectiveEstimatedNativeMb(350, Int.MAX_VALUE), totalMb)
+        assertEquals(effectiveNativeMb(350, Int.MAX_VALUE), totalMb)
         assertEquals(296, totalMb)
         // Deliberately conservative budget: since the F3 re-tiering
         // (2026-08-28) it sits under even the <3.2 GB tier's 350 MB safe
@@ -71,31 +75,31 @@ class ShieldPresetTest {
     }
 
     @Test
-    fun `effective figures preview the applier's safe-limit clamp`() {
+    fun `effective figures follow the safe-limit clamp and tier ceiling`() {
         // Nominal tier (≥3.2 GB class): the pinned 200/296 lands unclamped.
         assertEquals(200, ShieldPreset.effectiveTargetMb(350, Int.MAX_VALUE))
-        assertEquals(296, ShieldPreset.effectiveEstimatedNativeMb(350, Int.MAX_VALUE))
+        assertEquals(296, effectiveNativeMb(350, Int.MAX_VALUE))
         assertEquals(200, ShieldPreset.effectiveTargetMb(500, Int.MAX_VALUE))
         // Without a tier ceiling the safe-limit clamp alone takes safe 250 to the largest
         // 25 MB step fitting above the 96 MB parallel overhead.
         assertEquals(150, ShieldPreset.effectiveTargetMb(250, Int.MAX_VALUE))
-        assertEquals(246, ShieldPreset.effectiveEstimatedNativeMb(250, Int.MAX_VALUE))
+        assertEquals(246, effectiveNativeMb(250, Int.MAX_VALUE))
         // Measured reference device (2026-08-29 meminfo): the 2017 Shield reports 1.9 GiB
         // totalMem → the <2.3 GB rung, safe 250, whose 100 MB target ceiling binds (Spec 147 D4).
         assertEquals(100, ShieldPreset.effectiveTargetMb(250, 100))
-        assertEquals(196, ShieldPreset.effectiveEstimatedNativeMb(250, 100))
+        assertEquals(196, effectiveNativeMb(250, 100))
         // The clamp guarantees the estimate never exceeds the safe limit.
         for (safe in listOf(150, 200, 250, 350, 1000, 1600, 2000)) {
             assertTrue(
                 "effective estimate must stay inside safe limit $safe",
-                ShieldPreset.effectiveEstimatedNativeMb(safe, Int.MAX_VALUE) <= safe &&
-                    ShieldPreset.effectiveEstimatedNativeMb(safe, 100) <= safe
+                effectiveNativeMb(safe, Int.MAX_VALUE) <= safe &&
+                    effectiveNativeMb(safe, 100) <= safe
             )
         }
     }
 
     @Test
-    fun `card seconds figure derives from the reference remux bitrate`() {
+    fun `seconds figure derives from the reference remux bitrate`() {
         assertEquals(25, ShieldPreset.secondsOfReference4k(200))
         assertEquals(19, ShieldPreset.secondsOfReference4k(150))
         assertEquals(12, ShieldPreset.secondsOfReference4k(100))
@@ -112,17 +116,5 @@ class ShieldPresetTest {
             "min buffer must fit inside the pinned max buffer without capping",
             profile.minBufferMs <= ShieldPreset.MAX_BUFFER_MS
         )
-    }
-
-    @Test
-    fun `expected write count is touched fields plus the profile trio`() {
-        assertEquals(ShieldPreset.plan.touchedCount + 3, ShieldPreset.expectedWriteCount(350, Int.MAX_VALUE))
-        assertEquals(19, ShieldPreset.expectedWriteCount(350, Int.MAX_VALUE))
-        // Without a tier ceiling the applier's clamp step adds one write on safe 250.
-        assertEquals(20, ShieldPreset.expectedWriteCount(250, Int.MAX_VALUE))
-        // The 2 GB Shield: its re-check reads the stored 200 as 100, which fits, so no clamp step.
-        assertEquals(19, ShieldPreset.expectedWriteCount(250, 100))
-        assertEquals(19, ShieldPreset.expectedWriteCount(200, 100)) // reads 100, fits 100: no clamp
-        assertEquals(20, ShieldPreset.expectedWriteCount(150, 100)) // reads 100, fits 50: clamp
     }
 }

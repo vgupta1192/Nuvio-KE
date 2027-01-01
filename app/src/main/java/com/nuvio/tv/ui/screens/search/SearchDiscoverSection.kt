@@ -45,12 +45,14 @@ import androidx.tv.material3.Text
 import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.PosterShape
+import com.nuvio.tv.ui.components.errorStateText
 import com.nuvio.tv.ui.components.marquee.MarqueeActionTile
 import com.nuvio.tv.ui.components.marquee.MarqueeFilterPicker
 import com.nuvio.tv.ui.components.marquee.MarqueeMessage
 import com.nuvio.tv.ui.components.marquee.MarqueePickerOption
 import com.nuvio.tv.ui.components.posteroptions.PosterOptionsHost
 import com.nuvio.tv.ui.screens.home.HeroBackdropState
+import com.nuvio.tv.ui.screens.home.HomeMessageAction
 import com.nuvio.tv.ui.screens.home.LocalFastScrollActive
 import com.nuvio.tv.ui.screens.home.MarqueeHomeSkeleton
 import com.nuvio.tv.ui.screens.home.MarqueeRowItem
@@ -226,6 +228,7 @@ internal fun LazyListScope.discoverGridItems(band: DiscoverBand, accent: () -> C
             isWatched = band.isItemWatched,
             onItemFocused = band.onItemFocused,
             onActionFocused = band.onActionFocused,
+            onActionLeft = band.onActionLeft,
             onItemClick = band.onItemClick,
             onItemLongPress = band.onItemLongPress,
             onAction = band.onAction
@@ -328,6 +331,14 @@ internal fun DiscoverSection(
                 drawTopScrim = drawTopScrim
             )
             uiState.discoverLoading -> GridBandSkeleton(band.grid.form)
+            uiState.discoverError != null -> MarqueeMessage(
+                eyebrow = stringResource(R.string.discover_title),
+                title = discoverErrorTitle(uiState),
+                body = errorStateText(uiState.discoverError),
+                actionLabel = stringResource(HomeMessageAction.RETRY.label),
+                actionIcon = HomeMessageAction.RETRY.icon,
+                onAction = band::retry
+            )
             uiState.discoverInitialized && uiState.selectedCatalog() == null -> MarqueeMessage(
                 eyebrow = stringResource(R.string.discover_title),
                 title = stringResource(R.string.discover_empty_no_catalog_title),
@@ -373,6 +384,12 @@ internal fun DiscoverSection(
         }
     }
 }
+
+/** "Couldn't load Popular", or the addons when they could not be read ([DiscoverUiState.discoverError]). */
+@Composable
+internal fun discoverErrorTitle(uiState: DiscoverUiState): String =
+    uiState.selectedCatalog()?.let { stringResource(R.string.folder_detail_tab_error_title, it.catalogName) }
+        ?: stringResource(R.string.search_error_load_addons_failed)
 
 /** Filter pills (stage 10): Type, Catalog, Genre; unfocusable while a return restores the grid. */
 @Composable
@@ -489,7 +506,8 @@ internal fun DiscoverGridRow(
     onActionFocused: (Int) -> Unit,
     onItemClick: (ModernCarouselItem) -> Unit,
     onItemLongPress: (ModernCarouselItem) -> Unit,
-    onAction: () -> Unit
+    onAction: () -> Unit,
+    onActionLeft: () -> Unit = {}
 ) {
     val items = grid.items
     val action = grid.action
@@ -533,6 +551,7 @@ internal fun DiscoverGridRow(
                 }
             } else if (cell == items.size && action != DiscoverGridAction.None) {
                 key("discover_action") {
+                    var tileFocused by remember { mutableStateOf(false) }
                     MarqueeActionTile(
                         label = stringResource(
                             if (action == DiscoverGridAction.Loading) R.string.discover_loading else R.string.discover_load_more
@@ -542,10 +561,14 @@ internal fun DiscoverGridRow(
                         width = cardSize.width,
                         height = cardSize.height,
                         accent = accent,
-                        focusable = action != DiscoverGridAction.Loading,
+                        // Focus stays on the tile that was pressed; one loading by itself takes none.
+                        focusable = action != DiscoverGridAction.Loading || tileFocused,
                         modifier = Modifier
                             .focusRequester(requesters.value.getOrPut(cell) { FocusRequester() })
-                            .onFocusChanged { if (it.isFocused) onActionFocused(cell) }
+                            .onFocusChanged {
+                                tileFocused = it.isFocused
+                                if (it.isFocused) onActionFocused(cell) else onActionLeft()
+                            }
                     )
                 }
             }

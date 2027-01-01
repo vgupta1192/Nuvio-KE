@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.data.local.ProfileDataStoreFactory
 import com.nuvio.tv.data.local.TestPreferencesDataStore
+import com.nuvio.tv.data.local.encodeStringList
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -37,9 +38,9 @@ class LiveTvUserStoreTest {
     @Test
     fun `favorites, recents and the last filter round trip`() = runTest {
         assertEquals(LiveTvUserState(), store.state.first())
-        assertTrue(store.toggleFavorite("a"))
-        store.toggleFavorite("b")
-        store.toggleFavorite("b") // a second toggle removes it
+        assertTrue(store.toggleFavorite("a", null))
+        store.toggleFavorite("b", null)
+        store.toggleFavorite("b", null) // a second toggle removes it
         store.recordWatched("x", 1)
         store.recordWatched("y", 2)
         store.recordWatched("x", 3)
@@ -80,21 +81,19 @@ class LiveTvUserStoreTest {
 
     @Test
     fun `each profile has its own state`() = runTest {
-        store.toggleFavorite("a")
+        store.toggleFavorite("a", null)
         activeProfile.value = 2
         assertEquals(emptyList<String>(), store.state.first().favorites)
-        store.toggleFavorite("b")
+        store.toggleFavorite("b", null)
         activeProfile.value = 1
         assertEquals(listOf("a"), store.state.first().favorites)
     }
 
     @Test
-    fun `caps drop the oldest favorite and the oldest recent`() {
+    fun `a favorite past the cap takes the last place, a recent past it drops the oldest`() {
         val full = (1..LiveTvUserStore.MAX_FAVORITES).map { "k$it" }
-        val added = LiveTvUserStore.withFavorite(full, "new", true)
-        assertEquals(LiveTvUserStore.MAX_FAVORITES, added.size)
-        assertEquals("k2", added.first())
-        assertEquals("new", added.last())
+        assertEquals(full.dropLast(1) + "new", LiveTvUserStore.withFavorite(full, "new"))
+        assertEquals(full, LiveTvUserStore.decodeFavorites(encodeStringList(full + "over")))
 
         var recents = emptyList<RecentChannel>()
         (1..LiveTvUserStore.MAX_RECENTS + 5).forEach { recents = LiveTvUserStore.withRecent(recents, "r$it", it.toLong()) }
@@ -124,7 +123,7 @@ class LiveTvUserStoreTest {
         val broken = mockk<DataStore<Preferences>>()
         coEvery { broken.updateData(any()) } throws IOException("disk full")
         stores[1] = broken
-        assertFalse(store.toggleFavorite("a"))
+        assertFalse(store.toggleFavorite("a", null))
     }
 
     @Test
@@ -159,8 +158,76 @@ class LiveTvUserStoreTest {
     }
 
     @Test
-    fun `adding an existing favorite changes nothing, removing a missing one too`() {
-        assertEquals(listOf("a", "b"), LiveTvUserStore.withFavorite(listOf("a", "b"), "a", true))
-        assertEquals(listOf("a"), LiveTvUserStore.withFavorite(listOf("a"), "z", false))
+    fun `adding an existing favorite changes nothing`() {
+        assertEquals(listOf("a", "b"), LiveTvUserStore.withFavorite(listOf("a", "b"), "a"))
+    }
+
+    /** Favorites `c, a, h, b` saved by 1.4.0 (add order); `h` is not in the list the viewer sees. */
+    private fun savedBefore() {
+        stores[1] = TestPreferencesDataStore(mutablePreferencesOf(stringPreferencesKey("favorites") to """["c","a","h","b"]"""))
+    }
+
+    private suspend fun favorites() = store.state.first().let { it.favoritesOrdered to it.favorites }
+
+    @Test
+    fun `the first added favorite keeps the list as seen and goes last (Spec 225 D2)`() = runTest {
+        savedBefore()
+        assertEquals(false to listOf("c", "a", "h", "b"), favorites())
+        store.toggleFavorite("n", shown = listOf("a", "b", "c"))
+        assertEquals(true to listOf("a", "b", "c", "h", "n"), favorites())
+        // Ordered from here: what is shown no longer matters, and one added again goes last.
+        store.toggleFavorite("a", shown = listOf("c", "b", "a"))
+        store.toggleFavorite("a", shown = listOf("c", "b"))
+        assertEquals(true to listOf("b", "c", "h", "n", "a"), favorites())
+    }
+
+    @Test
+    fun `removing a favorite, or adding one before the list is known, starts no order`() = runTest {
+        savedBefore()
+        store.toggleFavorite("a", shown = listOf("a", "b", "c"))
+        store.toggleFavorite("n", shown = null)
+        assertEquals(false to listOf("c", "h", "b", "n"), favorites())
+    }
+
+    @Test
+    fun `a move orders the favorites seen, the others keep their places`() = runTest {
+        savedBefore()
+        assertTrue(store.setFavoritesOrder(listOf("b", "a", "c")))
+        assertEquals(true to listOf("b", "a", "c", "h"), favorites())
+        // `a` is the one not seen now; `gone` is no favorite any more.
+        store.setFavoritesOrder(listOf("h", "gone", "c", "b"))
+        assertEquals(true to listOf("h", "a", "c", "b"), favorites())
+        // Each profile has its own order.
+        activeProfile.value = 2
+        assertEquals(false to emptyList<String>(), favorites())
+    }
+
+    @Test
+    fun `an order saved from old keys holds no address`() = runTest {
+        val url = "http://tv.example.net/live/user/pass/101.ts"
+        val key = ChannelIdentity.m3uKey("s", null, url)
+        stores[1] = TestPreferencesDataStore(mutablePreferencesOf(stringPreferencesKey("favorites") to """["s#url:$url","s#id:a"]"""))
+        store.setFavoritesOrder(listOf("s#id:a", key))
+        assertEquals(true to listOf("s#id:a", key), favorites())
+        assertTrue(stores.getValue(1).data.first().asMap().values.none { "://" in it.toString() })
+    }
+
+    @Test
+    fun `favorites and recents saved with addresses keep their channels and lose the addresses (Spec 220 D11)`() = runTest {
+        val url = "http://tv.example.net/live/user/pass/101.ts"
+        val key = ChannelIdentity.m3uKey("s", null, url)
+        stores[1] = TestPreferencesDataStore(
+            mutablePreferencesOf(
+                stringPreferencesKey("favorites") to """["s#url:$url","s#id:a","$key"]""",
+                stringPreferencesKey("recents") to """[{"key":"$key","atMs":5},{"key":"s#url:$url","atMs":4}]"""
+            )
+        )
+        val state = store.state.first()
+        assertEquals(listOf(key, "s#id:a"), state.favorites)
+        assertEquals(listOf(RecentChannel(key, 5)), state.recents)
+        store.toggleFavorite(key, null) // the old entry goes with its new key
+        store.recordWatched("s#id:b", 6)
+        assertEquals(listOf("s#id:a"), store.state.first().favorites)
+        assertTrue(stores.getValue(1).data.first().asMap().values.none { "://" in it.toString() })
     }
 }

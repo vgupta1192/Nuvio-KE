@@ -10,6 +10,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer
 import com.nuvio.tv.core.torrent.TorrentService
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.data.local.AutoSkipSegmentType
 import com.nuvio.tv.data.local.InternalPlayerEngine
 import com.nuvio.tv.data.local.MpvHardwareDecodeMode
@@ -74,15 +75,26 @@ class PlayerRuntimeController(
     internal val layoutPreferenceDataStore: com.nuvio.tv.data.local.LayoutPreferenceDataStore,
     internal val watchedItemsPreferences: com.nuvio.tv.data.local.WatchedItemsPreferences,
     internal val trackPreferenceDataStore: com.nuvio.tv.data.local.TrackPreferenceDataStore,
+    internal val phoneSubtitleStore: com.nuvio.tv.data.local.PhoneSubtitleStore,
     internal val audioDelayRouteDataStore: AudioDelayRouteDataStore,
     internal val torrentService: TorrentService,
     internal val torrentSettings: com.nuvio.tv.core.torrent.TorrentSettings,
+    /** Spec 163 U3c: built-in Usenet releases (`usenet://` targets); builds nothing until one opens. */
+    internal val usenetPlayback: UsenetPlayback,
     internal val streamBadgePresentation: com.nuvio.tv.core.streams.StreamBadgePresentation,
     internal val tvRecommendationManager: com.nuvio.tv.core.recommendations.TvRecommendationManager,
     internal val watchCountDataStore: com.nuvio.tv.data.local.WatchCountDataStore,
+    val sleepTimer: SleepTimer,
     savedStateHandle: SavedStateHandle,
     internal val scope: CoroutineScope
 ) {
+
+    /**
+     * Context for the controller's text, in the app's chosen language (Spec 192 D9): [context] is the
+     * application context, which keeps the system language.
+     */
+    internal val textContext: Context
+        get() = context.appLanguageContext()
 
     companion object {
         internal const val TAG = "PlayerViewModel"
@@ -110,7 +122,9 @@ class PlayerRuntimeController(
     internal data class PendingAudioSelection(
         val language: String?,
         val name: String?,
-        val streamUrl: String
+        val streamUrl: String,
+        /** Its place among the listed audio tracks: tells two tracks of one name apart in the same file. */
+        val index: Int? = null
     )
 
     internal data class RememberedTrackSelection(
@@ -131,8 +145,17 @@ class PlayerRuntimeController(
             val id: String,
             val url: String,
             val language: String,
-            val addonName: String
+            val addonName: String,
+            /**
+             * The label the add-on gave the subtitle. Some add-ons mark forced or SDH only here, and
+             * the remembered pick's variant is read from it (A9 Y2-7); null for a choice stored
+             * before this field existed.
+             */
+            val label: String? = null
         ) : RememberedSubtitleSelection()
+
+        /** The file sent from a phone for the video that plays (Spec 222 X3-09); nothing where there is none. */
+        data object Phone : RememberedSubtitleSelection()
     }
 
     internal data class TrackPreference(
@@ -229,6 +252,8 @@ class PlayerRuntimeController(
     internal var runtimeMismatchChecked: Boolean = false
     /** Spec 35: this stream started from a saved position > 0 (a resume), so it never warns. */
     internal var resumePositionApplied: Boolean = false
+    /** A8 Y1-5: the saved resume this build began at (0 for a carried position), judged at READY ([PlayerStartPosition.pastTheEnd]). */
+    internal var resumeStartToCheck: Long = 0L
     /**
      * Spec 57 D2: while non-null, the player decodes from 0 to prime the video decoder and seeks here after
      * the prime frame (PlayerStartPosition.shouldPrimeFromZero). Read through exoCarryPositionMs; a user seek
@@ -295,6 +320,8 @@ class PlayerRuntimeController(
             persistLastPlaybackDiagnostics(updated)
         }
         releasePlayer(flushPlaybackState = true)
+        // Spec 163 U3c: an open still running must not build a player on a screen that is leaving.
+        releaseUsenetSession()
     }
 
     /**
@@ -323,6 +350,7 @@ class PlayerRuntimeController(
             currentStreamInfoHash = navigationArgs.infoHash,
             currentStreamFileIdx = navigationArgs.fileIdx,
             currentStreamAddonName = navigationArgs.addonName,
+            currentStreamUsenetHandle = usenetHandleOf(navigationArgs.streamUrl),
             releaseYear = year,
             runtimeMinutes = navigationArgs.runtimeMinutes?.takeIf { it > 0 },
             contentType = contentType,
@@ -399,19 +427,26 @@ class PlayerRuntimeController(
     /** Spec 108: "url|addonSubtitleKey" the no-fit toast was raised for, so a rebuild does not repeat it. */
     internal var autoSyncNoFitNotifiedFor: String? = null
     /** ExoPlayer sidecar path: external addon cues without setMediaSource (preserves buffer). */
-    internal var sidecarSubtitleJob: Job? = null
-    internal var activeSidecarSubtitleKey: String? = null
-    /** Spec 108: one attachment of [activeSidecarSubtitleKey]; 0 when none. Bumped on every start/swap. */
-    internal var activeSidecarGeneration: Long = 0L
-    /** Spec 108: the raw body of the current attachment (null on failure/cancel), shared with AutoSync. */
-    internal var activeSidecarRawBody: kotlinx.coroutines.CompletableDeferred<String?>? = null
-    internal var sidecarGenerationCounter: Long = 0L
-    internal var sidecarTimedCues: List<androidx.media3.extractor.text.CuesWithTiming> = emptyList()
-    internal var lastSidecarCueSignature: Long? = null
-    internal var exoSubtitleViewRef: WeakReference<androidx.media3.ui.SubtitleView>? = null
+    internal val mainSidecar = SidecarSubtitle()
+    /** Spec 222 X3-11: the second subtitle, at the top. */
+    internal val secondSidecar = SidecarSubtitle()
+    internal val activeSidecarSubtitleKey: String? get() = mainSidecar.key
+    internal val sidecarTimedCues: List<androidx.media3.extractor.text.CuesWithTiming> get() = mainSidecar.timedCues
+    /** Shared with the built-in tracks' cues: they draw in the same view. */
+    internal val subtitleBox: SubtitleBox get() = mainSidecar.box
     /** Cancels previous TEXT-track bounce jobs when subtitle delay is adjusted repeatedly. */
     internal var subtitleTimingRefreshJob: Job? = null
     internal var nextEpisodeAutoPlayJob: Job? = null
+
+    /** The running [nextEpisodeAutoPlayJob] is the viewer's own Next press, which the sleep timer leaves alone. */
+    internal var nextEpisodeByViewer = false
+
+    /** This player as the sleep timer sees it (Spec 222 X3-01). */
+    val sleepTarget: SleepTarget = object : SleepTarget {
+        override fun sleepPlay() = this@PlayerRuntimeController.sleepPlay()
+        override fun onSleepCard(shown: Boolean) = this@PlayerRuntimeController.onSleepCard(shown)
+        override fun sleepStop() = stopForSleep()
+    }
     internal var stillWatchingPromptJob: Job? = null
     internal var sourceStreamsJob: Job? = null
     internal var sourceBadgeJob: Job? = null
@@ -445,6 +480,8 @@ class PlayerRuntimeController(
     internal var lastKnownDuration: Long = 0L
 
     internal var playbackStartedForParentalGuide = false
+    // Volatile: the load-error policy reads it on the loader thread (A8 Y1-11, beforeFirstFrame).
+    @Volatile
     internal var hasRenderedFirstFrame = false
     // Spec 61 Q2: the Exo progress tick forced a natural end for a position past the duration.
     internal var exoEndOverrunHandled = false
@@ -671,10 +708,12 @@ class PlayerRuntimeController(
     internal var mpvAddonSubtitleSelectJob: Job? = null
     /** Spec 108: addonSubtitleKey of [mpvAddonSubtitleSelectJob]'s subtitle (see mpvAddonSubtitleKeyInFlight). */
     internal var mpvAddonSubtitleSelectKey: String? = null
+    /** The last addon subtitle over the size cap: a track refresh picks it again and must not fetch it again. */
+    internal var mpvTooLargeAddonSubtitleKey: String? = null
     internal var mpvTrackRefreshInProgress: Boolean = false
     internal var pendingMpvHardRestartOnNextAttach: Boolean = false
     internal var delayMpvResumeSeekUntilVideoTrack: Boolean = false
-    // AFR review R5 settle parity (mpv waits on lastAfrModeSwitchElapsedMs instead, Spec 85): set when the AFR preflight
+    // AFR review R5 settle parity (mpv reads only lastAfrModeSwitchElapsedMs, Spec 85): set when the AFR preflight
     // actually changed the display mode, consumed by initializePlayer to hold
     // playback start briefly so the (tunneled) pipeline does not begin inside
     // the mode transition.
@@ -696,15 +735,15 @@ class PlayerRuntimeController(
     internal val afrStartGateHeld: Boolean
         get() = afrTrackSwitchInFlight || afrSettleHoldInFlight
     // Spec 50 I6: elapsedRealtime of the last real display-mode switch this app made (when applied, and again at the
-    // track-AFR settle end), for AfrNoisyPolicy and the mpv start's settle hold (afrSettleHoldRemainingMs, Spec 85).
+    // track-AFR settle end), for AfrNoisyPolicy and mpv's start settle hold (afrSettleHoldRemainingMs, Spec 85).
     @Volatile internal var lastAfrModeSwitchElapsedMs: Long = 0L
     // P-F3: per-stream generation stamp for the track-AFR coroutine. An old
     // stream's coroutine reaching its finally block must not collapse the new
     // stream's start-hold; incremented at every per-stream AFR reset.
     @Volatile internal var afrTrackGeneration: Int = 0
     internal var afrModeAppliedPreStart: Boolean = false
-    // C-2: the raw fps of a provisional seed applied by the cache preflight from
-    // prewarm head bytes, or 0f. The track-format path validates the real
+    // C-2: the raw fps the cache preflight applied, from prewarm head bytes or a
+    // saved (filename-keyed) rate (A8 Y2-3), or 0f. The track-format path validates the real
     // reported rate against this and corrects on mismatch. Reset per stream.
     internal var afrSeededRateRaw: Float = 0f
     // nt6 fix B: hard cap on total automatic recoveries per stream URL, across
@@ -839,6 +878,23 @@ class PlayerRuntimeController(
      * via isP2pPermitted); TorrentService.startStream enforces the consent itself.
      */
     internal var p2pEnabled: Boolean = false
+    /** Spec 163 U3c: the release playing (or opening) when it is a built-in Usenet one; null otherwise. */
+    internal var currentUsenetHandle: String? = usenetHandleOf(initialStreamUrl)
+    /** The engine session URL this player opened last and has not released (a capability: never logged or saved). */
+    internal var usenetSessionUrl: String? = null
+        set(value) {
+            field = value
+            // Spec 163 U5 (H1/H2): the engine URL skips the chunk session and reads with the engine's timeout.
+            mediaSourceFactory.engineStreamUrl = value
+        }
+    /** The open of [currentUsenetHandle] for a start, a committed switch or a return to the app (PlayerRuntimeControllerUsenet). */
+    internal var usenetStreamJob: Job? = null
+    /** A Sources/Episodes panel pick's open, run before its switch (a failed open leaves the old source playing). */
+    internal var usenetResolveJob: Job? = null
+    /** Which panel [usenetResolveJob]'s pick came from (its loading flag). */
+    internal var usenetResolveFromEpisodePanel: Boolean = false
+    /** The session [usenetResolveJob] opened, handed to the switch it starts ([takeUsenetSessionFor]). */
+    internal var resolvedUsenetSession: UsenetSession? = null
     internal var currentInfoHash: String? = navigationArgs.infoHash
     internal var currentFileIdx: Int? = navigationArgs.fileIdx
     internal var currentTorrentSources: List<String>? =
@@ -903,6 +959,7 @@ class PlayerRuntimeController(
         // causing the resume seek to be silently lost when ExoPlayer's STATE_READY
         // fired before the DB read completed.
         observeSubtitleSettings()
+        observeSecondSubtitle()
         fetchMetaDetails(contentId, contentType)
         observeBlurUnwatchedEpisodes()
         observeEpisodeWatchProgress()
@@ -912,6 +969,7 @@ class PlayerRuntimeController(
         observeStreamLimit()
         observePreferredSource()
         observePlaybackErrorsForReports()
+        mediaSourceFactory.loadErrorHandlingPolicy.beforeFirstFrame = { !hasRenderedFirstFrame }
     }
 
     /**
@@ -959,6 +1017,7 @@ class PlayerRuntimeController(
         releasePlayer(flushPlaybackState = true)
         stopTorrentStream()
         shutdownTorrServerAfterSession(torrentSession, torrentService)
+        releaseUsenetSession()
         mediaSourceFactory.shutdown()
         sourceChipErrorDismissJob?.cancel()
         sourceStreamsScope?.cancel()

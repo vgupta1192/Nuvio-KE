@@ -43,7 +43,7 @@ internal data class TrackerKeyText(
 /** The key words of a tracker that connects with a pasted key ([com.nuvio.tv.core.tracking.TrackingProvider.keyAuth]). */
 internal fun trackerKeyText(id: TrackingProviderId): TrackerKeyText? = when (id) {
     TrackingProviderId.MDBLIST -> MDBLIST_KEY_TEXT
-    TrackingProviderId.SIMKL -> null
+    TrackingProviderId.SIMKL, TrackingProviderId.WETRAKR -> null
 }
 
 private val MDBLIST_KEY_TEXT = TrackerKeyText(

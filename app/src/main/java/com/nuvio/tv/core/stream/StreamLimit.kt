@@ -61,8 +61,8 @@ data class StreamLimitVerdict(
 
 /**
  * The verdict for [stream], or null when no limit applies to it (OFF; no estimate; under
- * NETWORK_TEST also a torrent, a stream outside the network rule, or a service with no table on
- * this link). [transport] is the link now, [runtimeMinutes] / [episode] the list's (see
+ * NETWORK_TEST also a torrent, a built-in Usenet row, a stream outside the network rule, or a service
+ * with no table on this link). [transport] is the link now, [runtimeMinutes] / [episode] the list's (see
  * [estimatedStreamMbps]). The tables count as stored, whether Automatic network is on or not.
  * [debridTableKeys] is the list's [debridServiceTableKeys]: the table a row takes when its own
  * URL reaches none. No default: a verdict depends on the list it is judged in.
@@ -110,6 +110,9 @@ private fun networkTestVerdict(
     episode: Boolean,
     debridTableKeys: Map<String, String>
 ): StreamLimitVerdict? {
+    // Built-in Usenet (Spec 163 F7.1): no network test measures a news server, so its rows stay unjudged and show (Spec 51
+    // D5), as a service with no table; MANUAL still judges them by size (D3). Said here, not left to the null URL below.
+    if (stream.usenet != null) return null
     val url = stream.getStreamUrl() ?: return null
     val size = countedSizeBytes(stream, episode)
     if (!qualifiesForNetworkRule(url, size, stream.isTorrent())) return null

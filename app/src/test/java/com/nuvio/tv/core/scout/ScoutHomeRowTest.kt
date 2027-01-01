@@ -52,6 +52,7 @@ class ScoutHomeRowTest {
     // replay 1: a tick emitted before the row subscribes still arrives (no race with the first draw).
     private val tagTicks = MutableSharedFlow<Unit>(replay = 1)
     private val repository = mockk<ScoutPicksRepository>(relaxUnitFun = true)
+    private var trackerSignals = ScoutTrackerSignals.NONE
 
     private fun row(
         cap: ContentRatingCap? = null,
@@ -77,7 +78,8 @@ class ScoutHomeRowTest {
         val cap = mockk<ActiveRatingCap> { coEvery { current() } answers { capNow } }
         val filterSettings = mockk<ActiveContentFilter> { every { settingsChanges() } returns emptyFlow() }
         val tags = mockk<TitleTagLookup> { every { changes } returns tagTicks }
-        return ScoutHomeRow(repository, history, profiles, keys, settings, cap, filter, filterSettings, tags)
+        val tracker = mockk<ScoutTrackerSource> { coEvery { signals(1) } returns trackerSignals }
+        return ScoutHomeRow(repository, history, profiles, keys, settings, cap, filter, filterSettings, tags, tracker)
     }
 
     @Test
@@ -147,16 +149,17 @@ class ScoutHomeRowTest {
     }
 
     @Test
-    fun `refresh builds for the active profile with the stored language, never on a capped profile`() = runTest {
+    fun `refresh builds for the active profile with the stored language and its tracker signals, never on a capped profile`() = runTest {
         watched.value = listOf(WatchedItem(contentId = "tt1", contentType = "movie", title = "Sintel", watchedAt = 1))
+        trackerSignals = ScoutTrackerSignals(dropped = listOf(ScoutDropped("tt4", false, "Coffee Run", 1)))
         val home = row()
         home.refresh()
-        coVerify(timeout = 2_000) { repository.refreshIfDue(1, watched.value, emptyList(), "fr", any()) }
+        coVerify(timeout = 2_000) { repository.refreshIfDue(1, watched.value, emptyList(), "fr", any(), trackerSignals) }
 
         capNow = ContentRatingCap.STRICTEST
         home.refresh()
         Thread.sleep(200)
-        coVerify(exactly = 1) { repository.refreshIfDue(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 1) { repository.refreshIfDue(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
@@ -167,7 +170,7 @@ class ScoutHomeRowTest {
         home.refresh()
         Thread.sleep(300)
 
-        coVerify(exactly = 0) { repository.refreshIfDue(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { repository.refreshIfDue(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test

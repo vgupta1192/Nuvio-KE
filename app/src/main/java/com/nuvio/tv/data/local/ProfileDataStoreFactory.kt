@@ -65,6 +65,8 @@ class ProfileDataStoreFactory @Inject constructor(
 ) {
     private val cache = ConcurrentHashMap<String, ScopedDataStore>()
     private val lock = Any()
+    // Guarded by [lock] (createAndCache runs under it).
+    private var dataStoreDirReady = false
     private val retainedStandaloneDataStoreNames = setOf(
         "app_onboarding",
         "auth_session_notice_store",
@@ -75,6 +77,7 @@ class ProfileDataStoreFactory @Inject constructor(
         // Device-wide player settings (Spec 33 D1): survive sign-out by decision Q1.
         DEVICE_PLAYER_SETTINGS_STORE_NAME,
         "profile_lock_state",
+        // ProfileDataStore's, opened through this factory (Spec 201 L14-03); its own clearAll wipes it.
         "profile_settings",
         // Device-scoped by their own store docs, not factory-cached — without these
         // they are classified as profile data and wiped on sign-out.
@@ -90,7 +93,7 @@ class ProfileDataStoreFactory @Inject constructor(
         "episode_options_prefs"
     )
 
-    /** Set of DataStore file names that were reset due to corruption during this session. */
+    /** Set of profile-scoped DataStore file names that were reset due to corruption during this session. */
     val corruptedFileNames: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     fun get(profileId: Int, featureName: String): DataStore<Preferences> {
@@ -123,7 +126,9 @@ class ProfileDataStoreFactory @Inject constructor(
     }
 
     suspend fun clearProfileScopedData() = withContext(Dispatchers.IO) {
-        val cachedStores = synchronized(lock) { cache.toMap() }
+        // Not a retained store: clearing the profile list here would switch the active profile while its stores
+        // are being swept. The sign-out clears it afterwards.
+        val cachedStores = synchronized(lock) { cache.filterKeys { it !in retainedStandaloneDataStoreNames } }
         cachedStores.forEach { (fileName, scoped) -> clearBestEffort(fileName, scoped.store) }
         corruptedFileNames.clear()
 
@@ -175,10 +180,12 @@ class ProfileDataStoreFactory @Inject constructor(
             emptyList()
         }
         // Ensure the datastore directory exists — prevents ENOENT on first read
-        // when a profile-scoped file hasn't been created yet.
+        // when a profile-scoped file hasn't been created yet. Checked once per process
+        // (Spec 180 S2): every later store of the cold start skips the stat.
         val dataStoreDir = File(context.filesDir, "datastore")
-        if (!dataStoreDir.exists()) {
-            dataStoreDir.mkdirs()
+        if (!dataStoreDirReady) {
+            if (!dataStoreDir.exists()) dataStoreDir.mkdirs()
+            dataStoreDirReady = true
         }
         // DataStore 1.1.x (okio-based) can throw FileNotFoundException if the file
         // doesn't exist yet and a race condition occurs. Pre-create an empty file
@@ -196,7 +203,7 @@ class ProfileDataStoreFactory @Inject constructor(
                     recovered
                 } else {
                     Log.e("ProfileDataStoreFactory", "DataStore shadow copy unavailable ($fileName) — resetting to empty preferences")
-                    corruptedFileNames.add(fileName)
+                    if (fileName !in retainedStandaloneDataStoreNames) corruptedFileNames.add(fileName)
                     emptyPreferences()
                 }
             },
@@ -250,18 +257,49 @@ class ProfileDataStoreFactory @Inject constructor(
  * process kill never sees a torn backup: the backup is either the previous complete copy or
  * the new one. An empty or missing source (a cleared store) deletes the backup, so a later
  * corruption recovery cannot resurrect cleared data. A failed rename keeps the old backup.
+ * A backup already byte-identical to [source] is left alone (Spec 180 S2: the first read of
+ * every store on each cold start asks for a copy, and it nearly always matches).
  */
 internal fun writeShadowCopyAtomically(source: File, backup: File) {
     if (!source.exists() || source.length() == 0L) {
         backup.delete()
         return
     }
+    if (sameBytes(source, backup)) return
     val tmp = File(backup.parentFile, "${backup.name}.tmp")
     source.copyTo(tmp, overwrite = true)
     if (!tmp.renameTo(backup)) {
         tmp.delete()
         throw IOException("rename ${tmp.name} -> ${backup.name} failed")
     }
+}
+
+/** True when both files exist with identical content; a length mismatch answers without reading. */
+internal fun sameBytes(a: File, b: File): Boolean {
+    if (!a.isFile || !b.isFile || a.length() != b.length()) return false
+    a.inputStream().buffered().use { ia ->
+        b.inputStream().buffered().use { ib ->
+            val bufA = ByteArray(8 * 1024)
+            val bufB = ByteArray(8 * 1024)
+            while (true) {
+                val n = ia.readNBytesCompat(bufA)
+                if (n != ib.readNBytesCompat(bufB)) return false
+                if (n == 0) return true
+                for (i in 0 until n) if (bufA[i] != bufB[i]) return false
+            }
+        }
+    }
+}
+
+/** Fills [buf] as far as the stream allows (InputStream.readNBytes needs API 33); 0 at end of stream. */
+private fun java.io.InputStream.readNBytesCompat(buf: ByteArray): Int {
+    var total = 0
+    while (total < buf.size) {
+        val n = read(buf, total, buf.size - total)
+        if (n < 0) break
+        total += n
+    }
+    return total
 }
 
 /**
@@ -316,8 +354,17 @@ private class ShadowCopyDataStore(
         }
 
     override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
-        val result = delegate.updateData(transform)
-        scope.launch(Dispatchers.IO) { shadowCopy.run() }
+        // DataStore runs the edit block in the caller's context, often Main, and some decode and re-encode a whole
+        // history (Spec 217 X1-03). Only the block moves: a hop before delegate.updateData could reorder two
+        // writes the same thread starts one after the other.
+        val result = delegate.updateData { current -> withContext(Dispatchers.Default) { transform(current) } }
+        if (result == emptyPreferences()) {
+            // A wiped store takes its copy with it before returning: a kill in between would leave the signed-out
+            // household's data to recover from.
+            withContext(Dispatchers.IO) { shadowCopy.run() }
+        } else {
+            scope.launch(Dispatchers.IO) { shadowCopy.run() }
+        }
         return result
     }
 }

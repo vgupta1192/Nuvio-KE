@@ -3,8 +3,11 @@ package com.nuvio.tv.core.sync
 import android.util.Log
 import com.nuvio.tv.core.auth.AuthManager
 import com.nuvio.tv.core.auth.withJwtRefreshRetry
+import com.nuvio.tv.core.logging.forLog
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.data.local.WatchedItemsPreferences
+import com.nuvio.tv.data.local.parseWatchedItemKey
+import com.nuvio.tv.data.local.watchedItemKey
 import com.nuvio.tv.data.remote.supabase.SupabaseWatchedItem
 import com.nuvio.tv.data.remote.supabase.SupabaseWatchedItemEvent
 import com.nuvio.tv.data.repository.WatchedArtworkHydrator
@@ -32,8 +35,7 @@ private const val WATCHED_ITEM_EVENT_DELETE = "delete"
 data class WatchedItemsRemoteSyncResult(
     val upsertedItems: Int,
     val deletedItems: Int,
-    val usedSnapshot: Boolean,
-    val preservedLocalItems: Boolean
+    val usedSnapshot: Boolean
 )
 
 @Singleton
@@ -46,14 +48,12 @@ class WatchedItemsSyncService @Inject constructor(
     private val pushHealth: SyncPushHealth,
     private val artworkHydrator: WatchedArtworkHydrator
 ) {
-    private val deltaSyncMutex = Mutex()
-    private val watermarkGate = PushWatermarkGate()
-
-    /** A watched-items push for [profileId] was skipped (e.g. during a remote apply): see [PushWatermarkGate]. */
-    fun markPushSkipped(profileId: Int) = watermarkGate.markUnconfirmed(profileId)
-
-    /** False until a full push or a clean snapshot merge confirmed [profileId] in this process. */
-    fun isPushConfirmed(profileId: Int): Boolean = watermarkGate.isConfirmed(profileId)
+    /**
+     * Held by a pull (fetch, merge, send) and by every push and delete. A push finishing between a snapshot's fetch
+     * and its merge would take the row off the unsent list while the fetched reply lacks it, and the merge would
+     * delete it (Spec 201 D8). Local saves never wait for it.
+     */
+    private val syncMutex = Mutex()
 
     private suspend fun fetchDeltaCursor(profileId: Int): Long {
         Log.d(TAG, "fetchDeltaCursor: requesting cursor for profile $profileId")
@@ -85,55 +85,39 @@ class WatchedItemsSyncService @Inject constructor(
         }
     }
 
-    /** Full push of [profileId]'s watched items; stamps its deletion-protection watermark ([pushFullSnapshot]). */
-    suspend fun pushToRemote(profileId: Int = profileManager.activeProfileId.value): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
-            pushFullSnapshot(
-                profileId = profileId,
-                gate = watermarkGate,
-                readLocal = { watchedItemsPreferences.getAllItems(profileId) },
-                push = { items ->
-                    Log.d(TAG, "pushToRemote: ${items.size} watched items to push for profile $profileId")
-                    sendItems(items, profileId)
-                },
-                persistWatermark = { watchedItemsPreferences.setLastSuccessfulPushMs(it, profileId) }
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to push watched items to remote", e)
-            Result.failure(e)
-        }
-    }.also { pushHealth.record(SyncDomain.WATCHED_ITEMS, profileId, it) }
-
     /**
-     * Incremental batch push; on success it advances the profile's watermark while the profile
-     * is confirmed ([PushWatermarkGate]).
+     * Sends the items of [keys] ([watchedItemKey]) the server has not got yet, right after a mark. Only those: an older
+     * unsent item waits for a pull, which first shows what other devices did since.
      */
-    suspend fun pushItemsToRemote(
-        items: Collection<WatchedItem>,
+    suspend fun pushUnsentToRemote(
+        keys: Set<String>,
         profileId: Int = profileManager.activeProfileId.value
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        // Before the gate: an empty batch pushes nothing, so it must not stamp.
-        if (items.isEmpty()) return@withContext Result.success(Unit)
-        try {
-            pushIncremental(
-                profileId = profileId,
-                gate = watermarkGate,
-                push = { sendItems(items, profileId) },
-                persistWatermark = { watchedItemsPreferences.setLastSuccessfulPushMs(it, profileId) }
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to push watched item batch to remote", e)
-            Result.failure(e)
-        }
-    }.also { pushHealth.record(SyncDomain.WATCHED_ITEMS, profileId, it) }
+        syncMutex.withLock { sendUnsentLocked(keys, profileId) }.recorded(profileId)
+    }
 
-    private suspend fun sendItems(items: Collection<WatchedItem>, profileId: Int): Result<Unit> {
-        if (items.isEmpty()) return Result.success(Unit)
-        Log.d(TAG, "pushItemsToRemote: ${items.size} watched items to push")
+    /** Records this send right after a local change. One that found nothing to send says nothing about what waits. */
+    private fun Result<Int>.recorded(profileId: Int): Result<Unit> {
+        if (getOrNull() != 0) pushHealth.record(SyncDomain.WATCHED_ITEMS, profileId, this)
+        return map { }
+    }
+
+    /** Sends the unsent items of [keys] (null = all) and returns how many. A failure leaves them listed for the next pull. */
+    private suspend fun sendUnsentLocked(keys: Set<String>?, profileId: Int): Result<Int> = try {
+        val items = watchedItemsPreferences.unsentItems(keys, profileId)
+        if (items.isNotEmpty()) {
+            sendItems(items, profileId)
+            watchedItemsPreferences.markSent(items, profileId)
+        }
+        Result.success(items.size)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to push watched items to remote", e.forLog())
+        Result.failure(e)
+    }
+
+    private suspend fun sendItems(items: Collection<WatchedItem>, profileId: Int) {
         val params = buildJsonObject {
             put("p_items", buildJsonArray {
                 items.forEach { item ->
@@ -157,7 +141,6 @@ class WatchedItemsSyncService @Inject constructor(
         }
 
         Log.d(TAG, "Pushed ${items.size} watched items to remote for profile $profileId")
-        return Result.success(Unit)
     }
 
     suspend fun pullFromRemote(
@@ -201,54 +184,71 @@ class WatchedItemsSyncService @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to pull watched items from remote", e)
+            Log.e(TAG, "Failed to pull watched items from remote", e.forLog())
             Result.failure(e)
         }
     }
 
+    /** Applies the server's changes since the last pull, then sends what it has not got yet. */
     suspend fun syncDeltaFromRemote(
         profileId: Int = profileManager.activeProfileId.value
     ): Result<WatchedItemsRemoteSyncResult> = withContext(Dispatchers.IO) {
-        deltaSyncMutex.withLock {
-            syncDeltaFromRemoteLocked(profileId)
+        syncMutex.withLock {
+            pullAndSendLocked(profileId) { syncDeltaFromRemoteLocked(profileId) }
         }
     }.also { if (it.isSuccess) artworkHydrator.request(profileId) }
 
+    /** As [syncDeltaFromRemote], from the server's full reply. */
     suspend fun syncSnapshotFromRemote(
         profileId: Int = profileManager.activeProfileId.value
     ): Result<WatchedItemsRemoteSyncResult> = withContext(Dispatchers.IO) {
-        deltaSyncMutex.withLock {
-            syncSnapshotFromRemoteLocked(profileId)
+        syncMutex.withLock {
+            pullAndSendLocked(profileId) { syncSnapshotFromRemoteLocked(profileId) }
         }
     }.also { if (it.isSuccess) artworkHydrator.request(profileId) }
+
+    /**
+     * Runs [pull], then sends all queued deletes and unsent items. In that order: an old unmark must not erase, nor an
+     * old mark overwrite, what another device did since, and the pull drops those from the lists.
+     */
+    private suspend fun pullAndSendLocked(
+        profileId: Int,
+        pull: suspend () -> Result<WatchedItemsRemoteSyncResult>
+    ): Result<WatchedItemsRemoteSyncResult> {
+        // Read before the pull: one stored while it runs has not met the replies already fetched.
+        val titleRemovals = watchedItemsPreferences.titleRemovals(profileId)
+        val result = pull()
+        result.onSuccess { pulled ->
+            // An empty snapshot may be a glitch: it cannot show what was used elsewhere since a removal, so those wait.
+            val deletes = if (!pulled.usedSnapshot || pulled.upsertedItems > 0) {
+                watchedItemsPreferences.settleDeletes(titleRemovals, profileId)
+                sendDeletesLocked(keys = null, profileId)
+            } else {
+                null
+            }
+            val unsent = sendUnsentLocked(keys = null, profileId)
+            pushHealth.record(SyncDomain.WATCHED_ITEMS, profileId, deletes?.takeIf { it.isFailure } ?: unsent)
+        }
+        return result
+    }
 
     private suspend fun syncSnapshotFromRemoteLocked(
         profileId: Int
     ): Result<WatchedItemsRemoteSyncResult> {
         return try {
-            // Read before any remote fetch: see readPushWatermark.
-            val pushWatermarkMs = readPushWatermark(profileId)
             val cursorBeforeSnapshot = try {
                 fetchDeltaCursor(profileId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "syncSnapshotFromRemote: delta cursor unavailable, applying snapshot without initialized cursor for profile $profileId", e)
+                Log.w(TAG, "syncSnapshotFromRemote: delta cursor unavailable, applying snapshot without initialized cursor for profile $profileId", e.forLog())
                 null
             }
-            val result = pullSnapshotFromRemote(
-                profileId,
-                resetDeltaState = cursorBeforeSnapshot == null,
-                pushWatermarkMs = pushWatermarkMs
-            )
-            if (cursorBeforeSnapshot != null) {
-                watchedItemsPreferences.setDeltaState(cursorBeforeSnapshot, initialized = true, profileId = profileId)
-            }
-            Result.success(result)
+            Result.success(pullSnapshotFromRemote(profileId, cursorBeforeSnapshot))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to pull watched items snapshot from remote", e)
+            Log.e(TAG, "Failed to pull watched items snapshot from remote", e.forLog())
             Result.failure(e)
         }
     }
@@ -257,13 +257,12 @@ class WatchedItemsSyncService @Inject constructor(
         profileId: Int
     ): Result<WatchedItemsRemoteSyncResult> {
         return try {
-            val pushWatermarkMs = readPushWatermark(profileId)
             val deltaInitialized = watchedItemsPreferences.isDeltaInitialized(profileId)
             val deltaCursor = watchedItemsPreferences.getDeltaCursor(profileId)
             val localCount = watchedItemsPreferences.getAllItems(profileId).size
             Log.d(
                 TAG,
-                "syncDeltaFromRemote: start profile=$profileId localCount=$localCount deltaInitialized=$deltaInitialized cursor=$deltaCursor lastPush=$pushWatermarkMs"
+                "syncDeltaFromRemote: start profile=$profileId localCount=$localCount deltaInitialized=$deltaInitialized cursor=$deltaCursor"
             )
             if (!deltaInitialized) {
                 Log.d(TAG, "syncDeltaFromRemote: delta not initialized, taking one full snapshot for profile $profileId")
@@ -272,14 +271,10 @@ class WatchedItemsSyncService @Inject constructor(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "syncDeltaFromRemote: delta cursor unavailable, falling back to snapshot for profile $profileId", e)
-                    val fallbackResult = pullSnapshotFromRemote(profileId, resetDeltaState = true, pushWatermarkMs = pushWatermarkMs)
-                    return Result.success(fallbackResult)
+                    Log.w(TAG, "syncDeltaFromRemote: delta cursor unavailable, falling back to snapshot for profile $profileId", e.forLog())
+                    return Result.success(pullSnapshotFromRemote(profileId, cursorBeforeSnapshot = null))
                 }
-                val snapshotResult = pullSnapshotFromRemote(profileId, resetDeltaState = false, pushWatermarkMs = pushWatermarkMs)
-                watchedItemsPreferences.setDeltaState(cursorBeforeSnapshot, initialized = true, profileId = profileId)
-                Log.d(TAG, "syncDeltaFromRemote: initialized cursor $cursorBeforeSnapshot after watched items snapshot for profile $profileId")
-                return Result.success(snapshotResult)
+                return Result.success(pullSnapshotFromRemote(profileId, cursorBeforeSnapshot))
             }
 
             var cursor = deltaCursor
@@ -294,19 +289,23 @@ class WatchedItemsSyncService @Inject constructor(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "syncDeltaFromRemote: watched items delta pull unavailable, falling back to snapshot for profile $profileId", e)
-                    val fallbackResult = pullSnapshotFromRemote(profileId, resetDeltaState = true, pushWatermarkMs = pushWatermarkMs)
-                    return Result.success(fallbackResult)
+                    Log.w(TAG, "syncDeltaFromRemote: watched items delta pull unavailable, falling back to snapshot for profile $profileId", e.forLog())
+                    return Result.success(pullSnapshotFromRemote(profileId, cursorBeforeSnapshot = null))
                 }
                 if (events.isEmpty()) {
                     Log.d(TAG, "syncDeltaFromRemote: no watched item delta events for profile $profileId at cursor $cursor")
                     break
                 }
 
-                val upserts = events
-                    .filter { it.operation.equals(WATCHED_ITEM_EVENT_UPSERT, ignoreCase = true) }
-                    .map { event ->
-                        WatchedItem(
+                // Last event per item wins, in event order: a mark undone in the same page stays undone (L16-02).
+                val pageChanges = linkedMapOf<String, WatchedItem?>()
+                val uploadedAt = hashMapOf<String, Long>()
+                events.sortedBy { it.eventId }.forEach { event ->
+                    val key = watchedItemKey(event.contentId, event.season, event.episode)
+                    if (event.operation.equals(WATCHED_ITEM_EVENT_DELETE, ignoreCase = true)) {
+                        pageChanges[key] = null
+                    } else if (event.operation.equals(WATCHED_ITEM_EVENT_UPSERT, ignoreCase = true)) {
+                        pageChanges[key] = WatchedItem(
                             contentId = event.contentId,
                             contentType = event.contentType,
                             title = event.title,
@@ -314,14 +313,13 @@ class WatchedItemsSyncService @Inject constructor(
                             episode = event.episode,
                             watchedAt = event.watchedAt
                         )
+                        uploadedAt[key] = maxOf(uploadedAt[key] ?: 0L, event.watchedAt)
                     }
-                val deletes = events
-                    .filter { it.operation.equals(WATCHED_ITEM_EVENT_DELETE, ignoreCase = true) }
-                    .map { event ->
-                        Triple(event.contentId, event.season, event.episode)
-                    }
+                }
+                val upserts = pageChanges.values.filterNotNull()
+                val deletes = pageChanges.filterValues { it == null }.keys
 
-                watchedItemsPreferences.applyRemoteChanges(upserts, deletes, profileId)
+                watchedItemsPreferences.applyRemoteChanges(upserts, deletes, uploadedAt, profileId)
                 cursor = maxOf(cursor, events.maxOf { it.eventId })
                 watchedItemsPreferences.setDeltaState(cursor, initialized = true, profileId = profileId)
                 totalUpserts += upserts.size
@@ -338,105 +336,62 @@ class WatchedItemsSyncService @Inject constructor(
                 WatchedItemsRemoteSyncResult(
                     upsertedItems = totalUpserts,
                     deletedItems = totalDeletes,
-                    usedSnapshot = false,
-                    preservedLocalItems = false
+                    usedSnapshot = false
                 )
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to pull watched items delta from remote", e)
+            Log.e(TAG, "Failed to pull watched items delta from remote", e.forLog())
             Result.failure(e)
         }
     }
 
     /**
-     * The profile's persisted push watermark, read once per sync BEFORE the remote fetch:
-     * a full push completing mid-pull then cannot raise the threshold above items the
-     * already-fetched remote snapshot predates (lower is always the safe direction).
+     * Pulls and merges the full reply. [cursorBeforeSnapshot] (read before the fetch, null = unavailable) becomes the
+     * delta cursor. An ignored empty reply keeps the old cursor, so the delete events behind it are still read.
      */
-    private suspend fun readPushWatermark(profileId: Int): Long =
-        watchedItemsPreferences.getLastSuccessfulPushMs(profileId)
-
     private suspend fun pullSnapshotFromRemote(
         profileId: Int,
-        resetDeltaState: Boolean,
-        pushWatermarkMs: Long
+        cursorBeforeSnapshot: Long?
     ): WatchedItemsRemoteSyncResult {
         val remoteWatchedItems = pullFromRemote(profileId).getOrElse { throw it }
-        Log.d(TAG, "pullSnapshotFromRemote: snapshot returned ${remoteWatchedItems.size} watched items for profile $profileId")
-        val hadUnsyncedItems = confirmIfNothingPreserved(
-            profileId,
-            watermarkGate,
-            remoteIsEmpty = remoteWatchedItems.isEmpty()
-        ) {
-            watchedItemsPreferences.replaceWithRemoteItems(
-                remoteWatchedItems,
-                lastSuccessfulPushMs = pushWatermarkMs,
-                profileId = profileId
-            )
+        val applied = watchedItemsPreferences.replaceWithRemoteItems(remoteWatchedItems, profileId = profileId)
+        if (applied || !watchedItemsPreferences.isDeltaInitialized(profileId)) {
+            watchedItemsPreferences.setDeltaState(cursorBeforeSnapshot ?: 0L, initialized = cursorBeforeSnapshot != null, profileId = profileId)
         }
-        if (resetDeltaState) {
-            watchedItemsPreferences.setDeltaState(0L, initialized = false, profileId = profileId)
-        }
-        val finalLocalCount = watchedItemsPreferences.getAllItems(profileId).size
-        Log.d(TAG, "pullSnapshotFromRemote: applied ${remoteWatchedItems.size} snapshot items for profile $profileId finalLocalCount=$finalLocalCount preservedLocal=$hadUnsyncedItems resetDeltaState=$resetDeltaState")
+        Log.d(TAG, "pullSnapshotFromRemote: ${remoteWatchedItems.size} snapshot items for profile $profileId applied=$applied cursor=$cursorBeforeSnapshot")
         return WatchedItemsRemoteSyncResult(
             upsertedItems = remoteWatchedItems.size,
             deletedItems = 0,
-            usedSnapshot = true,
-            preservedLocalItems = hadUnsyncedItems
+            usedSnapshot = true
         )
     }
 
-    suspend fun deleteFromRemote(
-        contentId: String,
-        season: Int?,
-        episode: Int?,
+    /**
+     * Sends the queued deletes of [keys] ([watchedItemKey]), right after an unmark. One marked again meanwhile is off
+     * the queue, and one that cannot be sent stays on it for the next pull.
+     */
+    suspend fun sendDeletesToRemote(
+        keys: Set<String>,
         profileId: Int = profileManager.activeProfileId.value
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
+        syncMutex.withLock { sendDeletesLocked(keys, profileId) }.recorded(profileId)
+    }
+
+    /** Sends the queued deletes of [keys] (null = all) and returns how many. A failure leaves them queued. */
+    private suspend fun sendDeletesLocked(keys: Set<String>?, profileId: Int): Result<Int> = try {
+        val deletes = watchedItemsPreferences.pendingDeletes(keys, profileId)
+        if (deletes.isNotEmpty()) {
             val params = buildJsonObject {
                 put("p_profile_id", profileId)
                 put("p_keys", buildJsonArray {
-                    addJsonObject {
-                        put("content_id", contentId)
-                        if (season != null) put("season", season)
-                        if (episode != null) put("episode", episode)
-                    }
-                })
-                putSyncOriginClientId(syncClientIdentity)
-            }
-            authManager.withJwtRefreshRetry {
-                postgrest.rpc("sync_delete_watched_items", params)
-            }
-
-            Log.d(TAG, "Deleted watched item from remote: $contentId s=$season e=$episode for profile $profileId")
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to delete watched item from remote", e)
-            Result.failure(e)
-        }
-    }.also { pushHealth.record(SyncDomain.WATCHED_ITEMS, profileId, it) }
-
-    suspend fun deleteFromRemoteBatch(
-        contentId: String,
-        episodes: List<Pair<Int, Int>>,
-        profileId: Int = profileManager.activeProfileId.value
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
-            if (episodes.isEmpty()) return@withContext Result.success(Unit)
-
-            val params = buildJsonObject {
-                put("p_profile_id", profileId)
-                put("p_keys", buildJsonArray {
-                    episodes.forEach { (season, episode) ->
+                    deletes.keys.forEach { key ->
+                        val (contentId, season, episode) = parseWatchedItemKey(key)
                         addJsonObject {
                             put("content_id", contentId)
-                            put("season", season)
-                            put("episode", episode)
+                            if (season != null) put("season", season)
+                            if (episode != null) put("episode", episode)
                         }
                     }
                 })
@@ -445,14 +400,14 @@ class WatchedItemsSyncService @Inject constructor(
             authManager.withJwtRefreshRetry {
                 postgrest.rpc("sync_delete_watched_items", params)
             }
-
-            Log.d(TAG, "Batch deleted ${episodes.size} watched items from remote for $contentId profile $profileId")
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to batch delete watched items from remote", e)
-            Result.failure(e)
+            Log.d(TAG, "Deleted ${deletes.size} watched items from remote for profile $profileId")
+            watchedItemsPreferences.settleDeletes(deletes, profileId)
         }
-    }.also { pushHealth.record(SyncDomain.WATCHED_ITEMS, profileId, it) }
+        Result.success(deletes.size)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to delete watched items from remote", e.forLog())
+        Result.failure(e)
+    }
 }

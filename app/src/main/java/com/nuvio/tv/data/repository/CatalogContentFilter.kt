@@ -4,6 +4,7 @@ import android.os.SystemClock
 import com.nuvio.tv.core.contentfilter.ActiveContentFilter
 import com.nuvio.tv.core.contentfilter.TagPriority
 import com.nuvio.tv.core.contentfilter.TitleTagLookup
+import com.nuvio.tv.core.contentfilter.request
 import com.nuvio.tv.core.contentfilter.shown
 import com.nuvio.tv.core.contentfilter.titleRef
 import com.nuvio.tv.core.contentfilter.verdictOf
@@ -99,7 +100,7 @@ class CatalogContentFilter internal constructor(
         }
 
         private suspend fun awaitTags(items: List<MetaPreview>, wait: Boolean) {
-            val pending = items.filter(::waitsForTags).mapNotNullTo(LinkedHashSet()) { it.titleRef() }
+            val pending = items.filter(::waitsForTags).onEach { lookup.request(it, TagPriority.PAGE) }.mapNotNullTo(LinkedHashSet()) { it.titleRef() }
             if (pending.isEmpty()) return
             val budget = if (wait) budgetLeftMs else 0L
             val start = nowMs()

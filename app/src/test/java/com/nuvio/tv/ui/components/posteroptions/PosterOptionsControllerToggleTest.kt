@@ -9,6 +9,7 @@ import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.domain.model.Video
+import com.nuvio.tv.domain.model.WatchProgress
 import com.nuvio.tv.domain.repository.LibraryRepository
 import com.nuvio.tv.domain.repository.MetaRepository
 import com.nuvio.tv.domain.repository.WatchProgressRepository
@@ -18,11 +19,14 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -31,6 +35,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.time.Instant
+import java.time.temporal.ChronoUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PosterOptionsControllerToggleTest {
@@ -128,6 +134,39 @@ class PosterOptionsControllerToggleTest {
     }
 
     @Test
+    fun `series mark leaves unaired episodes unwatched and a series with none aired untouched`() = runTest {
+        val upcoming = Instant.now().plus(7, ChronoUnit.DAYS).toString()
+        val meta = metaWithTwoEpisodes()
+        suspend fun mark(meta: Meta): Pair<Set<String>, List<Int?>> {
+            val seriesIds = MutableStateFlow(emptySet<String>())
+            val marked = mutableListOf<Int?>()
+            val watchProgressRepository = mockk<WatchProgressRepository>(relaxed = true) {
+                coEvery { markAsCompletedBatch(any()) } answers { marked += firstArg<List<WatchProgress>>().map { it.episode } }
+            }
+            val controller = newController(
+                watchProgressRepository = watchProgressRepository,
+                watchedSeriesStateHolder = holderMock(seriesIds, mutableListOf()),
+                metaResult = flowOf(NetworkResult.Success(meta))
+            )
+            val bindScope = CoroutineScope(coroutineContext + Job())
+            controller.bind(bindScope)
+            controller.show(seriesPreview(), addonBaseUrl = null)
+            runCurrent()
+            controller.toggleSeriesWatched()
+            runCurrent()
+            coVerify(exactly = 0) { watchProgressRepository.markAsCompleted(any()) }
+            bindScope.cancel()
+            return seriesIds.value to marked
+        }
+
+        val airing = meta.copy(videos = listOf(meta.videos[0], meta.videos[1].copy(released = upcoming)))
+        assertEquals(setOf(SERIES_ID) to listOf(1), mark(airing))
+
+        val unaired = meta.copy(videos = meta.videos.map { it.copy(released = upcoming) })
+        assertEquals(emptySet<String>() to emptyList<Int>(), mark(unaired))
+    }
+
+    @Test
     fun `anime unmark passes each episode's video id and the type its marks were built with, not the fetch type`() = runTest {
         val seriesIds = MutableStateFlow(setOf(ANIME_ID))
         val watchProgressRepository = mockk<WatchProgressRepository>(relaxed = true)
@@ -198,7 +237,7 @@ class PosterOptionsControllerToggleTest {
 
         assertEquals(false, controller.state.value.isLibraryPending)
         coVerify(exactly = 1) {
-            libraryRepository.toggleDefault(match { it.itemId == MOVIE_ID && it.itemType == "movie" })
+            libraryRepository.setInLibrary(match { it.itemId == MOVIE_ID && it.itemType == "movie" }, true)
         }
         bindScope.cancel()
     }
@@ -225,11 +264,11 @@ class PosterOptionsControllerToggleTest {
         runCurrent()
 
         coVerify(exactly = 1) {
-            libraryRepository.toggleDefault(match {
+            libraryRepository.setInLibrary(match {
                 it.poster == PORTRAIT_URL &&
                     it.posterShape == PosterShape.POSTER &&
                     it.addonBaseUrl == "https://addon.example"
-            })
+            }, true)
         }
         bindScope.cancel()
     }
@@ -268,7 +307,7 @@ class PosterOptionsControllerToggleTest {
     @Test
     fun `library toggle failure resets pending without leaving state behind`() = runTest {
         val libraryRepository = baseLibraryMock().apply {
-            coEvery { toggleDefault(any()) } throws IllegalStateException("library write failed")
+            coEvery { setInLibrary(any(), any()) } throws IllegalStateException("library write failed")
         }
         val controller = newController(libraryRepository = libraryRepository)
         val bindScope = CoroutineScope(coroutineContext + Job())
@@ -305,6 +344,151 @@ class PosterOptionsControllerToggleTest {
         bindScope.cancel()
     }
 
+    @Test
+    fun `leaving the screen before the mark is saved reverts it and writes nothing`() = runTest {
+        // The id lookup is still running when the screen goes.
+        val slowLookup = mockk<TmdbService>(relaxed = true) { coEvery { tmdbToImdb(any(), any()) } returns null }
+        val watchProgressRepository = mockk<WatchProgressRepository>(relaxed = true) {
+            every { isWatched(any(), any(), any()) } returns flowOf(false)
+        }
+        val seriesIds = MutableStateFlow(emptySet<String>())
+        fun controller() = newController(
+            watchProgressRepository = watchProgressRepository,
+            watchedSeriesStateHolder = holderMock(seriesIds, mutableListOf()),
+            metaResult = flowOf(NetworkResult.Success(metaWithTwoEpisodes())),
+            tmdbService = slowLookup
+        )
+        val filmScope = CoroutineScope(coroutineContext + Job())
+        val seriesScope = CoroutineScope(coroutineContext + Job())
+        val film = controller().apply { bind(filmScope); show(moviePreview().copy(id = "tmdb:1"), addonBaseUrl = null) }
+        val series = controller().apply { bind(seriesScope); show(seriesPreview().copy(id = "tmdb:2"), addonBaseUrl = null) }
+        runCurrent()
+        coEvery { slowLookup.tmdbToImdb(any(), any()) } coAnswers { awaitCancellation() }
+
+        film.toggleMovieWatched()
+        series.toggleSeriesWatched()
+        runCurrent()
+        assertEquals(setOf("tmdb:2"), seriesIds.value)
+        filmScope.cancel()
+        seriesScope.cancel()
+        runCurrent()
+
+        coVerify(exactly = 1) { watchProgressRepository.revertOptimisticWatchedMovie(setOf("tmdb:1"), add = true) }
+        assertEquals(emptySet<String>(), seriesIds.value)
+        coVerify(exactly = 0) { watchProgressRepository.markAsCompleted(any()) }
+        coVerify(exactly = 0) { watchProgressRepository.markAsCompletedBatch(any()) }
+    }
+
+    @Test
+    fun `leaving the screen while the mark is being saved lets it finish and keeps the badge`() = runTest {
+        val disk = CompletableDeferred<Unit>()
+        var saved = 0
+        val watchProgressRepository = mockk<WatchProgressRepository>(relaxed = true) {
+            every { isWatched(any(), any(), any()) } returns flowOf(false)
+            coEvery { markAsCompleted(any()) } coAnswers { disk.await(); saved++ }
+            coEvery { markAsCompletedBatch(any()) } coAnswers { disk.await(); saved++ }
+        }
+        val seriesIds = MutableStateFlow(emptySet<String>())
+        val controller = newController(
+            watchProgressRepository = watchProgressRepository,
+            watchedSeriesStateHolder = holderMock(seriesIds, mutableListOf()),
+            metaResult = flowOf(NetworkResult.Success(metaWithTwoEpisodes()))
+        )
+        val bindScope = CoroutineScope(coroutineContext + Job())
+        controller.bind(bindScope)
+        controller.show(moviePreview(), addonBaseUrl = null)
+        runCurrent()
+        controller.toggleMovieWatched()
+        runCurrent()
+        controller.show(seriesPreview(), addonBaseUrl = null)
+        runCurrent()
+        controller.toggleSeriesWatched()
+        runCurrent()
+
+        bindScope.cancel()
+        disk.complete(Unit)
+        runCurrent()
+
+        assertEquals(2, saved)
+        assertEquals(setOf(SERIES_ID), seriesIds.value)
+        coVerify(exactly = 0) { watchProgressRepository.revertOptimisticWatchedMovie(any(), any()) }
+    }
+
+    @Test
+    fun `leaving the screen around an unmark reverts it before the write, and lets a started write finish`() = runTest {
+        for (metaLoads in listOf(true, false)) {
+            val lookup = CompletableDeferred<Unit>()
+            val disk = CompletableDeferred<Unit>()
+            var removed = 0
+            val watchProgressRepository = mockk<WatchProgressRepository>(relaxed = true) {
+                every { isWatched(any(), any(), any()) } returns flowOf(true)
+                coEvery { removeFromHistory(any(), any(), any(), any(), any()) } coAnswers { disk.await(); removed++ }
+                coEvery { removeFromHistoryBatch(any(), any(), any(), any()) } coAnswers { disk.await(); removed++ }
+            }
+            val seriesIds = MutableStateFlow(setOf(SERIES_ID, ANIME_ID))
+            fun controller(gated: Boolean) = newController(
+                watchProgressRepository = watchProgressRepository,
+                watchedSeriesStateHolder = holderMock(seriesIds, mutableListOf()),
+                metaResult = flow {
+                    if (gated) lookup.await()
+                    emit(if (metaLoads) NetworkResult.Success(metaWithTwoEpisodes()) else NetworkResult.Error("addon down"))
+                }
+            )
+            val bindScope = CoroutineScope(coroutineContext + Job())
+            val early = controller(gated = true).apply { bind(bindScope); show(animePreview(), addonBaseUrl = null) }
+            val late = controller(gated = false).apply { bind(bindScope); show(seriesPreview(), addonBaseUrl = null) }
+            val film = controller(gated = false).apply { bind(bindScope); show(moviePreview(), addonBaseUrl = null) }
+            runCurrent()
+            early.toggleSeriesWatched()
+            late.toggleSeriesWatched()
+            film.toggleMovieWatched()
+            runCurrent()
+            assertEquals(emptySet<String>(), seriesIds.value)
+
+            bindScope.cancel()
+            disk.complete(Unit)
+            runCurrent()
+
+            assertEquals(setOf(ANIME_ID), seriesIds.value)
+            assertEquals(2, removed)
+            coVerify(exactly = 0) { watchProgressRepository.revertOptimisticWatchedMovie(any(), any()) }
+        }
+    }
+
+    @Test
+    fun `a title opened again while its toggle is being saved takes no second one`() = runTest {
+        val fetch = CompletableDeferred<Unit>()
+        val updates = mutableListOf<Set<String>>()
+        val seriesIds = MutableStateFlow(emptySet<String>())
+        val controller = newController(
+            watchedSeriesStateHolder = holderMock(seriesIds, updates),
+            metaResult = flow { fetch.await(); emit(NetworkResult.Success(metaWithTwoEpisodes())) }
+        )
+        val bindScope = CoroutineScope(coroutineContext + Job())
+        controller.bind(bindScope)
+        controller.show(seriesPreview(), addonBaseUrl = null)
+        runCurrent()
+        controller.toggleSeriesWatched()
+        runCurrent()
+        controller.dismiss()
+
+        controller.show(moviePreview(), addonBaseUrl = null)
+        runCurrent()
+        assertEquals(false, controller.state.value.isWatchedPending)
+        controller.show(seriesPreview(), addonBaseUrl = null)
+        runCurrent()
+        assertEquals(true, controller.state.value.isWatchedPending)
+        controller.toggleSeriesWatched()
+        runCurrent()
+        assertEquals(listOf(setOf(SERIES_ID)), updates)
+
+        fetch.complete(Unit)
+        runCurrent()
+        assertEquals(false, controller.state.value.isWatchedPending)
+        assertEquals(setOf(SERIES_ID), seriesIds.value)
+        bindScope.cancel()
+    }
+
     private fun holderMock(
         seriesIds: MutableStateFlow<Set<String>>,
         updates: MutableList<Set<String>>
@@ -330,7 +514,8 @@ class PosterOptionsControllerToggleTest {
         watchedSeriesStateHolder: WatchedSeriesStateHolder = mockk(relaxed = true) {
             every { fullyWatchedSeriesIds } returns MutableStateFlow(emptySet<String>())
         },
-        metaResult: kotlinx.coroutines.flow.Flow<NetworkResult<Meta>> = flowOf(NetworkResult.Error("no meta"))
+        metaResult: kotlinx.coroutines.flow.Flow<NetworkResult<Meta>> = flowOf(NetworkResult.Error("no meta")),
+        tmdbService: TmdbService = mockk(relaxed = true)
     ): PosterOptionsController {
         val metaRepository = mockk<MetaRepository>(relaxed = true) {
             every { getMetaFromPrimaryAddon(any(), any()) } returns metaResult
@@ -340,7 +525,7 @@ class PosterOptionsControllerToggleTest {
             watchProgressRepository = watchProgressRepository,
             metaRepository = metaRepository,
             watchedSeriesStateHolder = watchedSeriesStateHolder,
-            tmdbService = mockk<TmdbService>(relaxed = true)
+            tmdbService = tmdbService
         )
     }
 

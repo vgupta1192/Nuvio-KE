@@ -1,5 +1,6 @@
 package com.nuvio.tv.ui.screens.profile
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,6 +31,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
@@ -51,17 +54,38 @@ import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
 
+/** What the cards say of the photo sent: where it goes, what OK does, that it was not saved, and what it is. */
+internal class PhotoUploadWords(
+    @StringRes val stepConfirm: Int,
+    @StringRes val confirmBody: Int,
+    @StringRes val confirm: Int,
+    @StringRes val failed: Int,
+    @StringRes val picture: Int
+)
+
+private val PROFILE_PHOTO_WORDS = PhotoUploadWords(
+    stepConfirm = R.string.photo_upload_step_confirm,
+    confirmBody = R.string.photo_upload_confirm_body,
+    confirm = R.string.photo_upload_confirm_add,
+    failed = PhotoUploadNotice.Failed.message,
+    picture = R.string.profile_my_photo
+)
+
 /**
- * Add from phone's overlays (sandbox u44 stages 3 and 5), composed while the profile editor is
- * open: the QR card while [controller]'s page runs, and the TV confirm for a photo that has
+ * Add from phone's overlays (sandbox u44 stages 3 and 5), composed while the profile editor or the poster maker's
+ * Photos tab (Spec 212, with its own [words]) is open: the QR card while [controller]'s page runs, and the TV confirm for a photo that has
  * arrived. Each is a focusable Popup (its own window, so the in-app screensaver pauses, as
  * PhoneManageHost); the QR card keeps the screen on. Leaving composition (Back out of the editor,
- * its exit) and ON_STOP (Home) close the session; a confirm made after the 10-minute lifetime closed
+ * its exit, another tab) and ON_STOP (Home) close the session; a confirm made after the 10-minute lifetime closed
  * the card reports its outcome to [onClosedNotice] (the caller's toast). An outcome landing after a
  * close (Back, Home, editor exit) is dropped by the controller.
  */
 @Composable
-internal fun PhotoUploadHost(controller: PhotoUploadController, onClosedNotice: (PhotoUploadNotice) -> Unit) {
+internal fun PhotoUploadHost(
+    controller: PhotoUploadController,
+    words: PhotoUploadWords = PROFILE_PHOTO_WORDS,
+    onClosedNotice: (PhotoUploadNotice) -> Unit
+) {
     val state by controller.state.collectAsStateWithLifecycle()
 
     DisposableEffect(controller) {
@@ -84,7 +108,8 @@ internal fun PhotoUploadHost(controller: PhotoUploadController, onClosedNotice: 
             onDismissRequest = controller::close,
             properties = PopupProperties(focusable = true)
         ) {
-            QrUploadCard(url = url, notice = state.notice)
+            // Its window stays under the confirm, empty: the card comes back when the photo is discarded, or was not saved.
+            if (state.pending == null && !state.isSaving) QrUploadCard(url, state.notice, words) else Box(Modifier.keepScreenOn())
         }
     }
 
@@ -96,6 +121,7 @@ internal fun PhotoUploadHost(controller: PhotoUploadController, onClosedNotice: 
         ) {
             ConfirmUploadCard(
                 photo = photo,
+                words = words,
                 onAdd = { controller.confirm(photo.id) },
                 onDiscard = { controller.discard(photo.id) }
             )
@@ -105,7 +131,7 @@ internal fun PhotoUploadHost(controller: PhotoUploadController, onClosedNotice: 
 
 /** Stage 3: the QR, the three steps, the address and the status line ("Waiting for a photo", or the last outcome). */
 @Composable
-private fun QrUploadCard(url: String, notice: PhotoUploadNotice?) {
+private fun QrUploadCard(url: String, notice: PhotoUploadNotice?, words: PhotoUploadWords) {
     val qr = remember(url) { QrCodeGenerator.generate(url, QR_BITMAP_SIZE, margin = 1).asImageBitmap() }
     UploadDim(modifier = Modifier.keepScreenOn()) {
         Row(
@@ -139,11 +165,12 @@ private fun QrUploadCard(url: String, notice: PhotoUploadNotice?) {
                 ) {
                     UploadStep(1, stringResource(R.string.photo_upload_step_scan))
                     UploadStep(2, stringResource(R.string.photo_upload_step_crop))
-                    UploadStep(3, stringResource(R.string.photo_upload_step_confirm))
+                    UploadStep(3, stringResource(words.stepConfirm))
                 }
                 Text(
                     text = url,
-                    style = NuvioTheme.textStyles.signInCode,
+                    // Left to right in every language, or its last slash is drawn first.
+                    style = NuvioTheme.textStyles.signInCode.copy(textDirection = TextDirection.Ltr),
                     color = NuvioPrimitives.white,
                     modifier = Modifier
                         .padding(top = SECTION_GAP)
@@ -151,7 +178,7 @@ private fun QrUploadCard(url: String, notice: PhotoUploadNotice?) {
                         .background(NuvioPrimitives.white.copy(alpha = 0.08f))
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                 )
-                UploadStatus(notice = notice, modifier = Modifier.padding(top = SECTION_GAP))
+                UploadStatus(notice = notice, words = words, modifier = Modifier.padding(top = SECTION_GAP))
             }
         }
     }
@@ -179,10 +206,16 @@ private fun UploadStep(number: Int, text: String) {
 
 /** `.u44wait`: a dot (green while waiting or after an add, red after a failure) and the line. */
 @Composable
-private fun UploadStatus(notice: PhotoUploadNotice?, modifier: Modifier = Modifier) {
+private fun UploadStatus(notice: PhotoUploadNotice?, words: PhotoUploadWords, modifier: Modifier = Modifier) {
     val ok = notice == null || notice == PhotoUploadNotice.Added
     val dot = if (ok) NuvioTheme.colors.Success else NuvioTheme.colors.Error
-    val text = stringResource(notice?.message ?: R.string.photo_upload_waiting)
+    val text = stringResource(
+        when (notice) {
+            null -> R.string.photo_upload_waiting
+            PhotoUploadNotice.Failed -> words.failed
+            else -> notice.message
+        }
+    )
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
@@ -198,9 +231,9 @@ private fun UploadStatus(notice: PhotoUploadNotice?, modifier: Modifier = Modifi
     }
 }
 
-/** Stage 5: the photo as it will show (a circle, or 16:9), Add to My photos (focused) and Discard. */
+/** Stage 5: the photo as it will show (a circle, 16:9, or a poster), the button that keeps it (focused) and Discard. */
 @Composable
-private fun ConfirmUploadCard(photo: PendingPhoto, onAdd: () -> Unit, onDiscard: () -> Unit) {
+private fun ConfirmUploadCard(photo: PendingPhoto, words: PhotoUploadWords, onAdd: () -> Unit, onDiscard: () -> Unit) {
     val addFocus = remember(photo.id) { FocusRequester() }
     LaunchedEffect(photo.id) { addFocus.requestFocusAfterFrames() }
     val context = LocalContext.current
@@ -212,14 +245,15 @@ private fun ConfirmUploadCard(photo: PendingPhoto, onAdd: () -> Unit, onDiscard:
             val shape = if (photo.kind == MyPhotoKind.Avatar) CircleShape else RoundedCornerShape(10.dp)
             AsyncImage(
                 model = remember(photo.id) { ImageRequest.Builder(context).data(photo.jpeg).build() },
-                contentDescription = stringResource(R.string.profile_my_photo),
+                contentDescription = stringResource(words.picture),
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .then(
-                        if (photo.kind == MyPhotoKind.Avatar) {
-                            Modifier.size(CONFIRM_AVATAR_SIZE)
-                        } else {
-                            Modifier.size(CONFIRM_BACKGROUND_WIDTH, CONFIRM_BACKGROUND_WIDTH * 9 / 16)
+                    .size(
+                        when (photo.kind) {
+                            MyPhotoKind.Avatar -> CONFIRM_AVATAR_SIZE
+                            MyPhotoKind.Background -> CONFIRM_BACKGROUND_SIZE
+                            MyPhotoKind.Poster -> CONFIRM_POSTER_SIZE
+                            MyPhotoKind.Landscape -> CONFIRM_LANDSCAPE_SIZE
                         }
                     )
                     .clip(shape)
@@ -233,7 +267,7 @@ private fun ConfirmUploadCard(photo: PendingPhoto, onAdd: () -> Unit, onDiscard:
                 modifier = Modifier.padding(top = 16.dp)
             )
             CardBody(
-                stringResource(R.string.photo_upload_confirm_body),
+                stringResource(words.confirmBody),
                 modifier = Modifier.padding(top = 6.dp),
                 textAlign = TextAlign.Center
             )
@@ -242,7 +276,7 @@ private fun ConfirmUploadCard(photo: PendingPhoto, onAdd: () -> Unit, onDiscard:
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 MarqueePrimaryButton(
-                    label = stringResource(R.string.photo_upload_confirm_add),
+                    label = stringResource(words.confirm),
                     icon = null,
                     onClick = onAdd,
                     focusRequester = addFocus,
@@ -301,5 +335,8 @@ private val QR_RADIUS = 14.dp
 private const val QR_FILL = 0.88f
 private const val QR_BITMAP_SIZE = 512
 private val CONFIRM_CARD_WIDTH = 400.dp
-private val CONFIRM_AVATAR_SIZE = 132.dp
-private val CONFIRM_BACKGROUND_WIDTH = 288.dp
+private val CONFIRM_AVATAR_SIZE = DpSize(132.dp, 132.dp)
+private val CONFIRM_BACKGROUND_SIZE = DpSize(288.dp, 162.dp)
+// Sandbox spec-212-poster-maker, ph-confirm and ph-land.
+private val CONFIRM_POSTER_SIZE = DpSize(160.dp, 240.dp)
+private val CONFIRM_LANDSCAPE_SIZE = DpSize(320.dp, 180.dp)

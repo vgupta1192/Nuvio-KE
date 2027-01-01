@@ -42,6 +42,7 @@ data class CachedNextUpItem(
     val releaseTimestamp: Long? = null,
     val isReleaseAlert: Boolean = false,
     val isNewSeasonRelease: Boolean = false,
+    val isPremiere: Boolean = false,
     val seedSeason: Int? = null,
     val seedEpisode: Int? = null,
     val contentLanguage: String? = null
@@ -56,6 +57,7 @@ fun CachedNextUpItem.toNextUpInfo(
     hasAired: Boolean = this.hasAired,
     isReleaseAlert: Boolean = this.isReleaseAlert,
     isNewSeasonRelease: Boolean = this.isNewSeasonRelease,
+    isPremiere: Boolean = this.isPremiere,
     sortTimestamp: Long = this.sortTimestamp
 ): NextUpInfo = NextUpInfo(
     contentId = contentId,
@@ -81,6 +83,7 @@ fun CachedNextUpItem.toNextUpInfo(
     releaseTimestamp = releaseTimestamp,
     isReleaseAlert = isReleaseAlert,
     isNewSeasonRelease = isNewSeasonRelease,
+    isPremiere = isPremiere,
     seedSeason = seedSeason,
     seedEpisode = seedEpisode,
     contentLanguage = contentLanguage

@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import com.nuvio.tv.core.backup.BackupFixtures.INSTALLED
 import com.nuvio.tv.core.backup.BackupFixtures.header
+import com.nuvio.tv.livetv.data.ChannelIdentity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import okio.buffer
@@ -31,7 +32,7 @@ class BackupExportTest {
     private val filesDir = File(root, "files").apply { mkdirs() }
     private val target = File(root, "out.tmp")
     private val sharedPrefs = mapOf("app_locale" to mapOf("tag" to "en"))
-    private val snapshot = BackupSnapshot(filesDir) { sharedPrefs[it].orEmpty() }
+    private val snapshot = BackupSnapshot(filesDir, { sharedPrefs[it].orEmpty() })
     private val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 9)
 
     @After
@@ -109,6 +110,44 @@ class BackupExportTest {
         val photos = ok.body.entries.filterIsInstance<BackupEntry.Photo>()
         assertEquals(listOf(BackupFixtures.PHOTO_NAME), photos.map { it.name })
         assertTrue(jpeg.contentEquals(Base64.decode(photos.single().data)))
+    }
+
+    @Test
+    fun `a built-in subtitle font and Default are exported, a phone-sent font is not`() {
+        fun player(profile: Int, id: String?) = dataStore(
+            "datastore/player_settings${if (profile == 1) "" else "_p$profile"}.preferences_pb",
+            if (id == null) preferencesOf(intPreferencesKey("subtitle_size") to 120)
+            else preferencesOf(stringPreferencesKey("subtitle_font_id") to id, stringPreferencesKey("subtitle_font_name") to "Name"),
+        )
+        player(1, "builtin-inter")
+        player(2, "font-1-abc")
+        export()
+        assertEquals(mapOf("subtitle_font_id" to BackupValue.Str("builtin-inter")), readBack().prefs("player_settings", 1))
+        assertEquals(emptyMap<String, BackupValue>(), readBack().prefs("player_settings", 2))
+
+        player(1, null)
+        File(filesDir, "datastore/player_settings_p2.preferences_pb").delete()
+        export()
+        assertEquals(mapOf("subtitle_size" to BackupValue.IntValue(120), "subtitle_font_id" to BackupValue.Str("")), readBack().prefs("player_settings", 1))
+        assertEquals(mapOf("subtitle_font_id" to BackupValue.Str("")), readBack().prefs("player_settings", 2))
+    }
+
+    @Test
+    fun `the record of ratings sent to a tracker stays out`() {
+        dataStore(
+            "datastore/scout.preferences_pb",
+            preferencesOf(stringPreferencesKey("picks") to "x", stringPreferencesKey("simkl_sent") to "s", stringPreferencesKey("wetrakr_sent") to "w"),
+        )
+        export()
+        assertEquals(mapOf("picks" to BackupValue.Str("x")), readBack().prefs("scout", 1))
+    }
+
+    @Test
+    fun `picked artwork is in a backup without a PIN, for every profile`() {
+        dataStore("datastore/artwork_picks_p2.preferences_pb", preferencesOf(stringPreferencesKey("titles") to "[]"))
+        export()
+        assertEquals(mapOf("titles" to BackupValue.Str("[]")), readBack().prefs("artwork_picks", 2))
+        assertEquals(emptyMap<String, BackupValue>(), readBack().prefs("artwork_picks", 1))
     }
 
     @Test
@@ -279,4 +318,70 @@ class BackupExportTest {
     }
 
     private fun gunzipped(): String = BackupFixtures.gunzip(target.readBytes())
+
+    // Spec 220 D11: channel keys saved by 1.4.0 or older could hold a stream address, which carries logins.
+
+    private val streamUrl = "http://tv.example.net/live/user/pass/101.ts"
+    private val oldKey = "s#url:$streamUrl"
+    private val newKey = ChannelIdentity.m3uKey("s", null, streamUrl)
+
+    private fun liveTv(favorites: String = """["$oldKey","s#id:a"]""") = preferencesOf(
+        stringPreferencesKey("favorites") to favorites,
+        stringPreferencesKey("recents") to """[{"key":"$oldKey","atMs":5}]""",
+        booleanPreferencesKey("enabled") to false,
+    )
+
+    @Test
+    fun `a backup without a PIN holds no stream address from any Live TV store`() {
+        dataStore("datastore/live_tv.preferences_pb", liveTv())
+        // Profile 2's main file is damaged: its values come from the shadow copy, in the old form too.
+        dataStore("datastore/live_tv_p2.preferences_pb.bak", liveTv())
+        File(filesDir, "datastore/live_tv_p2.preferences_pb").writeText("not a proto")
+        text("livetv/hidden.json", """{"version":1,"keys":["$oldKey"]}""")
+        text(
+            "livetv/epg-overrides.json",
+            """{"$oldKey":{"ref":{"epgSourceId":"g","epgChannelId":"c"}},"s#id:a":{"ref":{"epgSourceId":"g","epgChannelId":"$streamUrl"}},"s#id:b":{}}"""
+        )
+        text("livetv/learned-provider-ids.json", """{"$oldKey":["sam-in4000600q"]}""")
+        export()
+        val ok = readBack()
+        assertFalse(ok.body.entries.any { "tv.example.net" in it.toString() })
+        for (profile in listOf(1, 2)) {
+            val values = ok.prefs("live_tv", profile)!!
+            assertEquals(BackupValue.Str("""["$newKey","s#id:a"]"""), values["favorites"])
+            assertEquals(BackupValue.Str("""[{"key":"$newKey","atMs":5}]"""), values["recents"])
+            assertEquals(BackupValue.Bool(false), values["enabled"])
+        }
+        val files = ok.body.entries.filterIsInstance<BackupEntry.TextFile>().associate { it.store to it.text }
+        assertEquals("""{"version":1,"keys":["$newKey"]}""", files["livetv/hidden.json"])
+        // The guide whose own id is an address is left out; "no guide" stays.
+        assertEquals("""{"$newKey":{"ref":{"epgSourceId":"g","epgChannelId":"c"}},"s#id:b":{}}""", files["livetv/epg-overrides.json"])
+        assertEquals("""{"$newKey":["sam-in4000600q"]}""", files["livetv/learned-provider-ids.json"])
+    }
+
+    @Test
+    fun `an unreadable Live TV value or file is left out alone`() {
+        dataStore("datastore/live_tv.preferences_pb", liveTv(favorites = "[$oldKey"))
+        text("livetv/hidden.json", """{"keys":["$oldKey"""")
+        text("livetv/learned-provider-ids.json", """{"s#id:a":["sam-in4000600q"]}""")
+        export()
+        val ok = readBack()
+        assertEquals(setOf("recents", "enabled"), ok.prefs("live_tv", 1)!!.keys)
+        assertEquals(listOf("livetv/learned-provider-ids.json"), ok.body.entries.filterIsInstance<BackupEntry.TextFile>().map { it.store })
+    }
+
+    @Test
+    fun `a profile's channel limit is exported whole, choice before marker, free of addresses`() {
+        val choice = """{"limited":true,"categories":["kids"],"channels":["$newKey"],"names":{"$newKey":"Toon Town"}}"""
+        dataStore("datastore/profile_live_channels_p2.preferences_pb", preferencesOf(stringPreferencesKey("choice") to choice))
+        dataStore("datastore/live_tv_p2.preferences_pb", preferencesOf(booleanPreferencesKey("live_channels_limited") to true))
+        export()
+        val ok = readBack()
+        assertEquals(mapOf("choice" to BackupValue.Str(choice)), ok.prefs("profile_live_channels", 2))
+        assertEquals(mapOf("live_channels_limited" to BackupValue.Bool(true)), ok.prefs("live_tv", 2))
+        assertFalse("://" in ok.prefs("profile_live_channels", 2).toString())
+        // A restore cut between the two converges only in this order (Spec 220 D10).
+        val ids = BackupCatalog.stores.map { it.id }
+        assertTrue(ids.indexOf("profile_live_channels") < ids.indexOf("live_tv"))
+    }
 }

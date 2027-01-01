@@ -52,6 +52,8 @@ import com.nuvio.tv.R
 import com.nuvio.tv.core.tmdb.TmdbEntityHeader
 import com.nuvio.tv.core.tmdb.TmdbEntityKind
 import com.nuvio.tv.domain.model.MetaPreview
+import com.nuvio.tv.ui.artwork.LocalArtworkPicks
+import com.nuvio.tv.ui.artwork.pickedBackdrop
 import com.nuvio.tv.ui.components.errorStateText
 import com.nuvio.tv.ui.components.marquee.BACKDROP_FOCAL
 import com.nuvio.tv.ui.components.marquee.FACT_SEPARATOR
@@ -78,11 +80,13 @@ import com.nuvio.tv.ui.screens.home.MarqueeContextLine
 import com.nuvio.tv.ui.screens.home.MarqueeHomeContent
 import com.nuvio.tv.ui.screens.home.MarqueeRowItem
 import com.nuvio.tv.ui.screens.home.MarqueeRowTitle
+import com.nuvio.tv.ui.screens.home.backdropArtOf
 import com.nuvio.tv.ui.screens.home.heroBackdropOf
 import com.nuvio.tv.ui.screens.home.isWatchedTitle
 import com.nuvio.tv.ui.screens.home.usesLandscapeCards
 import com.nuvio.tv.ui.screens.search.DiscoverRowTitle
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -296,7 +300,7 @@ private fun EntityEmptyState(header: TmdbEntityHeader, subline: String?, breadcr
 private fun EntityName(name: String) {
     Text(
         text = name,
-        style = NuvioTheme.textStyles.displayHero,
+        style = NuvioTheme.textStyles.displayHero.forContent(),
         color = NuvioTheme.colors.TextPrimary,
         maxLines = 2,
         overflow = TextOverflow.Ellipsis
@@ -398,11 +402,14 @@ private fun EntityHeaderFrame(
     val header = state.data.header
     val firstRow = homeState.modernHomePresentation.rows.list.firstOrNull()
     // The rows open on the same art: MarqueeHomeContent's first frame shows the last displayed backdrop.
-    val backdrop = heroBackdropOf(firstRow?.items?.list?.firstOrNull()?.heroPreview)
+    val firstItem = firstRow?.items?.list?.firstOrNull()
+    val picks = LocalArtworkPicks.current
+    val backdrop = remember(firstItem, picks) { backdropArtOf(firstItem, heroBackdropOf(firstItem?.heroPreview), picks) }
     LaunchedEffect(backdrop) {
-        if (!backdrop.isNullOrBlank()) HeroBackdropState.lastDisplayedUrl = backdrop
+        if (backdrop != null) HeroBackdropState.lastDisplayed = backdrop
     }
-    val accent = rememberAmbientAccentProvider(backdrop)
+    val pickedBackdrop = remember(backdrop, picks) { picks.pickedBackdrop(backdrop) }
+    val accent = rememberAmbientAccentProvider(backdrop?.url, pickedBackdrop)
 
     var descriptionTruncated by remember { mutableStateOf(false) }
     var descriptionLaidOut by remember { mutableStateOf(false) }
@@ -430,7 +437,12 @@ private fun EntityHeaderFrame(
             .fillMaxSize()
             .graphicsLayer { alpha = if (deciding) 0f else 1f }
     ) {
-        MarqueeBackdropImage(url = backdrop, focal = BACKDROP_FOCAL, modifier = Modifier.fillMaxSize())
+        MarqueeBackdropImage(
+            url = backdrop?.url,
+            pickedUrl = pickedBackdrop,
+            focal = BACKDROP_FOCAL,
+            modifier = Modifier.fillMaxSize()
+        )
         Box(
             modifier = Modifier
                 .fillMaxSize()

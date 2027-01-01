@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -50,19 +49,23 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
+import com.nuvio.tv.livetv.data.LiveReminderId
 import com.nuvio.tv.livetv.data.localDayStartMs
+import com.nuvio.tv.livetv.parse.EpgProgramme
 import com.nuvio.tv.livetv.player.LiveTuneState
 import com.nuvio.tv.ui.components.marquee.FACT_SEPARATOR
 import com.nuvio.tv.ui.components.marquee.MarqueeEyebrow
@@ -72,7 +75,10 @@ import com.nuvio.tv.ui.components.marquee.rememberMarqueeLongPress
 import com.nuvio.tv.ui.screens.detail.formatWeekdayDayMonth
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.LocalFastHorizontalNavigationEnabled
+import com.nuvio.tv.ui.util.bidiIsolate
+import com.nuvio.tv.ui.util.dpadEndKey
 import java.text.DateFormat
 import java.time.Instant
 import java.time.ZoneId
@@ -115,7 +121,7 @@ internal class GuideCursor {
      * An explicit focus wins over a pending restart (search closing back onto the row it left, Spec 111).
      */
     fun focus(key: String, rows: List<LiveRow>, guide: GuideRows, nowMs: Long): Boolean {
-        val index = rows.indexOfFirst { it.channel.key == key }
+        val index = rows.indexOfKey(key)
         if (index < 0) return false
         restartPending = false
         val slots = guide.row(key)
@@ -149,7 +155,7 @@ internal class GuideCursor {
             if (openKey == null || !focus(openKey, rows, guide, nowMs)) focus(rows.first().channel.key, rows, guide, nowMs)
             return
         }
-        val index = rows.indexOfFirst { it.channel.key == key }
+        val index = rows.indexOfKey(key)
         val shown = if (index >= 0) index else lastIndex.coerceAtMost(rows.lastIndex)
         val shownKey = rows[shown].channel.key
         val m = move
@@ -170,7 +176,7 @@ internal class GuideCursor {
     /** Up/Down ([delta] ±1) or a page (CH ±) keeping the time; false at the list's end. */
     fun step(rows: List<LiveRow>, guide: GuideRows, delta: Int): Boolean {
         val m = move ?: return false
-        val from = rows.indexOfFirst { it.channel.key == key }
+        val from = rows.indexOfKey(key)
         if (from < 0) return false
         val to = (from + delta).coerceIn(0, rows.lastIndex)
         if (to == from) return false
@@ -186,7 +192,7 @@ internal class GuideCursor {
  * The band (`.s67band`): beside the picture (the screen draws it at the band's picture size; this adds
  * its chrome and the tuned channel's caption) the focused programme, or the focused channel when its
  * row shows none: eyebrow "CH n · channel · category", title, times (the airing one with progress and
- * minutes left), the key hints for what OK and Back do there (Q3, Q5); while [searching], Back closes
+ * minutes left), the key hints for what OK and Back do there (Q3, Q5; a programme in [reminders] says OK removes it); while [searching], Back closes
  * search once at now and Hold OK's hint gives way (Spec 111 stage 7); else at now Back goes to the
  * filters (BACK Filters, Spec 111 D7, D16).
  */
@@ -200,6 +206,7 @@ internal fun LiveTvGuideBand(
     tunedNumber: String?,
     nowMs: Long,
     timeFormat: DateFormat,
+    reminders: Set<LiveReminderId>,
     modifier: Modifier = Modifier,
     searching: Boolean = false
 ) {
@@ -218,7 +225,7 @@ internal fun LiveTvGuideBand(
                 )
                 Text(
                     text = listOfNotNull(tunedName, tunedNumber?.let { stringResource(R.string.live_tv_channel_number, it) })
-                        .joinToString(FACT_SEPARATOR),
+                        .joinToString(FACT_SEPARATOR, transform = ::bidiIsolate),
                     style = NuvioTheme.textStyles.caption.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
                     color = NuvioPrimitives.white,
                     maxLines = 1,
@@ -231,7 +238,7 @@ internal fun LiveTvGuideBand(
             LiveTvPictureHead(tune = tune, channelKey = tune.channel?.key, radius = live.guideBandRadius, modifier = Modifier.fillMaxSize())
         }
         // Read here, not in the screen: a move recomposes the band and the grid only.
-        val row = rows.firstOrNull { it.channel.key == cursor.key } ?: return@Row
+        val row = rows.rowOf(cursor.key) ?: return@Row
         val slot = cursor.slot(guide)
         val move = cursor.move
         val atNow = move == null || LiveTvGuideGrid.atNow(guide.row(row.channel.key), move, nowMs, guide.bounds)
@@ -246,14 +253,14 @@ internal fun LiveTvGuideBand(
             MarqueeEyebrow(
                 text = listOfNotNull(
                     row.number.takeIf { it.isNotEmpty() }?.let { stringResource(R.string.live_tv_channel_number, it) },
-                    row.channel.shownName,
+                    row.shownName,
                     p?.category ?: row.category
-                ).joinToString(FACT_SEPARATOR),
+                ).joinToString(FACT_SEPARATOR, transform = ::bidiIsolate),
                 accent = { live.accent }
             )
             Text(
-                text = p?.title ?: row.channel.shownName,
-                style = NuvioTheme.textStyles.panelStateTitle,
+                text = p?.title ?: row.shownName,
+                style = NuvioTheme.textStyles.panelStateTitle.forContent(),
                 color = NuvioPrimitives.white,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -277,9 +284,14 @@ internal fun LiveTvGuideBand(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                if (LiveTvGuideGrid.okWatches(slot, nowMs)) {
-                    LiveTvKeyHint(listOf(stringResource(R.string.live_tv_hint_ok)), stringResource(R.string.live_tv_hint_watch))
+                val ok = when (LiveTvGuideGrid.okDoes(slot, nowMs)) {
+                    GuideOk.WATCH -> R.string.live_tv_hint_watch
+                    GuideOk.REMIND ->
+                        if (p != null && LiveReminderId(row.channel.key, p.startMs) in reminders) R.string.live_tv_hint_remove_reminder
+                        else R.string.live_tv_hint_remind_me
+                    null -> null
                 }
+                ok?.let { LiveTvKeyHint(listOf(stringResource(R.string.live_tv_hint_ok)), stringResource(it)) }
                 if (!searching) {
                     LiveTvKeyHint(listOf(stringResource(R.string.live_tv_hint_hold_ok)), stringResource(R.string.live_tv_hint_options))
                 }
@@ -357,7 +369,8 @@ private fun guideDuration(ms: Long): String {
  * the shown day, else the filters ([onUpFromTop]); Back away from now returns to now (Q5). A day chip
  * (OK) moves the strip: Today to now, tomorrow to its 00:00; it dims and takes no focus when no shown
  * row has data that day (Q6); Down from the chips enters the cursor's row ([GuideCursor]). OK on the airing programme
- * or a row showing none watches its channel ([onWatch], Q3); hold OK opens its options ([onOptions]).
+ * or a row showing none watches its channel ([onWatch], Q3), on a later one it sets or removes its reminder
+ * ([onRemind], Spec 225 D4; [reminders] wear a bell); hold OK opens its options ([onOptions]).
  * The picture follows the focused row through [onRowFocused] (the list's settle; never on moves along
  * a row, Q2). [compact] = 32 dp rows, titles only (Q8). While [search] is open the rows are its results,
  * each marking what matched (Spec 111 stage 7).
@@ -374,12 +387,14 @@ internal fun LiveTvGuide(
     playingKey: String?,
     sourceNames: Map<String, String>,
     timeFormat: DateFormat,
+    reminders: Set<LiveReminderId>,
     gridRequester: FocusRequester,
     contentRequester: FocusRequester,
     onRowFocused: (LiveRow) -> Unit,
     onFocusLeft: () -> Unit,
     onUpFromTop: () -> Unit,
     onWatch: (LiveRow) -> Unit,
+    onRemind: (LiveRow, EpgProgramme) -> Unit,
     onOptions: (LiveRow) -> Unit,
     modifier: Modifier = Modifier,
     search: LiveSearch? = null
@@ -390,14 +405,14 @@ internal fun LiveTvGuide(
     val bounds = guide.bounds
     var focused by remember { mutableStateOf(false) }
     val move = cursor.move
-    val focusIndex = rows.indexOfFirst { it.channel.key == cursor.key }
+    val focusIndex = rows.indexOfKey(cursor.key)
 
     LaunchedEffect(rows, guide) { cursor.sync(rows, guide, nowMs, openKey) }
     // The cursor outlives the grid (an empty result or filter removes it): it never stays "focused".
     DisposableEffect(cursor) { onDispose { cursor.gridFocused = false } }
     // The picture follows the row focus rests on (Q2); moves along a row keep it.
     LaunchedEffect(cursor.key, focused) {
-        if (focused) rows.firstOrNull { it.channel.key == cursor.key }?.let(onRowFocused)
+        if (focused) rows.rowOf(cursor.key)?.let(onRowFocused)
     }
     // Keep the focused row on screen while the grid has focus (a filter change on the pills keeps its top).
     LaunchedEffect(focusIndex, focused) {
@@ -419,15 +434,15 @@ internal fun LiveTvGuide(
 
     val strip = move?.stripStartMs ?: LiveTvGuideGrid.nowStrip(nowMs, bounds)
     val tomorrowStart = localDayStartMs(nowMs, zone, 1)
-    val (todayData, tomorrowData) = remember(rows, guide, tomorrowStart) {
-        val slots = rows.map { guide.row(it.channel.key) }
-        LiveTvGuideGrid.hasData(slots, bounds.startMs, tomorrowStart) to LiveTvGuideGrid.hasData(slots, tomorrowStart, bounds.endMs)
-    }
+    // Worked out with the guide's layout off the main thread; [guide] is the shown rows' (Spec 179 P217).
+    val (todayData, tomorrowData) = remember(guide, tomorrowStart) { guide.dayData(tomorrowStart) }
     val todayChip = remember { FocusRequester() }
     val tomorrowChip = remember { FocusRequester() }
     val onTomorrow = strip >= tomorrowStart
     val lastRepeat = remember { longArrayOf(0L) }
     val fastHorizontal = LocalFastHorizontalNavigationEnabled.current
+    // The grid mirrors in RTL (time runs right to left), so the key toward later time is Left (D13).
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val longPress = rememberMarqueeLongPress()
 
     BoxWithConstraints(modifier = modifier) {
@@ -493,8 +508,13 @@ internal fun LiveTvGuide(
                 onClick = {
                     // The cursor read now, not at composition: a key moved it before this frame.
                     longPress.click {
-                        val row = rows.firstOrNull { it.channel.key == cursor.key } ?: return@click
-                        if (LiveTvGuideGrid.okWatches(cursor.slot(guide), nowMs)) onWatch(row)
+                        val row = rows.rowOf(cursor.key) ?: return@click
+                        val slot = cursor.slot(guide)
+                        when (LiveTvGuideGrid.okDoes(slot, nowMs)) {
+                            GuideOk.WATCH -> onWatch(row)
+                            GuideOk.REMIND -> slot?.let { onRemind(row, it.programme) }
+                            null -> Unit
+                        }
                     }
                 },
                 modifier = Modifier
@@ -527,7 +547,7 @@ internal fun LiveTvGuide(
                         val m = cursor.move ?: return@onPreviewKeyEvent true
                         when (code) {
                             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                                val step = if (code == KeyEvent.KEYCODE_DPAD_RIGHT) 1 else -1
+                                val step = if (code == dpadEndKey(rtl)) 1 else -1
                                 LiveTvGuideGrid.horizontal(guide.row(key), m.focus, m.stripStartMs, step, bounds)?.let { cursor.move = it }
                             }
                             // Up from the top row (Q4): the shown day's chip (else the other day's), else the filters.
@@ -544,7 +564,7 @@ internal fun LiveTvGuide(
                         }
                         true
                     }
-                    .then(longPress.modifier { rows.firstOrNull { it.channel.key == cursor.key }?.let(onOptions) }),
+                    .then(longPress.modifier { rows.rowOf(cursor.key)?.let(onOptions) }),
                 shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(0.dp)),
                 colors = ClickableSurfaceDefaults.colors(
                     containerColor = Color.Transparent,
@@ -572,13 +592,14 @@ internal fun LiveTvGuide(
                         contentPadding = PaddingValues(bottom = live.fadeHeight),
                         verticalArrangement = Arrangement.spacedBy(live.guideGap)
                     ) {
-                        items(rows, key = { it.channel.key }, contentType = { "guide_row" }) { row ->
+                        items(rows.size, key = rows::keyAt, contentType = { "guide_row" }) { index ->
+                            val row = rows[index]
                             val key = row.channel.key
                             val isFocusRow = focused && key == cursor.key
                             GuideRowView(
                                 row = row,
                                 slots = guide.row(key),
-                                guideName = guide.guideId(key)?.let { sourceNames[it] ?: it },
+                                guideName = guide.guideId(key)?.let { id -> sourceNames[id]?.let { sourceNameText(id, it) } ?: id },
                                 strip = strip,
                                 nowMs = nowMs,
                                 focusedSlot = if (isFocusRow) move?.focus?.slotStartMs else null,
@@ -589,6 +610,7 @@ internal fun LiveTvGuide(
                                 dpPerMs = dpPerMs,
                                 stripWidth = stripWidth,
                                 timeFormat = timeFormat,
+                                reminders = reminders,
                                 mark = search.mark(key)
                             )
                         }
@@ -630,7 +652,8 @@ private fun GuideDayChip(label: String, selected: Boolean, enabled: Boolean, onC
 /**
  * The ruler's half-hour marks (`.rl span`; local midnight reads "Mon 00:00" on a brighter edge) and the
  * now marker (mockup `build.py` `grid`): an amber pill on the strip, else an outlined "◄ 20:14" in the
- * first mark's place while the strip is later today (Q5); none on tomorrow's strips or earlier ones.
+ * first mark's place while the strip is later today (Q5; "► 20:14" at the right in RTL, pointing back to
+ * now); none on tomorrow's strips or earlier ones.
  */
 @Composable
 private fun GuideRulerMarks(strip: Long, nowMs: Long, tomorrowStart: Long, zone: ZoneId, dpPerMs: Dp, width: Dp, timeFormat: DateFormat) {
@@ -669,7 +692,7 @@ private fun GuideRulerMarks(strip: Long, nowMs: Long, tomorrowStart: Long, zone:
         val pill = RoundedCornerShape(5.dp)
         when {
             before -> Text(
-                text = "\u25C4 $now",
+                text = offStripNowLabel(now, LocalLayoutDirection.current == LayoutDirection.Rtl),
                 style = rulerStyle().copy(fontWeight = FontWeight.Bold),
                 color = live.accent,
                 maxLines = 1,
@@ -686,10 +709,10 @@ private fun GuideRulerMarks(strip: Long, nowMs: Long, tomorrowStart: Long, zone:
                 maxLines = 1,
                 modifier = Modifier
                     .align(Alignment.CenterStart)
-                    // Centred on now.
+                    // Centred on now; placeRelative mirrors the shift in RTL, like the now-line's offset.
                     .layout { measurable, constraints ->
                         val p = measurable.measure(constraints)
-                        layout(p.width, p.height) { p.place((dpPerMs * (nowMs - strip).toFloat()).roundToPx() - p.width / 2, 0) }
+                        layout(p.width, p.height) { p.placeRelative((dpPerMs * (nowMs - strip).toFloat()).roundToPx() - p.width / 2, 0) }
                     }
                     .background(live.accent, pill)
                     .padding(horizontal = 6.dp, vertical = 1.dp)
@@ -720,6 +743,7 @@ private fun GuideRowView(
     dpPerMs: Dp,
     stripWidth: Dp,
     timeFormat: DateFormat,
+    reminders: Set<LiveReminderId>,
     mark: LiveRowMark?
 ) {
     val marquee = NuvioTheme.marquee
@@ -760,10 +784,10 @@ private fun GuideRowView(
                 modifier = Modifier.widthIn(min = live.guideNumberWidth)
             )
             val logo = if (compact) live.guideCompactLogoSize else live.guideLogoSize
-            LiveTvChannelTile(channel = row.channel, size = logo, radius = logo / 4)
+            LiveTvChannelTile(channel = row.channel, size = logo, radius = logo / 4, name = row.shownName)
             Text(
-                text = liveTvMarked(row.channel.shownName, mark?.takeIf { !it.onNumber }?.range, markFill),
-                style = NuvioTheme.textStyles.cardLabel,
+                text = liveTvMarked(row.shownName, mark?.takeIf { !it.onNumber }?.range, markFill),
+                style = NuvioTheme.textStyles.cardLabel.forContent(),
                 color = if (channelFocused) black else white,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -784,6 +808,8 @@ private fun GuideRowView(
                         compact = compact,
                         width = w - live.guideGap,
                         timeFormat = timeFormat,
+                        reminded = cell.time == ScheduleTime.LATER &&
+                            LiveReminderId(row.channel.key, cell.slot.programme.startMs) in reminders,
                         modifier = Modifier.offset(x = x)
                     )
                     is GuideCell.GuideEnd -> GuideEndCell(
@@ -798,7 +824,15 @@ private fun GuideRowView(
 }
 
 @Composable
-private fun GuideProgrammeCell(cell: GuideCell.Programme, focused: Boolean, compact: Boolean, width: Dp, timeFormat: DateFormat, modifier: Modifier) {
+private fun GuideProgrammeCell(
+    cell: GuideCell.Programme,
+    focused: Boolean,
+    compact: Boolean,
+    width: Dp,
+    timeFormat: DateFormat,
+    reminded: Boolean,
+    modifier: Modifier
+) {
     val marquee = NuvioTheme.marquee
     val live = marquee.liveTv
     val past = cell.time == ScheduleTime.PAST
@@ -826,20 +860,23 @@ private fun GuideProgrammeCell(cell: GuideCell.Programme, focused: Boolean, comp
     ) {
         if (width <= MIN_TITLE_WIDTH) return@Column
         val p = cell.slot.programme
-        Text(
-            text = (if (cell.cutStart) "\u2039 " else "") + p.title,
-            style = NuvioTheme.textStyles.cardLabel.copy(
-                fontSize = if (compact) 12.sp else 13.sp,
-                fontWeight = if (past && !focused) FontWeight.Medium else FontWeight.SemiBold
-            ),
-            color = when {
-                focused -> NuvioPrimitives.black
-                past -> marquee.onImage3
-                else -> NuvioPrimitives.white
-            },
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (reminded) LiveTvReminderBell(focused = focused)
+            Text(
+                text = if (cell.cutStart) cutStartTitle(p.title, LocalLayoutDirection.current == LayoutDirection.Rtl) else p.title,
+                style = NuvioTheme.textStyles.cardLabel.copy(
+                    fontSize = if (compact) 12.sp else 13.sp,
+                    fontWeight = if (past && !focused) FontWeight.Medium else FontWeight.SemiBold
+                ).forContent(),
+                color = when {
+                    focused -> NuvioPrimitives.black
+                    past -> marquee.onImage3
+                    else -> NuvioPrimitives.white
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
         if (!compact && width > MIN_TIMES_WIDTH) {
             Text(
                 text = timeFormat.format(Date(cell.slot.startMs)) + "\u2013" + timeFormat.format(Date(cell.slot.endMs)),
@@ -926,6 +963,18 @@ private fun fullyVisible(state: LazyListState) = state.layoutInfo.let { info ->
 /** The weekday of [ms] as the ruler's midnight mark shows it ("Mon"). */
 private fun formatWeekday(ms: Long, zone: ZoneId): String =
     Instant.ofEpochMilli(ms).atZone(zone).dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.getDefault())
+
+/**
+ * A cut-start cell's title (D13, sheet LT2): "‹ " at the cut (start) edge, which the RTL mirror shows as "›"
+ * at the right. The title is content text laid out by its own first strong character (D12), so the arrow
+ * leads with the layout's direction mark and the title sits in an isolate: an English title in Arabic, or
+ * an Arabic one in English, keeps the arrow at the cut edge.
+ */
+internal fun cutStartTitle(title: String, rtl: Boolean): String =
+    (if (rtl) "\u200F" else "\u200E") + "\u2039 " + bidiIsolate(title)
+
+/** The off-strip now marker: ◄ before the time, or ► in RTL, where the marker sits at the right pointing to now. */
+internal fun offStripNowLabel(now: String, rtl: Boolean): String = if (rtl) "► $now" else "◄ $now"
 
 @Composable
 private fun rulerStyle() = NuvioTheme.textStyles.caption.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold)

@@ -17,6 +17,8 @@ import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.Subtitle
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -42,6 +44,40 @@ private val sidecarParserFactory = AssDrawingFilter.parserFactory()
 private val mainHandler = Handler(Looper.getMainLooper())
 
 /**
+ * One addon subtitle on this path, with the view its cues draw in (Spec 222 X3-11). The controller's `mainSidecar` is
+ * the chosen subtitle: AutoSync, its fitted copy, the delay and [isSidecarAddonSubtitleActive] know that one only;
+ * `secondSidecar` is the small one at the top (SecondSubtitle.kt).
+ */
+internal class SidecarSubtitle {
+    var job: Job? = null
+    var key: String? = null
+
+    /** Spec 108: one attachment of [key]; 0 when none. Bumped on every start/swap. */
+    var generation = 0L
+    var generationCounter = 0L
+
+    /** Spec 108: the raw body of the current attachment (null on failure/cancel), shared with AutoSync. */
+    var rawBody: CompletableDeferred<String?>? = null
+    var timedCues: List<CuesWithTiming> = emptyList()
+    var lastCueSignature: Long? = null
+
+    /** Spec 213: the rounded box the cues of [viewRef] draw. */
+    val box = SubtitleBox()
+    var viewRef: WeakReference<SubtitleView>? = null
+
+    fun postToView(block: (SubtitleView) -> Unit) {
+        val view = viewRef?.get() ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block(view)
+        } else {
+            mainHandler.post {
+                viewRef?.get()?.let(block)
+            }
+        }
+    }
+}
+
+/**
  * Whether [subtitle] can be hot-attached without [androidx.media3.exoplayer.ExoPlayer.setMediaSource].
  *
  * ASS/SSA are excluded when libass is requested/active: those must stay on the media-source path so
@@ -50,8 +86,8 @@ private val mainHandler = Handler(Looper.getMainLooper())
  */
 internal fun PlayerRuntimeController.canAttachAddonSubtitleViaSidecar(subtitle: Subtitle): Boolean {
     val mime = PlayerSubtitleUtils.mimeTypeFromUrl(subtitle.url)
-    // Preserve pre-sidecar libass behavior for external ASS/SSA addons.
-    if (mime == MimeTypes.TEXT_SSA && shouldKeepAssOnLibassMediaPath()) {
+    // Preserve pre-sidecar libass behavior for external ASS/SSA addons. A phone's file has no address to load there.
+    if (mime == MimeTypes.TEXT_SSA && !subtitle.isFromPhone && shouldKeepAssOnLibassMediaPath()) {
         return false
     }
     val format = Format.Builder().setSampleMimeType(mime).build()
@@ -71,33 +107,45 @@ internal fun PlayerRuntimeController.isSidecarAddonSubtitleActive(): Boolean {
     return activeSidecarSubtitleKey != null && _uiState.value.selectedAddonSubtitle != null
 }
 
-internal fun PlayerRuntimeController.bindExoSubtitleView(subtitleView: SubtitleView?) {
-    exoSubtitleViewRef = subtitleView?.let { WeakReference(it) }
-    if (subtitleView == null && activeSidecarSubtitleKey != null) {
+internal fun PlayerRuntimeController.bindExoSubtitleView(
+    subtitleView: SubtitleView?,
+    sidecar: SidecarSubtitle = mainSidecar
+) {
+    if (subtitleView != null && subtitleView !== sidecar.viewRef?.get()) {
+        // A view made after the subtitle started (the second one's always is): it draws only what its tag names, and
+        // the line on now may count as drawn already.
+        subtitleView.setTag(R.id.player_view_sidecar_generation_tag, sidecar.key)
+        sidecar.lastCueSignature = null
+    }
+    sidecar.viewRef = subtitleView?.let { WeakReference(it) }
+    if (subtitleView == null && sidecar.key != null) {
         // View unbound while sidecar still active; ticker will no-op until rebound.
         return
     }
-    if (activeSidecarSubtitleKey != null && sidecarTimedCues.isNotEmpty()) {
-        renderSidecarCuesAtCurrentPosition()
+    if (sidecar.key != null && sidecar.timedCues.isNotEmpty()) {
+        renderSidecarCuesAtCurrentPosition(sidecar)
     }
 }
 
-internal fun PlayerRuntimeController.stopSidecarAddonSubtitle(clearView: Boolean = true) {
-    sidecarSubtitleJob?.cancel()
-    sidecarSubtitleJob = null
-    lastSidecarCueSignature = null
-    clearSidecarSubtitle(clearView)
+internal fun PlayerRuntimeController.stopSidecarAddonSubtitle(
+    clearView: Boolean = true,
+    sidecar: SidecarSubtitle = mainSidecar
+) {
+    sidecar.job?.cancel()
+    sidecar.job = null
+    sidecar.lastCueSignature = null
+    clearSidecarSubtitle(sidecar, clearView)
 }
 
-/** Drops the active sidecar key and cues and, when [clearView], blanks the bound view. */
-private fun PlayerRuntimeController.clearSidecarSubtitle(clearView: Boolean = true) {
-    activeSidecarSubtitleKey = null
-    activeSidecarGeneration = 0L
-    activeSidecarRawBody = null
-    sidecarTimedCues = emptyList()
-    clearAutoSyncedSubtitle()
+/** Drops [sidecar]'s key and cues and, when [clearView], blanks its bound view. */
+private fun PlayerRuntimeController.clearSidecarSubtitle(sidecar: SidecarSubtitle, clearView: Boolean = true) {
+    sidecar.key = null
+    sidecar.generation = 0L
+    sidecar.rawBody = null
+    sidecar.timedCues = emptyList()
+    if (sidecar === mainSidecar) clearAutoSyncedSubtitle()
     if (clearView) {
-        postToSubtitleView { view ->
+        sidecar.postToView { view ->
             view.setTag(R.id.player_view_sidecar_generation_tag, null)
             view.setCues(emptyList())
         }
@@ -112,32 +160,47 @@ internal fun PlayerRuntimeController.startSidecarAddonSubtitle(
     subtitle: Subtitle,
     // Spec 108: AutoSync shares its one download of the body. Null, a null result, a failure or a
     // cancelled share all fall back to this function's own download, so the subtitle still shows.
-    rawBodyLoader: (suspend () -> String?)? = null
+    rawBodyLoader: (suspend () -> String?)? = null,
+    // Spec 222: the cues and body from before it was turned off; nothing is downloaded or parsed then.
+    kept: KeptSubtitle.Addon? = null,
+    sidecar: SidecarSubtitle = mainSidecar
 ): Boolean {
     if (!canAttachAddonSubtitleViaSidecar(subtitle)) return false
 
     val subtitleKey = addonSubtitleKey(subtitle)
     val urlMimeHint = PlayerSubtitleUtils.mimeTypeFromUrl(subtitle.url)
 
-    sidecarSubtitleJob?.cancel()
-    val generation = ++sidecarGenerationCounter
-    activeSidecarGeneration = generation
-    activeSidecarSubtitleKey = subtitleKey
+    sidecar.job?.cancel()
+    val generation = ++sidecar.generationCounter
+    sidecar.generation = generation
+    sidecar.key = subtitleKey
     // Spec 108: AutoSync reads this attachment's body instead of downloading it again.
-    val rawBodyShare = CompletableDeferred<String?>()
-    activeSidecarRawBody = rawBodyShare
-    lastSidecarCueSignature = null
-    sidecarTimedCues = emptyList()
+    val rawBodyShare = kept?.rawBody ?: CompletableDeferred()
+    sidecar.rawBody = rawBodyShare
+    sidecar.lastCueSignature = null
+    sidecar.timedCues = kept?.cues.orEmpty()
     // Spec 108: a (re)started attachment shows the original timing until AutoSync applies again.
-    clearAutoSyncedSubtitle()
-    postToSubtitleView { view ->
+    if (sidecar === mainSidecar) clearAutoSyncedSubtitle()
+    sidecar.postToView { view ->
         view.setTag(R.id.player_view_sidecar_generation_tag, subtitleKey)
         view.setCues(emptyList())
     }
 
-    fun isCurrent() = activeSidecarSubtitleKey == subtitleKey && activeSidecarGeneration == generation
+    fun isCurrent() = sidecar.key == subtitleKey && sidecar.generation == generation
 
-    sidecarSubtitleJob = scope.launch {
+    suspend fun renderWhileCurrent() {
+        while (currentCoroutineContext().isActive && isCurrent()) {
+            renderSidecarCuesAtCurrentPosition(sidecar)
+            delay(SIDECAR_RENDER_INTERVAL_MS)
+        }
+    }
+
+    sidecar.job = scope.launch {
+        if (kept != null) {
+            rawBodyShare.complete(null) // no body kept: AutoSync downloads its own
+            renderWhileCurrent()
+            return@launch
+        }
         try {
             val sharedBody = rawBodyLoader?.let { loader ->
                 try {
@@ -149,7 +212,7 @@ internal fun PlayerRuntimeController.startSidecarAddonSubtitle(
                     null
                 }
             }
-            val rawBody = sharedBody ?: downloadSubtitleBody(subtitle.url, subtitle.lang, subtitle.headers)
+            val rawBody = sharedBody ?: subtitleBody(subtitle)
             rawBodyShare.complete(rawBody)
             if (!isCurrent()) return@launch
 
@@ -167,11 +230,11 @@ internal fun PlayerRuntimeController.startSidecarAddonSubtitle(
                         "(buffer preserved; no media reload)"
                 )
                 // Stay on sidecar path — do not wipe progressive buffer via setMediaSource.
-                clearSidecarSubtitle()
+                clearSidecarSubtitle(sidecar)
                 return@launch
             }
 
-            sidecarTimedCues = parseResult.cues
+            sidecar.timedCues = parseResult.cues
             Log.d(
                 PlayerRuntimeController.TAG,
                 "Sidecar subtitle ready id=${subtitle.id} cues=${parseResult.cues.size} " +
@@ -179,20 +242,17 @@ internal fun PlayerRuntimeController.startSidecarAddonSubtitle(
                     "(buffer preserved)"
             )
 
-            while (isActive && isCurrent()) {
-                renderSidecarCuesAtCurrentPosition()
-                delay(SIDECAR_RENDER_INTERVAL_MS)
-            }
+            renderWhileCurrent()
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isCurrent()) return@launch
             Log.w(
                 PlayerRuntimeController.TAG,
-                "Sidecar subtitle failed id=${subtitle.id}: ${e.message} " +
+                "Sidecar subtitle failed id=${subtitle.id}: ${e.javaClass.simpleName} ${e.message.orEmpty()} " +
                     "(buffer preserved; no media reload)"
             )
-            clearSidecarSubtitle()
+            clearSidecarSubtitle(sidecar)
             // Intentionally no attachAddonSubtitleViaMediaReload — keeps A/V buffer intact.
         }
     }.also { job -> job.invokeOnCompletion { rawBodyShare.complete(null) } }
@@ -201,11 +261,11 @@ internal fun PlayerRuntimeController.startSidecarAddonSubtitle(
 
 /** Spec 108: the raw body shared by the attachment of [key], or null when [key] is not attached. */
 internal fun PlayerRuntimeController.currentSidecarRawBodyFor(key: String): CompletableDeferred<String?>? =
-    activeSidecarRawBody.takeIf { activeSidecarSubtitleKey == key }
+    mainSidecar.rawBody.takeIf { activeSidecarSubtitleKey == key }
 
 /** Spec 108: identifies one attachment of [key]; changes whenever the sidecar restarts or stops. */
 internal fun PlayerRuntimeController.currentSidecarGenerationFor(key: String): Long? =
-    activeSidecarGeneration.takeIf { activeSidecarSubtitleKey == key && it != 0L }
+    mainSidecar.generation.takeIf { activeSidecarSubtitleKey == key && it != 0L }
 
 /**
  * Spec 108 (upstream AutoSync): replaces the cues of the attached subtitle with already-parsed
@@ -218,31 +278,32 @@ internal fun PlayerRuntimeController.commitPreparedSidecarSubtitle(
     cues: List<CuesWithTiming>,
     expectedGeneration: Long? = null
 ): Boolean {
-    if (cues.isEmpty() || activeSidecarSubtitleKey != expectedCurrentKey) return false
-    if (expectedGeneration != null && activeSidecarGeneration != expectedGeneration) return false
+    val sidecar = mainSidecar
+    if (cues.isEmpty() || sidecar.key != expectedCurrentKey) return false
+    if (expectedGeneration != null && sidecar.generation != expectedGeneration) return false
 
     val keyChanged = newKey != expectedCurrentKey
     if (keyChanged) {
-        sidecarSubtitleJob?.cancel()
-        activeSidecarSubtitleKey = newKey
-        activeSidecarGeneration = ++sidecarGenerationCounter
-        activeSidecarRawBody = null // the old attachment's body is not newKey's
+        sidecar.job?.cancel()
+        sidecar.key = newKey
+        sidecar.generation = ++sidecar.generationCounter
+        sidecar.rawBody = null // the old attachment's body is not newKey's
     }
 
-    val committedGeneration = activeSidecarGeneration
-    sidecarTimedCues = cues
-    lastSidecarCueSignature = null
-    postToSubtitleView { view ->
+    val committedGeneration = sidecar.generation
+    sidecar.timedCues = cues
+    sidecar.lastCueSignature = null
+    sidecar.postToView { view ->
         view.setTag(R.id.player_view_sidecar_generation_tag, newKey)
     }
     renderSidecarCuesAtCurrentPosition()
 
     if (keyChanged) {
-        sidecarSubtitleJob = scope.launch {
+        sidecar.job = scope.launch {
             while (
                 isActive &&
-                activeSidecarSubtitleKey == newKey &&
-                activeSidecarGeneration == committedGeneration
+                sidecar.key == newKey &&
+                sidecar.generation == committedGeneration
             ) {
                 renderSidecarCuesAtCurrentPosition()
                 delay(SIDECAR_RENDER_INTERVAL_MS)
@@ -252,44 +313,38 @@ internal fun PlayerRuntimeController.commitPreparedSidecarSubtitle(
     return true
 }
 
-internal fun PlayerRuntimeController.renderSidecarCuesAtCurrentPosition() {
-    val cues = sidecarTimedCues
-    if (cues.isEmpty() || activeSidecarSubtitleKey == null) return
+internal fun PlayerRuntimeController.renderSidecarCuesAtCurrentPosition(sidecar: SidecarSubtitle = mainSidecar) {
+    val cues = sidecar.timedCues
+    if (cues.isEmpty() || sidecar.key == null) return
     val player = _exoPlayer ?: return
+    val second = sidecar === secondSidecar
     val positionUs = (
         player.currentPosition.coerceAtLeast(0L) * 1_000L +
             audioDelayUs.get() -
-            subtitleDelayUs.get()
+            // Set by ear for the main file; the second one has its own timing.
+            (if (second) 0L else subtitleDelayUs.get())
         ).coerceAtLeast(0L)
-    val active = collectActiveSidecarCues(cues, positionUs).let { current ->
+    val active = (if (second && !secondSubtitleMayDraw()) emptyList() else collectActiveSidecarCues(cues, positionUs)).let { current ->
         val sanitized = current.map { SubtitleMojibakeSanitizer.sanitizeCue(it) }
         if (currentPlayerSettings.subtitleStyle.stripSdh) SubtitleSdhFilter.filterCues(sanitized) else sanitized
     }
-    val merged = PlayerSubtitleUtils.mergeOverlappingCues(active)
-    val signature = activeCueSignature(merged)
-    if (signature == lastSidecarCueSignature) return
-    lastSidecarCueSignature = signature
-    val currentKey = activeSidecarSubtitleKey ?: return
-    val currentGeneration = activeSidecarGeneration
-    postToSubtitleView { view ->
+    val merged = if (second) active.asTopBlock() else PlayerSubtitleUtils.mergeOverlappingCues(active)
+    // Spec 172 S4 / Spec 199 S1: the cue style joins the signature, so a style change redraws within one tick.
+    val cueStyle = currentPlayerSettings.subtitleStyle.exoCueStyle(sidecar.box)
+    val signature = 31L * activeCueSignature(merged) + cueStyle.hashCode()
+    if (signature == sidecar.lastCueSignature) return
+    sidecar.lastCueSignature = signature
+    val styled = merged.map { it.withExoCueStyle(cueStyle) }
+    val currentKey = sidecar.key ?: return
+    val currentGeneration = sidecar.generation
+    sidecar.postToView { view ->
         // Spec 108 (upstream): a render posted for an older attachment of the same key draws nothing.
         if (
             view.getTag(R.id.player_view_sidecar_generation_tag) == currentKey &&
-            activeSidecarSubtitleKey == currentKey &&
-            activeSidecarGeneration == currentGeneration
+            sidecar.key == currentKey &&
+            sidecar.generation == currentGeneration
         ) {
-            view.setCues(merged)
-        }
-    }
-}
-
-private fun PlayerRuntimeController.postToSubtitleView(block: (SubtitleView) -> Unit) {
-    val view = exoSubtitleViewRef?.get() ?: return
-    if (Looper.myLooper() == Looper.getMainLooper()) {
-        block(view)
-    } else {
-        mainHandler.post {
-            exoSubtitleViewRef?.get()?.let(block)
+            view.setCues(styled)
         }
     }
 }
@@ -309,7 +364,7 @@ internal fun parseSidecarTimedCuesRobust(rawText: String, sourceUrl: String): Si
     for (mime in candidates) {
         val parsed = parseSidecarTimedCuesWithMime(cleaned, mime)
         if (parsed.isNotEmpty()) {
-            val fixed = PlayerSubtitleRtlFix.fixTimedCues(parsed, isBuiltInSubtitle = false)
+            val fixed = PlayerSubtitleRtlFix.fixTimedCues(parsed)
             val normalized = if (mime == MimeTypes.TEXT_VTT) normalizeTimedCuePositions(fixed) else fixed
             return SidecarParseResult(
                 normalized,
@@ -322,7 +377,7 @@ internal fun parseSidecarTimedCuesRobust(rawText: String, sourceUrl: String): Si
     val lenient = parseSidecarTimedCuesLenient(cleaned, sourceUrl)
     if (lenient.isNotEmpty()) {
         val mime = PlayerSubtitleUtils.sniffSubtitleMimeType(cleaned, sourceUrl)
-        val fixed = PlayerSubtitleRtlFix.fixTimedCues(lenient, isBuiltInSubtitle = false)
+        val fixed = PlayerSubtitleRtlFix.fixTimedCues(lenient)
         val normalized = if (mime == MimeTypes.TEXT_VTT) normalizeTimedCuePositions(fixed) else fixed
         return SidecarParseResult(
             normalized,

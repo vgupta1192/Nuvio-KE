@@ -38,16 +38,105 @@ class TrackSelectionStateTest {
     }
 
     @Test
-    fun `loaded preference fills persisted and the loaded copy keyed by content`() {
+    fun `a loaded preference is kept by content and only a start makes it pending`() {
         val state = TrackSelectionState()
         val loaded = TrackPreference(audio = english, subtitle = subtitle)
+        assertFalse(state.isPreferenceLoaded(content))
         state.preferenceLoaded(content, loaded)
-        assertEquals(loaded, state.persistedTrackPreference)
+        assertNull(state.persistedTrackPreference)
         assertEquals(content to loaded, state.loadedTrackPreference)
 
-        state.preferenceLoaded(content, null)
-        assertNull(state.persistedTrackPreference)
-        assertNull(state.loadedTrackPreference)
+        state.playerStarting(url, content)
+        assertEquals(loaded, state.persistedTrackPreference)
+
+        val empty = TrackSelectionState()
+        empty.preferenceLoaded(content, null)
+        empty.playerStarting(url, content)
+        assertTrue("an empty record counts as read", empty.isPreferenceLoaded(content))
+        assertNull(empty.persistedTrackPreference)
+    }
+
+    @Test
+    fun `a start takes the carry along under its new url and gives it the choice not applied yet`() {
+        val state = TrackSelectionState()
+        state.preferenceLoaded(content, TrackPreference(audio = english, subtitle = subtitle))
+        state.pendingEngineSwitchTrackPreference = carry(preference = TrackPreference(audio = french, subtitle = subtitle))
+        repeat(2) {
+            state.playerStarting("https://other/x.mkv", content)
+            assertEquals(
+                "what played stands over the saved audio it could not match",
+                carry("https://other/x.mkv", TrackPreference(audio = french, subtitle = subtitle)),
+                state.pendingEngineSwitchTrackPreference
+            )
+            assertNull(state.persistedTrackPreference)
+        }
+
+        state.pendingEngineSwitchTrackPreference = carry()
+        state.persistedTrackPreference = TrackPreference(audio = english)
+        repeat(2) {
+            state.playerStarting(url, content)
+            assertEquals(carry(preference = TrackPreference(audio = english)), state.pendingEngineSwitchTrackPreference)
+            assertEquals(TrackPreference(subtitle = subtitle), state.persistedTrackPreference)
+        }
+    }
+
+    @Test
+    fun `a pick before the tracks are listed stays pending and leaves the other half`() {
+        val off = RememberedSubtitleSelection.Disabled
+        for (carried in listOf(false, true)) {
+            val state = TrackSelectionState()
+            state.preferenceLoaded(content, TrackPreference(audio = english, subtitle = subtitle))
+            if (carried) state.pendingEngineSwitchTrackPreference = carry(preference = TrackPreference(english, subtitle))
+            state.playerStarting(url, content)
+
+            state.explicitSubtitlePicked(off, url, content)
+            state.explicitAudioPicked(french, content)
+
+            val source = state.beginRestore(url)!!
+            assertEquals("carried=$carried", french, source.preference.audio)
+            val pendingSubtitle = (state.subtitleBehindCarry(source) ?: source).preference.subtitle
+            assertEquals("carried=$carried", off, pendingSubtitle)
+            assertEquals(TrackPreference(french, off), state.preferenceForPersistence(content))
+        }
+    }
+
+    @Test
+    fun `a second capture completes the carry and never replaces what it still holds`() {
+        val state = TrackSelectionState()
+        state.pendingEngineSwitchTrackPreference = carry(preference = TrackPreference(subtitle = subtitle))
+        val played = TrackPreference(french, RememberedSubtitleSelection.Internal(RememberedTrackSelection("spa", "Spanish")))
+        state.carrySeeded(carry(preference = played))
+        assertEquals(TrackPreference(french, subtitle), state.pendingEngineSwitchTrackPreference?.preference)
+
+        // The next player has not listed its tracks: what it reports is its own pick.
+        state.playerStarting(url, content)
+        state.pendingEngineSwitchTrackPreference = carry(preference = TrackPreference(subtitle = subtitle))
+        state.carrySeeded(carry(preference = played))
+        assertEquals(TrackPreference(subtitle = subtitle), state.pendingEngineSwitchTrackPreference?.preference)
+    }
+
+    @Test
+    fun `an AutoSync swap becomes the choice only over none or an addon one in its language`() {
+        val swap = RememberedSubtitleSelection.Addon(addon.id, addon.url, "en", addon.addonName)
+        fun after(chosen: RememberedSubtitleSelection?): Pair<Boolean, TrackSelectionState> {
+            val state = TrackSelectionState()
+            state.preferenceLoaded(content, TrackPreference(subtitle = chosen))
+            state.playerStarting(url, content)
+            return state.autoSyncSwapBecomesChoice(swap) to state
+        }
+        assertTrue(after(null).first)
+        assertTrue(after(swap.copy(id = "os-2")).first)
+        assertFalse("record not read", TrackSelectionState().autoSyncSwapBecomesChoice(swap))
+
+        val (arabicReplaced, arabic) = after(swap.copy(language = "ar"))
+        assertFalse(arabicReplaced)
+        assertNull("nothing left to undo the swap", arabic.persistedTrackPreference)
+        assertFalse(arabic.subtitleChoiceRestored)
+
+        val (builtInReplaced, builtIn) = after(subtitle)
+        assertFalse(builtInReplaced)
+        assertTrue("stands in for the built-in choice", builtIn.subtitleChoiceRestored)
+        assertEquals(subtitle, builtIn.preferenceForPersistence(content).subtitle)
     }
 
     @Test
@@ -102,7 +191,7 @@ class TrackSelectionStateTest {
         state.assertRestoreLatchesCleared()
 
         state.engineSwitchCaptured(null)
-        assertNull(state.pendingEngineSwitchTrackPreference)
+        assertEquals("an empty capture keeps what was not applied yet", carry(), state.pendingEngineSwitchTrackPreference)
     }
 
     @Test
@@ -138,13 +227,37 @@ class TrackSelectionStateTest {
     }
 
     @Test
+    fun `the subtitle restored behind a carry leaves a saved audio choice pending`() {
+        val off = RememberedSubtitleSelection.Disabled
+        for (remaining in listOf(null, TrackPreference(subtitle = off))) {
+            val state = TrackSelectionState()
+            state.persistedTrackPreference = TrackPreference(audio = english, subtitle = off)
+            state.carrySeeded(carry()) // captured before the player reported the saved audio
+            val source = state.beginRestore(url)!!
+            val behind = state.subtitleBehindCarry(source)!!
+
+            state.finishRestore(source, null, url, InternalPlayerEngine.MVP_PLAYER)
+            state.finishRestore(behind, remaining, url, InternalPlayerEngine.MVP_PLAYER)
+
+            assertEquals(TrackPreference(audio = english, subtitle = remaining?.subtitle), state.persistedTrackPreference)
+            val next = state.beginRestore(url)!!
+            assertEquals(TrackSelectionResolver.Channel.PERSISTED, next.channel)
+            state.finishRestore(next, null, url, InternalPlayerEngine.MVP_PLAYER)
+            assertNull("applied audio does not come back", state.persistedTrackPreference)
+        }
+    }
+
+    @Test
     fun `new stream re-arms the lossless default and keeps the content-scoped audio latch`() {
         val state = TrackSelectionState().withRestoreLatches()
         state.losslessAudioDefaultAppliedForStream = true
         state.persistedAudioPreferenceSeenForStream = true
         state.persistedTrackPreference = TrackPreference(audio = english)
+        state.pendingEngineSwitchTrackPreference = carry()
 
         state.newStream()
+
+        assertNull("the carry goes with the old stream", state.pendingEngineSwitchTrackPreference)
 
         assertFalse(state.losslessAudioDefaultAppliedForStream)
         assertTrue(state.persistedAudioPreferenceSeenForStream)

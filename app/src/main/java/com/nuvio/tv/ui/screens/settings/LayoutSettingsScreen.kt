@@ -15,6 +15,8 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuvio.tv.R
 import com.nuvio.tv.core.streams.STREAM_BADGE_IMPORT_LIMIT
@@ -66,14 +68,18 @@ fun LayoutSettingsContent(
     LaunchedEffect(section) { listState.scrollToItem(0) }
 
     // Spec 130 F9: the QR overlay sits in this pane's focus tree, so closing it dropped focus to the
-    // Settings top tab; Close (or Back) hands it back to the Fusion badge URLs row.
+    // Settings top tab; however the page ends, focus goes back to the Fusion badge URLs row.
     val badgeUrlsFocus = remember { FocusRequester() }
-    var badgeQrClosed by remember { mutableStateOf(false) }
-    LaunchedEffect(badgeQrClosed, badges.isQrModeActive) {
-        if (!badgeQrClosed || badges.isQrModeActive) return@LaunchedEffect
-        badgeUrlsFocus.requestFocusAfterFrames()
-        badgeQrClosed = false
+    var badgeQrOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(badges.isQrModeActive) {
+        if (badges.isQrModeActive) {
+            badgeQrOpen = true
+        } else if (badgeQrOpen) {
+            badgeQrOpen = false
+            badgeUrlsFocus.requestFocusAfterFrames()
+        }
     }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { viewModel.stopStreamBadgeQrMode() }
 
     LaunchedEffect(badges.serverError) {
         val error = badges.serverError ?: return@LaunchedEffect
@@ -162,10 +168,8 @@ fun LayoutSettingsContent(
             qrBitmap = badges.qrCodeBitmap,
             serverUrl = badges.serverUrl,
             instruction = stringResource(R.string.stream_badge_qr_instruction),
-            onClose = {
-                viewModel.stopStreamBadgeQrMode()
-                badgeQrClosed = true
-            },
+            onClose = viewModel::stopStreamBadgeQrMode,
+            keepScreenOn = true, // the page's own time limit closes this
             qrSize = 168.dp
         )
     }
@@ -187,7 +191,10 @@ private fun layoutSectionLabel(section: LayoutSection): String = stringResource(
     }
 )
 
-/** Stage `layout-home`: Card shape, Discover, Ratings on Home, Trailer (Spec 96); three rows in the group. */
+/**
+ * Stage `layout-home`: Card shape, Discover, Calendar (Spec 175 D11), Ratings on Home, Trailer (Spec 96);
+ * three rows in the group.
+ */
 private fun LazyListScope.homeItems(
     state: LayoutSettingsUiState,
     onEvent: (LayoutSettingsEvent) -> Unit,
@@ -215,6 +222,16 @@ private fun LazyListScope.homeItems(
             subtitle = stringResource(R.string.layout_discover_sub),
             value = discoverLocationLabel(state.discoverLocation),
             onClick = onOpenDiscover
+        )
+    }
+    // Spec 175 D11: directly under Discover, both rows decide whether a top-bar destination exists;
+    // the slot under this one stays free for Live TV.
+    item(key = "layout_calendar") {
+        SettingsSwitchRow(
+            title = stringResource(R.string.layout_calendar),
+            subtitle = stringResource(R.string.layout_calendar_sub),
+            checked = state.calendarEnabled,
+            onCheckedChange = { onEvent(LayoutSettingsEvent.SetCalendarEnabled(it)) }
         )
     }
     item(key = "layout_home_ratings") {

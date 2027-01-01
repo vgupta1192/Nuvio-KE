@@ -5,9 +5,11 @@ import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
@@ -21,15 +23,19 @@ import com.nuvio.tv.core.player.PLAYER_RELEASE_TIMEOUT_MS
 import com.nuvio.tv.core.player.SubtitleOffsetRenderersFactory
 import com.nuvio.tv.core.player.audioPassthroughPolicyOf
 import com.nuvio.tv.core.player.effectiveDecoderPriority
+import com.nuvio.tv.core.player.SubtitleBox
+import com.nuvio.tv.core.player.exoCueStyle
 import com.nuvio.tv.core.player.findCause
 import com.nuvio.tv.core.player.learnedDeniedAudioGroups
 import com.nuvio.tv.core.player.movieAudioAttributes
 import com.nuvio.tv.core.player.resolveDeviceAudioLanguages
 import com.nuvio.tv.core.player.resolvePreferredAudioLanguages
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.data.local.DeniedCodecHandling
 import com.nuvio.tv.data.local.FrameRateMatchingMode
 import com.nuvio.tv.data.local.PlayerSettings
 import com.nuvio.tv.data.local.PlayerSettingsDataStore
+import com.nuvio.tv.data.local.SubtitleStyleSettings
 import com.nuvio.tv.livetv.model.Channel
 import com.nuvio.tv.livetv.model.LiveStream
 import com.nuvio.tv.livetv.resolve.StreamResolver
@@ -157,6 +163,19 @@ class LivePlayer @Inject constructor(
         .map<PlayerSettings, Boolean?> { it.frameRateMatchingMode != FrameRateMatchingMode.OFF }
         .stateIn(scope, SharingStarted.Eagerly, null)
 
+    /** The film player's subtitle style (Spec 225 D3), which Live TV's subtitles take. */
+    val subtitleStyle: StateFlow<SubtitleStyleSettings> = playerSettingsDataStore.playerSettings
+        .map { it.subtitleStyle }
+        .stateIn(scope, SharingStarted.Eagerly, SubtitleStyleSettings())
+
+    /** What this player's cues draw their background box from; the screen's view sets it with the style (Spec 213). */
+    internal val subtitleBox = SubtitleBox()
+
+    private val picks = LiveTrackPicks()
+
+    /** The playing stream's subtitle and sound tracks with the viewer's picks; kept while the channel's next stream loads. */
+    val tracks: StateFlow<LiveTracks> = picks.shown
+
     /** Measures [rateFamily] while a stream plays; cancelled with the tune or the stream. */
     private var rateJob: Job? = null
 
@@ -191,13 +210,23 @@ class LivePlayer @Inject constructor(
         }
     }
 
-    /** One tune: the channel, its playable streams (source order), the try order, and the ladder over it. */
+    /**
+     * One tune: the channel, its playable streams (source order), the try order, and the ladder over it.
+     * [retune] = which quiet re-tune this is ([LiveRetune]), null for the viewer's own.
+     */
     private class Session(
         val channel: Channel,
         val playable: List<LiveStream>,
         val streams: List<LiveStream>,
-        val ladder: LiveTuneLadder
+        val ladder: LiveTuneLadder,
+        val retune: Int?
     ) {
+        /** A re-tune no stream of which has played yet: the screen keeps Unavailable and nothing is held against a stream. */
+        var quiet = retune != null
+
+        /** The stream being tried; a quiet re-tune's reaches [stream] only once it plays. */
+        var pick: LiveStreamPick? = null
+
         /** How many times a stream of this session reached READY: an outage answer older than a READY is moot (L1). */
         var readies = 0
 
@@ -224,7 +253,7 @@ class LivePlayer @Inject constructor(
     private var loadJob: Job? = null
     private var timerJob: Job? = null
 
-    /** Waiting out a device outage before tuning the channel again (Spec 90 L1); cancelled with the tune. */
+    /** Waiting to tune the channel again: a device outage (Spec 90 L1) or a [LiveRetune]; cancelled with the tune. */
     private var waitJob: Job? = null
 
     private val listener = object : Player.Listener {
@@ -234,7 +263,12 @@ class LivePlayer @Inject constructor(
             when (playbackState) {
                 Player.STATE_READY -> {
                     s.readies++
-                    if (_state.value is LiveTuneState.Tuning) {
+                    if (_state.value is LiveTuneState.Tuning || s.quiet) {
+                        if (s.quiet) {
+                            s.quiet = false
+                            lastPlayable = s.playable
+                            _stream.value = s.pick
+                        }
                         _state.value = LiveTuneState.Playing(s.channel)
                         val stream = s.streams[s.ladder.index]
                         scope.launch { health.recordPlayed(stream, System.currentTimeMillis()) }
@@ -246,6 +280,13 @@ class LivePlayer @Inject constructor(
                 Player.STATE_ENDED -> apply(s, s.ladder.onEnded(now))
                 else -> Unit
             }
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            // No tracks = the stop between two loads: what was shown stays until the next stream's are known.
+            if (session == null || tracks.isEmpty) return
+            picks.onTracks(tracks)
+            applyPicks(tracks)
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -268,12 +309,18 @@ class LivePlayer @Inject constructor(
     }
 
     /** Tunes [channel], dropping whatever was playing or tuning. */
-    fun tune(channel: Channel) {
+    fun tune(channel: Channel) = startTune(channel, retune = null)
+
+    /** [retune] non-null: a quiet one ([Session.quiet]), so the Unavailable state, its stream pick and [nextStream] stay as they were meanwhile. */
+    private fun startTune(channel: Channel, retune: Int?) {
         cancelTune()
-        lastChannel = channel
-        lastPlayable = null
-        _stream.value = null
-        _state.value = LiveTuneState.Tuning(channel, 0, 0)
+        picks.onTune(channel.key)
+        if (retune == null) {
+            lastChannel = channel
+            lastPlayable = null
+            _stream.value = null
+            _state.value = LiveTuneState.Tuning(channel, 0, 0)
+        }
         // D7: the 30 s budget runs from the tune, the addon lookup included.
         val tunedAtMs = SystemClock.elapsedRealtime()
         tuneJob = scope.launch {
@@ -290,13 +337,20 @@ class LivePlayer @Inject constructor(
                     return@launch
                 }
                 // Only SourceFetchException's fixed reasons reach the screen; raw IOException text may carry the addon URL.
-                unavailable(channel, 0, 0, LiveFailure(FailureKind.NETWORK, detail = (e as? SourceFetchException)?.message))
+                val failure = LiveFailure(FailureKind.NETWORK, detail = (e as? SourceFetchException)?.message)
+                if (retune == null) {
+                    unavailable(channel, 0, 0, failure)
+                } else if (!sourceGone) {
+                    scheduleRetune(channel, sustained = false, last = retune, outage = true, failure)
+                }
                 return@launch
             }
             // Licensed streams are tried like any other (73/D10, Spec 74 S2b): the licence server answers.
             health.load()
-            val ordered = StreamHealth.order(streams, health.records.value, System.currentTimeMillis())
-            startSession(channel, streams, ordered, tunedAtMs)
+            val records = health.records.value
+            val ordered = StreamHealth.order(streams, records, System.currentTimeMillis())
+                .let { if (retune == null) it else StreamHealth.lastPlayedFirst(it, records) }
+            startSession(channel, streams, ordered, tunedAtMs, retune)
         }
     }
 
@@ -311,7 +365,7 @@ class LivePlayer @Inject constructor(
         val playable = lastPlayable?.takeIf { it.size > 1 } ?: return false
         if (exo == null) return false
         val from = pick.position % playable.size
-        cancelTune()
+        cancelTune(keepTracks = true)
         startSession(channel, playable, playable.drop(from) + playable.take(from), SystemClock.elapsedRealtime())
         return true
     }
@@ -321,9 +375,29 @@ class LivePlayer @Inject constructor(
         lastChannel?.let(::tune)
     }
 
+    /** Shows [track] (one of [tracks]' subtitles; null = off) until another channel is tuned or [stop]. */
+    fun pickSubtitle(track: LiveTrackId?) {
+        picks.pickSubtitle(track)
+        exo?.let { applyPicks(it.currentTracks) }
+    }
+
+    /** Plays the sound track [track] (one of [tracks]' audios) until another channel is tuned or [stop]. */
+    fun pickAudio(track: LiveTrackId) {
+        picks.pickAudio(track)
+        exo?.let { applyPicks(it.currentTracks) }
+    }
+
+    private fun applyPicks(tracks: Tracks) {
+        val player = exo ?: return
+        val current = player.trackSelectionParameters
+        val picked = picks.parameters(current, tracks)
+        if (picked != current) player.trackSelectionParameters = picked
+    }
+
     /** Stops playback and tuning; the player stays built for the next [tune] (until [releaseForMainPlayer]). */
     fun stop() {
         cancelTune()
+        picks.onStop()
         exo?.stop()
         _stream.value = null
         _state.value = LiveTuneState.Idle
@@ -364,15 +438,22 @@ class LivePlayer @Inject constructor(
         _player.value = null
     }
 
-    private fun startSession(channel: Channel, playable: List<LiveStream>, ordered: List<LiveStream>, tunedAtMs: Long) {
-        lastPlayable = playable
+    private fun startSession(
+        channel: Channel,
+        playable: List<LiveStream>,
+        ordered: List<LiveStream>,
+        tunedAtMs: Long,
+        retune: Int? = null
+    ) {
         val ladder = LiveTuneLadder(ordered.size, tunedAtMs)
-        val s = Session(channel, playable, ordered, ladder)
+        val s = Session(channel, playable, ordered, ladder, retune)
+        if (!s.quiet) lastPlayable = playable
         session = s
         apply(s, ladder.start(SystemClock.elapsedRealtime()))
     }
 
-    private fun cancelTune() {
+    private fun cancelTune(keepTracks: Boolean = false) {
+        if (!keepTracks) picks.hide()
         tuneJob?.cancel()
         loadJob?.cancel()
         timerJob?.cancel()
@@ -458,6 +539,29 @@ class LivePlayer @Inject constructor(
     }
 
     /**
+     * Spec 220 L13-03: the channel gave up; tunes it again by itself after [LiveNetwork.retryDelayMs] when
+     * [LiveRetune.next] says so. Any tune, [stop] or [release] ends it.
+     */
+    private fun scheduleRetune(channel: Channel, sustained: Boolean, last: Int?, outage: Boolean, failure: LiveFailure) {
+        val attempt = LiveRetune.next(sustained, last, outage, failure) ?: return
+        waitJob?.cancel()
+        waitJob = scope.launch {
+            delay(LiveNetwork.retryDelayMs(attempt))
+            startTune(channel, attempt)
+        }
+    }
+
+    /** "Tuning" for [s]'s current stream; a quiet re-tune shows nothing. */
+    private fun showTuning(s: Session) {
+        if (!s.quiet) _state.value = s.tuning(s.ladder.index)
+    }
+
+    private fun showPick(s: Session, pick: LiveStreamPick) {
+        s.pick = pick
+        if (!s.quiet) _stream.value = pick
+    }
+
+    /**
      * Spec 90 L1: runs [onOnline] when the device reaches the internet. Offline: waits the outage
      * out if [s] is still the session and none of its streams reached READY since the question
      * (`LiveNetwork.outcome`); else does nothing. Used before an outage-shaped failure is recorded
@@ -483,7 +587,7 @@ class LivePlayer @Inject constructor(
         if (session !== s) return
         val abandoned = step.abandoned
         val failure = step.failure
-        if (abandoned != null && failure != null) {
+        if (abandoned != null && failure != null && !s.quiet) {
             val stream = s.streams[abandoned]
             val record = { scope.launch { health.recordFailed(stream, failure.kind, System.currentTimeMillis()) } }
             // The ladder goes on meanwhile; an offline answer stops it (Spec 90 L1).
@@ -498,7 +602,7 @@ class LivePlayer @Inject constructor(
             LadderAction.Reload -> load(s, s.ladder.index, fresh = true, delayMs = reloadDelayMs, progressive = s.ladder.asProgressive)
             LadderAction.ReloadAsProgressive -> load(s, s.ladder.index, progressive = true)
             LadderAction.SeekToDefault -> {
-                _state.value = s.tuning(s.ladder.index)
+                showTuning(s)
                 player.seekToDefaultPosition()
                 player.prepare()
             }
@@ -510,11 +614,13 @@ class LivePlayer @Inject constructor(
                 val tried = if (s.streams.isEmpty()) 0 else s.ladder.index + 1
                 val giveUp = {
                     session = null
-                    unavailable(s.channel, tried, s.streams.size, action.failure, licensed = s.streams.count { it.drm })
+                    picks.hide()
+                    if (!s.quiet) unavailable(s.channel, tried, s.streams.size, action.failure, licensed = s.streams.count { it.drm })
+                    scheduleRetune(s.channel, s.ladder.sustainedPlay, s.retune, s.ladder.sawOutage, action.failure)
                 }
                 // Spec 90 L1: the session stays, shown as "Tuning" (D1), until the network answers.
                 if (LiveNetwork.isNetworkClass(action.failure)) {
-                    _state.value = s.tuning(s.ladder.index)
+                    showTuning(s)
                     whenOnline(s) { if (session === s) giveUp() }
                 } else {
                     giveUp()
@@ -536,9 +642,9 @@ class LivePlayer @Inject constructor(
         val player = exo ?: return
         val stream = s.streams[index]
         val position = s.position(index)
-        _state.value = s.tuning(index)
+        showTuning(s)
         val pick = LiveStreamPick(s.channel.key, stream, position, s.playable.size)
-        _stream.value = pick
+        showPick(s, pick)
         player.stop()
         // Another stream may have another rate; the display stays as it is until it is known (D3).
         resetRate()
@@ -553,7 +659,7 @@ class LivePlayer @Inject constructor(
             val request = LiveMediaSources.normalize(resolution.stream)
             // Spec 90 L4: a scheme no source opens fails now, not after the 10 s watchdog.
             LiveMediaSources.unsupportedScheme(request.url)?.let { scheme ->
-                val failure = LiveFailure(FailureKind.PARSE, detail = context.getString(R.string.live_tv_error_protocol, scheme))
+                val failure = LiveFailure(FailureKind.PARSE, detail = context.appLanguageContext().getString(R.string.live_tv_error_protocol, scheme))
                 apply(s, s.ladder.onError(failure, false, SystemClock.elapsedRealtime()))
                 return@launch
             }
@@ -567,8 +673,10 @@ class LivePlayer @Inject constructor(
             val client = LiveMediaSources.client(request.headers)
             val mime = if (progressive) null else LiveMediaSources.resolveMimeType(request, client)
             if (session !== s) return@launch
-            _stream.value = pick.copy(mimeType = mime)
+            showPick(s, pick.copy(mimeType = mime))
             val drmManager = drm?.let { LiveMediaSources.drmSessionManager(it, request) }
+            // Text off until this stream's tracks are known: an earlier pick must not let Media3 choose one itself.
+            applyPicks(Tracks.EMPTY)
             player.setMediaSource(LiveMediaSources.create(request, mime, client, s.channel.key, drmManager))
             player.prepare()
             player.playWhenReady = true
@@ -597,6 +705,7 @@ class LivePlayer @Inject constructor(
      * The VOD audio chain minus its per-stream extras: passthrough policy and denied-codec
      * transcode from the user's settings, Bluetooth PCM rules, FFmpeg audio per Decoder Priority;
      * MAT off (TrueHD is a disc format, not broadcast), no subtitle/audio offsets, no DV conversion.
+     * Subtitles start off ([LiveTrackPicks]) and are drawn in the film player's style.
      */
     private fun build(settings: PlayerSettings): ExoPlayer {
         val route = runCatching { AudioOutputRouteDetector.detect(context) }.getOrNull()
@@ -622,6 +731,7 @@ class LivePlayer @Inject constructor(
             subtitleDelayUsProvider = { 0L },
             audioDelayUsProvider = { 0L },
             shouldStripSdhProvider = { false },
+            cueStyleProvider = { subtitleStyle.value.exoCueStyle(subtitleBox) },
             isBuiltInSubtitleProvider = { true },
             videoBoundsFractionProvider = { null },
             gainAudioProcessor = GainAudioProcessor(),
@@ -651,6 +761,7 @@ class LivePlayer @Inject constructor(
                     .setAllowInvalidateSelectionsOnRendererCapabilitiesChange(true)
                     .setTunnelingEnabled(settings.effectiveTunnelingEnabled)
                     .setPreferredAudioLanguages(*languages.toTypedArray())
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             )
         }
         // D7: Media3's start thresholds regardless of perf mode or the user's VOD buffer settings.

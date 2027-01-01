@@ -86,7 +86,7 @@ data class DeviceLimits(
 /**
  * Seconds of the film the forward buffer is never cut below while the gate still has network
  * to give up: the 2 GB Shield's safe-limit fit of 150 MB holds ~19 s of the measured 63 Mbps
- * reference remux (ShieldPreset.secondsOfReference4k(150)). The card counts decimal MB (19 s);
+ * reference remux (ShieldPreset.secondsOfReference4k(150)). That figure counts decimal MB (19 s);
  * the gate counts MiB as MemoryBudget.backBufferMb does (150 MiB = 19.97 s), so the floor is the
  * same 150 MB step either way. [fitFloorMb] caps it at the RAM tier's target ceiling (Spec 147
  * D4: 100 MB, ~12 s, on <= 2 GB).

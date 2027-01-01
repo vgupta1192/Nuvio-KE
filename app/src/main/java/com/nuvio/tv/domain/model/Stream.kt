@@ -26,7 +26,9 @@ data class Stream(
     /** The stream's own subtitles (Stremio `stream.subtitles`), http(s) urls only; labelled with this stream's addon. */
     val subtitles: List<Subtitle> = emptyList(),
     /** AIOStreams' structured release data (X1); null for every other addon. */
-    val streamData: AioStreamData? = null
+    val streamData: AioStreamData? = null,
+    /** A built-in Usenet release (Spec 163 U3a); null for every addon's stream. */
+    val usenet: UsenetRow? = null
 ) {
     /**
      * Returns the primary stream source URL
@@ -121,6 +123,7 @@ data class Stream(
      * to name+title+description to avoid all such streams collapsing to one key.
      */
     fun badgeMergeKey(): String {
+        usenet?.let { return "$addonName|${it.targetUrl()}" }
         infoHash?.lowercase()?.let { hash -> return "$addonName|$hash:${fileIdx ?: ""}" }
         val playableUrl = url ?: clientResolve?.let { resolve ->
             resolve.stream?.raw?.filename ?: resolve.infoHash
@@ -138,7 +141,7 @@ data class Stream(
     fun stableKey(occurrence: Int = 0): String = buildString {
         append(addonName)
         append('\u0000')
-        append(url ?: infoHash ?: clientResolve?.infoHash ?: ytId ?: externalUrl ?: "")
+        append(url ?: infoHash ?: clientResolve?.infoHash ?: ytId ?: externalUrl ?: usenet?.targetUrl() ?: "")
         append('\u0000')
         append(getEffectiveFileIdx() ?: "")
         append('\u0000')
@@ -153,6 +156,21 @@ data class Stream(
         append(sources.orEmpty().joinToString("|"))
         append('\u0000')
         append(occurrence)
+    }
+}
+
+/**
+ * A built-in Usenet row's release (Spec 163 U3a). [handle] is opaque: the release's download link (it may hold an indexer
+ * key, F8) stays in the Usenet package's memory-only registry, so neither this model, nor a route, nor a log carries it.
+ * [postedAtMs] is epoch ms (0 = the indexer gave no date); [indexer] the indexer's display name.
+ */
+@Immutable
+data class UsenetRow(val handle: String, val postedAtMs: Long, val indexer: String) {
+    /** What a press opens ([StreamPlaybackInfo.url][com.nuvio.tv.ui.screens.stream.StreamPlaybackInfo]); the player resolves it. */
+    fun targetUrl(): String = "$USENET_SCHEME://$handle"
+
+    companion object {
+        const val USENET_SCHEME = "usenet"
     }
 }
 

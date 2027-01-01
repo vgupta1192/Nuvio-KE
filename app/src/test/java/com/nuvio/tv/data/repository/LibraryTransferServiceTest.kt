@@ -13,9 +13,28 @@ import com.nuvio.tv.core.tracking.TrackingSource
 import com.nuvio.tv.core.tracking.TrackingSource.MDBLIST
 import com.nuvio.tv.core.tracking.TrackingSource.NUVIO
 import com.nuvio.tv.core.tracking.TrackingSource.SIMKL
+import com.nuvio.tv.core.tracking.TrackingSource.WETRAKR
 import com.nuvio.tv.data.local.LibraryPreferences
 import com.nuvio.tv.data.local.ProfileDataStoreFactory
 import com.nuvio.tv.data.local.TestPreferencesDataStore
+import com.nuvio.tv.data.simkl.FakeClock
+import com.nuvio.tv.data.wetrakr.FakeWeTrakrEngine
+import com.nuvio.tv.data.wetrakr.WeTrakrApiException
+import com.nuvio.tv.data.wetrakr.WeTrakrHistoryWriter
+import com.nuvio.tv.data.wetrakr.WeTrakrHttpMethod
+import com.nuvio.tv.data.wetrakr.WeTrakrIds
+import com.nuvio.tv.data.wetrakr.WeTrakrListEntry
+import com.nuvio.tv.data.wetrakr.WeTrakrMediaType
+import com.nuvio.tv.data.wetrakr.WeTrakrPendingMarks
+import com.nuvio.tv.data.wetrakr.WeTrakrQuota
+import com.nuvio.tv.data.wetrakr.WeTrakrSession
+import com.nuvio.tv.data.wetrakr.WeTrakrSnapshot
+import com.nuvio.tv.data.wetrakr.WeTrakrStatus
+import com.nuvio.tv.data.wetrakr.WeTrakrSync
+import com.nuvio.tv.data.wetrakr.WeTrakrSyncStore
+import com.nuvio.tv.data.wetrakr.WeTrakrTokens
+import com.nuvio.tv.data.wetrakr.WeTrakrTrackingLibraryProvider
+import com.nuvio.tv.data.wetrakr.weTrakrClient
 import com.nuvio.tv.domain.model.LibraryEntry
 import com.nuvio.tv.domain.model.LibraryEntryInput
 import com.nuvio.tv.domain.model.PosterShape
@@ -23,6 +42,7 @@ import com.nuvio.tv.domain.model.SavedLibraryItem
 import io.mockk.every
 import io.mockk.mockk
 import java.io.IOException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,10 +54,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 /** Spec 104 S4c: the transfer service over a fake tracker and the real local library + account stores. */
 class LibraryTransferServiceTest {
+    @get:Rule val folder = TemporaryFolder()
 
     private val stores = mutableMapOf<Pair<Int, String>, TestPreferencesDataStore>()
     private val factory = mockk<ProfileDataStoreFactory> {
@@ -55,6 +79,39 @@ class LibraryTransferServiceTest {
         accounts,
         this
     )
+
+    // Spec 166 W2c: the real WeTrakr library over a fake engine, as a From end.
+    private val engine = FakeWeTrakrEngine()
+    private val clock = FakeClock()
+    private val weTrakrStore by lazy { WeTrakrSyncStore(folder.root, Dispatchers.Unconfined) }
+
+    private fun TestScope.weTrakrService(): LibraryTransferService {
+        val client = weTrakrClient(engine, clock)
+        val quota = WeTrakrQuota { clock.now }
+        val session = WeTrakrSession(client, WeTrakrTokens(client, accounts, quota) { clock.now }, quota)
+        val writer = WeTrakrHistoryWriter(session, WeTrakrPendingMarks(folder.root, Dispatchers.Unconfined), { clock.now })
+        // As WeTrakrModule wires it: a read replays kept marks first.
+        val sync = WeTrakrSync(session, weTrakrStore, accounts, writer::replayPending) { clock.now }
+        val weTrakr = WeTrakrTrackingLibraryProvider(
+            weTrakrStore, sync, writer, MutableStateFlow(ACTIVE), backgroundScope, Dispatchers.Unconfined
+        ) { clock.now }
+        return LibraryTransferService(library, TrackingLibraryProviderRegistry(setOf(mdblist, weTrakr)), accounts, this)
+    }
+
+    /** Signed in to WeTrakr on [PROFILE], with a synced snapshot a quiet `last_activities` call ([quietWeTrakr]) keeps. */
+    private suspend fun syncedWeTrakr(lists: Map<WeTrakrStatus, List<WeTrakrListEntry>>) {
+        accounts.save(PROFILE, TrackingProviderId.WETRAKR, TrackingAccount("at", "rt", clock.now + 7 * DAY_MS, "arshad"))
+        weTrakrStore.saveIf(
+            PROFILE,
+            weTrakrStore.generation(PROFILE),
+            WeTrakrSnapshot(lists = lists, activities = mapOf("all" to MARK), journalMark = MARK, lastFullSyncEpochMs = clock.now)
+        )
+    }
+
+    private fun quietWeTrakr() = engine.reply(200, """{"all":"$MARK","movies":{}}""")
+
+    private fun weTrakrEntry(type: WeTrakrMediaType, ids: WeTrakrIds, title: String) =
+        WeTrakrListEntry(type, ids, title, 2020, null, "2026-03-01T00:00:00Z")
 
     private suspend fun connect(id: TrackingProviderId, name: String? = "arshadk") =
         accounts.save(PROFILE, id, TrackingAccount("token", accountName = name))
@@ -83,6 +140,9 @@ class LibraryTransferServiceTest {
     @Test
     fun `directions never offer Simkl as To, and Move only from Nuvio`() {
         assertEquals(listOf(MDBLIST), transferDestinations(NUVIO, setOf(MDBLIST, SIMKL)))
+        // WeTrakr's as To waits beside Simkl's (Spec 166 W2c); as From it reaches Nuvio and MDBList.
+        assertEquals(listOf(MDBLIST), transferDestinations(NUVIO, setOf(MDBLIST, TrackingSource.WETRAKR)))
+        assertEquals(listOf(NUVIO, MDBLIST), transferDestinations(TrackingSource.WETRAKR, setOf(MDBLIST, TrackingSource.WETRAKR)))
         assertEquals(listOf(NUVIO, MDBLIST), transferDestinations(SIMKL, setOf(MDBLIST, SIMKL)))
         assertEquals(listOf(SIMKL), transferSources(setOf(SIMKL)))
         assertEquals(listOf(NUVIO, MDBLIST, SIMKL), transferSources(setOf(MDBLIST, SIMKL)))
@@ -355,6 +415,83 @@ class LibraryTransferServiceTest {
         assertEquals(LibraryTransferState.Idle, service.state.value)
     }
 
+    @Test
+    fun `WeTrakr as From copies every status list into Nuvio and sends WeTrakr nothing`() = runTest {
+        syncedWeTrakr(
+            mapOf(
+                WeTrakrStatus.WATCHED to listOf(
+                    weTrakrEntry(WeTrakrMediaType.MOVIE, WeTrakrIds(10, "tt0133093", 603), "The Matrix"),
+                    // Also on Waiting: one title.
+                    weTrakrEntry(WeTrakrMediaType.SHOW, WeTrakrIds(20, "tt7678620"), "Bluey")
+                ),
+                WeTrakrStatus.WAITING to listOf(weTrakrEntry(WeTrakrMediaType.SHOW, WeTrakrIds(20, "tt7678620"), "Bluey")),
+                WeTrakrStatus.PLANNING to listOf(weTrakrEntry(WeTrakrMediaType.SHOW, WeTrakrIds(30, tmdb = 64480), "Gumball")),
+                WeTrakrStatus.WATCHING to listOf(weTrakrEntry(WeTrakrMediaType.SHOW, WeTrakrIds(50, "tt0426769"), "Peppa Pig")),
+                WeTrakrStatus.DROPPED to listOf(weTrakrEntry(WeTrakrMediaType.MOVIE, WeTrakrIds(60, "tt0317219"), "Cars")),
+                // TVDB only: listed, but no id a transfer matches by.
+                WeTrakrStatus.HOLD to listOf(weTrakrEntry(WeTrakrMediaType.SHOW, WeTrakrIds(40, tvdb = 85), "Hey Duggee"))
+            )
+        )
+        addLocal("tt7678620", "series")
+        // One quiet sync for the preview's read, one for Start's fresh plan.
+        quietWeTrakr(); quietWeTrakr()
+        val service = weTrakrService()
+        val preview = service.preview(PROFILE, WETRAKR, NUVIO)
+
+        assertFalse(service.start(preview, LibraryTransferMode.MOVE))
+        assertTrue(service.start(preview, LibraryTransferMode.COPY))
+        advanceUntilIdle()
+        val result = service.result()
+
+        assertEquals(LibraryTransferOutcome.DONE, result.outcome)
+        assertEquals(LibraryTransferCounts(copied = 4, alreadyThere = 1, couldNotCopy = 0, notCopiedYet = 0), result.counts)
+        assertEquals(6, result.sourceTitles)
+        assertEquals(1, result.unmatched)
+        val saved = library.getAllItems(PROFILE).associate { it.id to it.type }
+        assertEquals(
+            mapOf(
+                "tt7678620" to "series", "tt0133093" to "movie", "tmdb:64480" to "series", "tt0426769" to "series",
+                "tt0317219" to "movie"
+            ),
+            saved
+        )
+        assertEquals("The Matrix", library.getAllItems(PROFILE).first { it.id == "tt0133093" }.name)
+        // Two reads, each one quiet activities check: nothing written to WeTrakr.
+        assertEquals(listOf("/sync/last_activities", "/sync/last_activities"), engine.calls.map { it.path })
+        assertTrue(engine.calls.all { it.method == WeTrakrHttpMethod.GET })
+    }
+
+    @Test
+    fun `a WeTrakr From signed out after the plan stops at Start and copies nothing`() = runTest {
+        syncedWeTrakr(mapOf(WeTrakrStatus.PLANNING to listOf(weTrakrEntry(WeTrakrMediaType.MOVIE, WeTrakrIds(10, "tt0133093"), "The Matrix"))))
+        quietWeTrakr()
+        val service = weTrakrService()
+
+        val result = transfer(service, WETRAKR, NUVIO, LibraryTransferMode.COPY) {
+            accounts.clear(PROFILE, TrackingProviderId.WETRAKR)
+        }
+
+        assertEquals(LibraryTransferStopReason.ACCOUNT_CHANGED, result.reason)
+        assertEquals(WETRAKR, result.failedEnd)
+        assertTrue(localIds().isEmpty())
+    }
+
+    @Test
+    fun `a failed WeTrakr sync fails the plan as WeTrakr's read`() = runTest {
+        syncedWeTrakr(mapOf(WeTrakrStatus.PLANNING to listOf(weTrakrEntry(WeTrakrMediaType.MOVIE, WeTrakrIds(10, "tt0133093"), "The Matrix"))))
+        engine.reply(400, """{"error":"bad_request"}""")
+
+        try {
+            weTrakrService().preview(PROFILE, WETRAKR, NUVIO)
+            fail("planned from an unsynced WeTrakr library")
+        } catch (error: LibraryTransferReadException) {
+            assertEquals(WETRAKR, error.source)
+            assertTrue(error.cause is WeTrakrApiException)
+        }
+        assertEquals(1, engine.calls.size)
+        assertTrue(localIds().isEmpty())
+    }
+
     private class FailingWritesDataStore : TestPreferencesDataStore() {
         var failWrites = false
 
@@ -403,6 +540,8 @@ class LibraryTransferServiceTest {
     private companion object {
         const val PROFILE = 2
         const val ACTIVE = 1
+        const val MARK = "2026-11-30T10:00:05.000Z"
+        const val DAY_MS = 24L * 60 * 60_000L
 
         fun tracked(id: String, type: String = "movie", vararg ids: String) = TrackingLibraryEntry(
             LibraryEntry(

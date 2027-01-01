@@ -9,6 +9,7 @@ import com.nuvio.tv.core.server.PhotoUploadServer
 import com.nuvio.tv.core.server.PhotoUploadWebPage
 import com.nuvio.tv.data.local.MyPhoto
 import com.nuvio.tv.data.local.MyPhotoAddResult
+import com.nuvio.tv.data.local.MyPhotoGroup
 import com.nuvio.tv.data.local.MyPhotoKind
 import com.nuvio.tv.data.local.MyPhotosStore
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -36,11 +37,12 @@ internal enum class PhotoUploadNotice(@StringRes val message: Int) {
 
 /**
  * The QR card (open while [url] is set: the upload page is running) and the photo waiting for
- * the TV's OK ([pending]), which outlives the card's 10-minute lifetime.
+ * the TV's OK ([pending]), which outlives the card's 10-minute lifetime. [isSaving]: that OK was pressed, its outcome is due.
  */
 internal data class PhotoUploadState(
     val url: String? = null,
     val pending: PendingPhoto? = null,
+    val isSaving: Boolean = false,
     val notice: PhotoUploadNotice? = null
 )
 
@@ -50,15 +52,17 @@ internal sealed interface PhotoUploadStart {
     data object NoPort : PhotoUploadStart
 }
 
-/** Starts an upload session on this TV's LAN address ([PhotoUploadServer], the phone page). */
+/** Starts an upload session, by default for the profile editor's kinds, on this TV's LAN address ([PhotoUploadServer], the phone page). */
 class PhotoUploadStarter @Inject constructor(@ApplicationContext private val context: Context) {
     internal fun start(
         isGalleryFull: () -> Boolean,
-        onPending: (PhotoUploadServer, PendingPhoto) -> Unit
+        onPending: (PhotoUploadServer, PendingPhoto) -> Unit,
+        kinds: Set<MyPhotoKind> = MyPhotoKind.of(MyPhotoGroup.Profile)
     ): PhotoUploadStart {
         val ip = DeviceIpAddress.get(context) ?: return PhotoUploadStart.NoNetwork
         val server = PhotoUploadServer.startOnAvailablePort(
-            pageHtml = { PhotoUploadWebPage.html(context) },
+            kinds = kinds,
+            pageHtml = { PhotoUploadWebPage.html(context, kinds) },
             isGalleryFull = isGalleryFull,
             onPending = onPending
         ) ?: return PhotoUploadStart.NoPort
@@ -72,7 +76,7 @@ class PhotoUploadStarter @Inject constructor(@ApplicationContext private val con
  * stops it and drops the pending photo; the [lifetime] (m1) stops it and closes the card but keeps
  * a pending photo already shown. A photo from any session but the current one is dropped (m2).
  * [confirm] / [discard] act only on the pending id they name, so a stale OK cannot add a newer
- * photo; only [confirm] writes, through [addPhoto]. The server's handler threads call in, so the
+ * photo; only [confirm] writes, through [addPhoto]. [onExpired]: the lifetime closed the card. The server's handler threads call in, so the
  * session and state changes share one lock.
  */
 internal class PhotoUploadController(
@@ -80,7 +84,8 @@ internal class PhotoUploadController(
     private val start: (isGalleryFull: () -> Boolean, onPending: (PhotoUploadServer, PendingPhoto) -> Unit) -> PhotoUploadStart,
     private val photos: StateFlow<List<MyPhoto>?>,
     private val addPhoto: suspend (MyPhotoKind, ByteArray) -> MyPhotoAddResult,
-    private val lifetime: Duration = LIFETIME
+    private val lifetime: Duration = LIFETIME,
+    private val onExpired: () -> Unit = {}
 ) {
     // Guards server, generation and state changes: onPending arrives on the server's handler threads.
     private val lock = Any()
@@ -139,6 +144,7 @@ internal class PhotoUploadController(
             _state.update { it.copy(url = null, notice = null) }
         }
         expiring.stop()
+        onExpired()
     }
 
     private fun onPending(from: PhotoUploadServer, photo: PendingPhoto) {
@@ -157,7 +163,7 @@ internal class PhotoUploadController(
             photo = _state.value.pending?.takeIf { it.id == id } ?: return
             from = server
             confirmedIn = generation
-            _state.update { it.copy(pending = null) }
+            _state.update { it.copy(pending = null, isSaving = true) }
         }
         scope.launch {
             val notice = when (addPhoto(photo.kind, photo.jpeg)) {
@@ -168,7 +174,7 @@ internal class PhotoUploadController(
             // Released only after the write: until then a second photo cannot overtake this one.
             from?.release(photo.id)
             synchronized(lock) {
-                if (generation == confirmedIn) _state.update { it.copy(notice = notice) }
+                if (generation == confirmedIn) _state.update { it.copy(isSaving = false, notice = notice) }
             }
         }
     }

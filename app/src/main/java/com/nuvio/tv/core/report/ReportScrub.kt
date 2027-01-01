@@ -9,7 +9,7 @@ package com.nuvio.tv.core.report
  * 1. whole URLs (any scheme spelling) → `<url host=H>` / `<url addon=Name>`, magnets → `<magnet>`;
  * 2. installed addon hosts anywhere → `<addon=Name>`;
  * 3. known values (from [knownValuesFrom]) at boundaries → `<secret>`;
- * 4. patterns (headers, credential names, JWT, hashes, ids, emails, IPs, long opaque runs);
+ * 4. patterns (headers, credential names, NNTP logins, JWT, hashes, ids, emails, IPs, long opaque runs);
  * 5. whole lines of the watch-history tags dropped;
  * 6. control characters escaped as `\u00XX`.
  */
@@ -99,6 +99,11 @@ object ReportScrub {
     // The quoted name ends in the grammar, whole or after such a character (`"X-Emby-Token"`).
     private val JSON_NAME_VALUE =
         Regex("""(?i)"((?:[^"\s]*[^A-Za-z0-9_"\s])?$CREDENTIAL_NAME)"\s*:\s*"[^"]*"""")
+    // Spec 163 F6: an NNTP login line (RFC 4643) carries the user or password after the command, unlabelled; the
+    // rest of the line goes, since a password may hold spaces.
+    private val AUTHINFO = Regex("""(?i)(?<![A-Za-z0-9_])(AUTHINFO\s+(?:USER|PASS)\s+)\S.*$""")
+    // Spec 163 U2: SASL (RFC 4643 2.4) keeps the mechanism and hides its initial response (PLAIN = base64 of the login).
+    private val AUTHINFO_SASL = Regex("""(?i)(?<![A-Za-z0-9_])(AUTHINFO\s+SASL\s+\S+\s+)\S.*$""")
     private val JWT = Regex("""eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*""")
     private val BUILD_ID = Regex("""BuildId: [0-9A-Fa-f]+""")
     private val HEX_HASH = Regex("""(?<![A-Za-z0-9])[0-9A-Fa-f]{40}(?![A-Za-z0-9])""")
@@ -249,6 +254,8 @@ object ReportScrub {
         val protected = mutableListOf<String>()
         var s = BUILD_ID.replace(line) { m -> protected += m.value; "\uE000${protected.size - 1}\uE001" }
         s = HEADER_LINE.replace(s) { m -> m.groupValues[1] + m.groupValues[2] + "<token>" }
+        s = AUTHINFO.replace(s) { m -> m.groupValues[1] + "<token>" }
+        s = AUTHINFO_SASL.replace(s) { m -> m.groupValues[1] + "<token>" }
         s = NAME_VALUE.replace(s) { m -> m.groupValues[1] + "=<token>" }
         s = JSON_NAME_VALUE.replace(s) { m -> "\"" + m.groupValues[1] + "\":\"<token>\"" }
         s = JWT.replace(s, "<token>")

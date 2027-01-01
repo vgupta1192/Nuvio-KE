@@ -17,6 +17,7 @@ import javax.inject.Singleton
  *   while active; a paused-to-playing transition auto-wakes (covers MediaSession resumes
  *   that never cross Activity.dispatchKeyEvent); a playing-to-paused transition restarts
  *   the idle clock so a long film does not dim the instant it is paused.
+ * - [setTrailerWatched] blocks engagement while a trailer opened with the Trailer button fills the screen.
  * - [setWindowFocused] pauses eligibility while another window (e.g. a Compose Dialog,
  *   which is its own platform window whose keys the Activity never sees) has focus.
  * - [maybeEngage] is the only entry point that can show the overlay; it is a pure check
@@ -28,9 +29,15 @@ import javax.inject.Singleton
  * null while suppressed.
  */
 @Singleton
-class ScreensaverController @Inject constructor(
-    private val trailerPlayerPool: TrailerPlayerPool
+class ScreensaverController internal constructor(
+    private val trailerPlayerPool: TrailerPlayerPool,
+    private val now: () -> Long = SystemClock::elapsedRealtime
 ) {
+    @Inject
+    constructor(trailerPlayerPool: TrailerPlayerPool) : this(
+        trailerPlayerPool = trailerPlayerPool,
+        now = SystemClock::elapsedRealtime
+    )
 
     private val _overlayVisible = MutableStateFlow(false)
     val overlayVisible: StateFlow<Boolean> = _overlayVisible.asStateFlow()
@@ -40,19 +47,19 @@ class ScreensaverController @Inject constructor(
     val playbackActive: StateFlow<Boolean> = _playbackActive.asStateFlow()
 
     @Volatile
-    private var lastInteractionMs: Long = SystemClock.elapsedRealtime()
+    private var lastInteractionMs: Long = now()
 
     @Volatile
     private var windowFocused: Boolean = true
 
     /** Record user input. Timer bookkeeping only; wake/consume decisions live with the caller. */
     fun notifyInteraction() {
-        lastInteractionMs = SystemClock.elapsedRealtime()
+        lastInteractionMs = now()
     }
 
     /** Hide the overlay (if shown), lift trailer suppression, restart the idle clock. */
     fun notifyWake() {
-        lastInteractionMs = SystemClock.elapsedRealtime()
+        lastInteractionMs = now()
         if (_overlayVisible.value) {
             _overlayVisible.value = false
             trailerPlayerPool.setScreensaverSuppressed(false)
@@ -62,7 +69,7 @@ class ScreensaverController @Inject constructor(
     fun setWindowFocused(focused: Boolean) {
         windowFocused = focused
         if (focused) {
-            lastInteractionMs = SystemClock.elapsedRealtime()
+            lastInteractionMs = now()
         }
     }
 
@@ -76,18 +83,44 @@ class ScreensaverController @Inject constructor(
         } else {
             // Pausing starts a fresh idle count; without this a two-hour film would dim
             // the moment it is paused (the last key press was hours ago).
-            lastInteractionMs = SystemClock.elapsedRealtime()
+            lastInteractionMs = now()
         }
+    }
+
+    private val _trailerWatched = MutableStateFlow(false)
+
+    /**
+     * A full-screen trailer the viewer opened with the Trailer button is watched like a film: it holds the dim off,
+     * and closing it starts a fresh idle count. Previews that start on their own do not call this.
+     */
+    fun setTrailerWatched(watched: Boolean) {
+        if (_trailerWatched.value == watched) return
+        _trailerWatched.value = watched
+        if (watched) notifyWake() else notifyInteraction()
     }
 
     /** Called at ~1 Hz. Engages the overlay only when every condition holds. */
     fun maybeEngage(timeoutMs: Long) {
-        if (_overlayVisible.value) return
-        if (!windowFocused) return
-        if (_playbackActive.value) return
-        if (SystemClock.elapsedRealtime() - lastInteractionMs < timeoutMs) return
+        if (!screensaverMayEngage(
+                overlayVisible = _overlayVisible.value,
+                windowFocused = windowFocused,
+                playbackActive = _playbackActive.value,
+                trailerWatched = _trailerWatched.value,
+                idleMs = now() - lastInteractionMs,
+                timeoutMs = timeoutMs
+            )
+        ) return
         _overlayVisible.value = true
         trailerPlayerPool.setScreensaverSuppressed(true)
         trailerPlayerPool.stop()
     }
 }
+
+internal fun screensaverMayEngage(
+    overlayVisible: Boolean,
+    windowFocused: Boolean,
+    playbackActive: Boolean,
+    trailerWatched: Boolean,
+    idleMs: Long,
+    timeoutMs: Long
+): Boolean = !overlayVisible && windowFocused && !playbackActive && !trailerWatched && idleMs >= timeoutMs

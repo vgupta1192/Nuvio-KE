@@ -10,20 +10,26 @@ import com.nuvio.tv.domain.repository.LibraryRepository
 import com.nuvio.tv.domain.repository.MetaRepository
 import com.nuvio.tv.domain.repository.WatchProgressRepository
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -177,14 +183,156 @@ class PosterOptionsControllerShowTest {
         bindScope.cancel()
     }
 
-    private fun newController(isInLibrary: Boolean, isWatched: Boolean): PosterOptionsController {
+    // Spec 218 L11-04: a TMDB-numbered title waits for its IMDb id with the menu open.
+
+    @Test
+    fun `the menu opens before the id lookup ends, its toggles waiting`() = runTest {
+        val lookup = CompletableDeferred<String?>()
+        val controller = newController(isInLibrary = true, isWatched = true) { lookup.await() }
+        val bindScope = CoroutineScope(coroutineContext + Job())
+        controller.bind(bindScope)
+
+        controller.show(samplePreview(id = "tmdb:111"), addonBaseUrl = null)
+        runCurrent()
+        with(controller.state.value) {
+            assertEquals("tmdb:111", target?.id)
+            assertTrue(isResolving)
+        }
+        // Not known yet: a toggle now could undo what the title already is.
+        controller.toggleLibrary()
+        controller.toggleMovieWatched()
+        runCurrent()
+        assertFalse(controller.state.value.isLibraryPending)
+        assertFalse(controller.state.value.isWatchedPending)
+
+        lookup.complete("tt0000001")
+        runCurrent()
+        with(controller.state.value) {
+            assertEquals("tt0000001", target?.id)
+            assertEquals("tmdb:111", originalItemId)
+            assertFalse(isResolving)
+            assertTrue(isInLibrary)
+            assertTrue(isWatched)
+        }
+        bindScope.cancel()
+    }
+
+    @Test
+    fun `a menu left during the lookup does not open again`() = runTest {
+        val lookup = CompletableDeferred<String?>()
+        val controller = newController(isInLibrary = false, isWatched = false) { lookup.await() }
+        val bindScope = CoroutineScope(coroutineContext + Job())
+        controller.bind(bindScope)
+
+        controller.show(samplePreview(id = "tmdb:111"), addonBaseUrl = null)
+        runCurrent()
+        controller.dismiss()
+        runCurrent()
+        assertNull(controller.state.value.target)
+        lookup.complete("tt0000001")
+        runCurrent()
+        assertNull(controller.state.value.target)
+        assertFalse(controller.state.value.isResolving)
+        bindScope.cancel()
+    }
+
+    @Test
+    fun `a lookup that never answers frees the toggles after five seconds`() = runTest {
+        val controller = newController(isInLibrary = false, isWatched = false) { awaitCancellation() }
+        val bindScope = CoroutineScope(coroutineContext + Job())
+        controller.bind(bindScope)
+
+        controller.show(samplePreview(id = "tmdb:111"), addonBaseUrl = null)
+        advanceTimeBy(4_999)
+        assertTrue(controller.state.value.isResolving)
+        advanceTimeBy(2)
+        runCurrent()
+        assertFalse(controller.state.value.isResolving)
+        assertEquals("tmdb:111", controller.state.value.target?.id)
+        bindScope.cancel()
+    }
+
+    @Test
+    fun `Add pressed after a lookup that timed out never removes a saved title`() = runTest {
+        val lookup = CompletableDeferred<String?>()
         val libraryRepository = mockk<LibraryRepository>(relaxed = true) {
-            every { isInLibrary(any(), any()) } returns flowOf(isInLibrary)
+            every { isInLibrary("tmdb:111", any()) } returns flowOf(false)
+            every { isInLibrary("tt0000001", any()) } returns flowOf(true)
         }
+        val controller = newController(isInLibrary = false, isWatched = false, libraryRepository) { lookup.await() }
+        val bindScope = CoroutineScope(coroutineContext + Job())
+        controller.bind(bindScope)
+        controller.show(samplePreview(id = "tmdb:111"), addonBaseUrl = null)
+        advanceTimeBy(5_001)
+        assertFalse("the menu offers Add", controller.state.value.isInLibrary)
+
+        // The answer lands late; the press then finds the id the title is saved under.
+        lookup.complete("tt0000001")
+        controller.toggleLibrary()
+        runCurrent()
+        coVerify(exactly = 1) { libraryRepository.setInLibrary(match { it.itemId == "tt0000001" }, true) }
+        coVerify(exactly = 0) { libraryRepository.toggleDefault(any()) }
+        bindScope.cancel()
+    }
+
+    @Test
+    fun `Remove pressed after a lookup that timed out removes the id the title was found under`() = runTest {
+        val lookup = CompletableDeferred<String?>()
+        val libraryRepository = mockk<LibraryRepository>(relaxed = true) {
+            every { isInLibrary("tmdb:111", any()) } returns flowOf(true)
+            every { isInLibrary("tt0000001", any()) } returns flowOf(false)
+        }
+        val controller = newController(isInLibrary = true, isWatched = false, libraryRepository) { lookup.await() }
+        val bindScope = CoroutineScope(coroutineContext + Job())
+        controller.bind(bindScope)
+        controller.show(samplePreview(id = "tmdb:111"), addonBaseUrl = null)
+        advanceTimeBy(5_001)
+        assertTrue("the menu offers Remove", controller.state.value.isInLibrary)
+
+        lookup.complete("tt0000001")
+        controller.toggleLibrary()
+        runCurrent()
+        coVerify(exactly = 1) { libraryRepository.setInLibrary(match { it.itemId == "tmdb:111" }, false) }
+        bindScope.cancel()
+    }
+
+    @Test
+    fun `Mark unwatched after a lookup that timed out clears the id the film was read under`() = runTest {
+        val lookup = CompletableDeferred<String?>()
         val watchProgressRepository = mockk<WatchProgressRepository>(relaxed = true) {
-            every { isWatched(any(), any(), any()) } returns flowOf(isWatched)
+            every { isWatched("tmdb:111", any(), any()) } returns flowOf(true)
+            every { isWatched("tt0000001", any(), any()) } returns flowOf(false)
         }
-        val tmdbService = mockk<TmdbService>(relaxed = true)
+        val controller = newController(
+            isInLibrary = false, isWatched = true, watchProgressRepository = watchProgressRepository
+        ) { lookup.await() }
+        val bindScope = CoroutineScope(coroutineContext + Job())
+        controller.bind(bindScope)
+        controller.show(samplePreview(id = "tmdb:111"), addonBaseUrl = null)
+        advanceTimeBy(5_001)
+        assertTrue("the menu offers Mark unwatched", controller.state.value.isWatched)
+
+        lookup.complete("tt0000001")
+        controller.toggleMovieWatched()
+        runCurrent()
+        coVerify(exactly = 1) { watchProgressRepository.removeFromHistory("tmdb:111", null, null, "movie") }
+        bindScope.cancel()
+    }
+
+    private fun newController(
+        isInLibrary: Boolean,
+        isWatched: Boolean,
+        libraryRepository: LibraryRepository = mockk(relaxed = true) {
+            every { isInLibrary(any(), any()) } returns flowOf(isInLibrary)
+        },
+        watchProgressRepository: WatchProgressRepository = mockk(relaxed = true) {
+            every { isWatched(any(), any(), any()) } returns flowOf(isWatched)
+        },
+        lookUp: (suspend () -> String?)? = null
+    ): PosterOptionsController {
+        val tmdbService = mockk<TmdbService>(relaxed = true) {
+            if (lookUp != null) coEvery { tmdbToImdb(any(), any()) } coAnswers { lookUp() }
+        }
         val metaRepository = mockk<MetaRepository>(relaxed = true)
         val watchedSeriesStateHolder = mockk<WatchedSeriesStateHolder>(relaxed = true) {
             every { fullyWatchedSeriesIds } returns MutableStateFlow(emptySet())

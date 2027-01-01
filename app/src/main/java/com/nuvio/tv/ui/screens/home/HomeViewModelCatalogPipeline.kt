@@ -7,8 +7,10 @@ import androidx.lifecycle.viewModelScope
 import com.nuvio.tv.R
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.sync.HomeCatalogOrdering
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.data.mdblist.MDBLIST_HOME_ADDON_ID
-import com.nuvio.tv.data.mdblist.MdbListHomeRowsState
+import com.nuvio.tv.data.wetrakr.WETRAKR_HOME_ADDON_ID
+import com.nuvio.tv.data.wetrakr.isWeTrakrHomeRow
 import com.nuvio.tv.data.mdblist.isMdbListHomeRow
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.CatalogDescriptor
@@ -23,20 +25,17 @@ import com.nuvio.tv.domain.model.skipStep
 import com.nuvio.tv.domain.model.WatchedItem
 import com.nuvio.tv.domain.model.supportsExtra
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import com.nuvio.tv.domain.model.MetaPreview
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.withPermit
 import com.nuvio.tv.core.util.filterReleasedItems
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -57,13 +56,21 @@ internal fun HomeViewModel.observeContentFilterRedrawsPipeline() {
     }
 }
 
-@OptIn(FlowPreview::class)
+/**
+ * Suspends until the stored row order, hidden rows and custom titles were each read once, so neither the
+ * first load nor the first collections pass runs on their empty defaults.
+ */
+private suspend fun HomeViewModel.awaitHomeCatalogPreferences() {
+    homeCatalogPreferenceReads.forEach { it.await() }
+}
+
 internal fun HomeViewModel.observeCollectionsPipeline() {
     viewModelScope.launch {
         collectionsDataStore.collections
             .distinctUntilChanged()
-            .debounce(300)
+            .debounceAfterFirst(300)
             .collectLatest { collections ->
+                awaitHomeCatalogPreferences()
                 // Deduplicate by collection ID (keep last occurrence) to prevent
                 // duplicate LazyColumn keys when users import overlapping collections.
                 collectionsCache = collections.associateBy { it.id }.values.toList()
@@ -78,6 +85,7 @@ internal fun HomeViewModel.loadHomeCatalogOrderPreferencePipeline() {
     viewModelScope.launch {
         layoutPreferenceDataStore.homeCatalogOrderKeys.collectLatest { keys ->
             homeCatalogOrderKeys = keys
+            homeCatalogOrderRead.complete(Unit)
             rebuildCatalogOrder(addonsCache)
             scheduleUpdateCatalogRows()
         }
@@ -88,6 +96,7 @@ internal fun HomeViewModel.loadFollowAddonsOrderPipeline() {
     viewModelScope.launch {
         layoutPreferenceDataStore.followAddonsOrder.collectLatest { enabled ->
             followAddonsOrderEnabled = enabled
+            followAddonsOrderRead.complete(Unit)
             rebuildCatalogOrder(addonsCache)
             scheduleUpdateCatalogRows()
         }
@@ -98,11 +107,15 @@ internal fun HomeViewModel.loadDisabledHomeCatalogPreferencePipeline() {
     viewModelScope.launch {
         layoutPreferenceDataStore.disabledHomeCatalogKeys.collectLatest { keys ->
             val newKeys = keys.toSet()
-            if (newKeys == disabledHomeCatalogKeys) return@collectLatest
-            // Spec 105 S5b1: hiding or showing an MDBList row loads no addon catalog (outside the load signature).
-            val catalogsChanged = newKeys.filterNot(HomeCatalogOrdering::isMdbListKey).toSet() !=
-                disabledHomeCatalogKeys.filterNot(HomeCatalogOrdering::isMdbListKey).toSet()
+            if (newKeys == disabledHomeCatalogKeys) {
+                disabledHomeCatalogsRead.complete(Unit)
+                return@collectLatest
+            }
+            // Spec 105 S5b1: hiding or showing a tracker list row loads no addon catalog (outside the load signature).
+            val catalogsChanged = newKeys.filterNot(HomeCatalogOrdering::isTrackerListKey).toSet() !=
+                disabledHomeCatalogKeys.filterNot(HomeCatalogOrdering::isTrackerListKey).toSet()
             disabledHomeCatalogKeys = newKeys
+            disabledHomeCatalogsRead.complete(Unit)
             rebuildCatalogOrder(addonsCache)
             if (catalogsChanged && addonsCache.isNotEmpty()) {
                 loadAllCatalogsPipeline(addonsCache)
@@ -117,18 +130,22 @@ internal fun HomeViewModel.loadCustomCatalogTitlesPipeline() {
     viewModelScope.launch {
         layoutPreferenceDataStore.customCatalogTitles.collectLatest { titles ->
             customCatalogTitles = titles
+            customCatalogTitlesRead.complete(Unit)
             scheduleUpdateCatalogRows()
         }
     }
 }
 
-@OptIn(FlowPreview::class)
 internal fun HomeViewModel.observeInstalledAddonsPipeline() {
     viewModelScope.launch {
         addonRepository.getInstalledAddons()
             .distinctUntilChanged()
             .collectLatest { installedAddons ->
+                // Empty may only mean "not read yet" (the list starts empty): the real list cancels this wait.
+                if (installedAddons.isEmpty()) delay(EMPTY_ADDON_LIST_WAIT_MS)
                 val addons = installedAddons.enabledAddons()
+                // Another list or order may answer differently, also where no catalog reloads (a meta-only addon).
+                if (addons.map { it.baseUrl } != addonsCache.map { it.baseUrl }) prefetchedExternalMetaIds.clear()
                 addonsCache = addons
                 loadAllCatalogsPipeline(addons)
             }
@@ -139,12 +156,13 @@ internal suspend fun HomeViewModel.loadAllCatalogsPipeline(
     addons: List<Addon>,
     forceReload: Boolean = false
 ) {
-    // The only suspension point, kept first so everything below runs without
+    // The only suspension points, kept first so everything below runs without
     // interleaving (re-entrant calls see each other's generation/signature) and
     // reads applied layout prefs (e.g. the type suffix in placeholder titles).
     // Waiting for layout preferences predates the single-layout consolidation
     // (the eager/lazy split once depended on the layout); kept to preserve startup ordering.
     _uiState.first { it.layoutPreferencesReady }
+    awaitHomeCatalogPreferences()
 
     val signature = buildHomeCatalogLoadSignature(addons)
     // Display fields (e.g. an addon rename) are outside the signature; a skip and a reload both
@@ -187,7 +205,8 @@ internal suspend fun HomeViewModel.loadAllCatalogsPipeline(
                 isLoading = true,
                 error = null,
                 installedAddonsCount = addons.size,
-                homeCatalogsExpected = homeCatalogsExpected
+                homeCatalogsExpected = homeCatalogsExpected,
+                firstCatalogsSettled = false
             )
         }
         synchronized(catalogStateLock) {
@@ -196,7 +215,12 @@ internal suspend fun HomeViewModel.loadAllCatalogsPipeline(
         clearCatalogData()
     } else {
         _uiState.update {
-            it.copy(error = null, installedAddonsCount = addons.size, homeCatalogsExpected = homeCatalogsExpected)
+            it.copy(
+                error = null,
+                installedAddonsCount = addons.size,
+                homeCatalogsExpected = homeCatalogsExpected,
+                firstCatalogsSettled = false
+            )
         }
     }
     resetCatalogGenerationState()
@@ -204,7 +228,7 @@ internal suspend fun HomeViewModel.loadAllCatalogsPipeline(
     try {
         if (addons.isEmpty()) {
             catalogsLoadInProgress = false
-            _uiState.update { it.copy(isLoading = false, error = appContext.getString(R.string.home_error_no_addons)) }
+            _uiState.update { it.copy(isLoading = false, error = appContext.appLanguageContext().getString(R.string.home_error_no_addons)) }
             return
         }
 
@@ -218,7 +242,7 @@ internal suspend fun HomeViewModel.loadAllCatalogsPipeline(
 
         if (isCatalogOrderEmpty()) {
             catalogsLoadInProgress = false
-            _uiState.update { it.copy(isLoading = false, error = appContext.getString(R.string.home_error_no_catalog_addons)) }
+            _uiState.update { it.copy(isLoading = false, error = appContext.appLanguageContext().getString(R.string.home_error_no_catalog_addons)) }
             return
         }
 
@@ -228,7 +252,7 @@ internal suspend fun HomeViewModel.loadAllCatalogsPipeline(
             if (hasCatalogOrderEntries()) {
                 scheduleUpdateCatalogRows()
             } else {
-                _uiState.update { it.copy(isLoading = false, error = appContext.getString(R.string.home_error_no_catalog_addons)) }
+                _uiState.update { it.copy(isLoading = false, error = appContext.appLanguageContext().getString(R.string.home_error_no_catalog_addons)) }
             }
             return
         }
@@ -237,8 +261,8 @@ internal suspend fun HomeViewModel.loadAllCatalogsPipeline(
         // Build display title helper (respects custom titles)
         val titlesSnapshot = customCatalogTitles
         val showTypeSuffix = _uiState.value.catalogTypeSuffixEnabled
-        val strTypeMovie = appContext.getString(R.string.type_movie)
-        val strTypeSeries = appContext.getString(R.string.type_series)
+        val strTypeMovie = appContext.appLanguageContext().getString(R.string.type_movie)
+        val strTypeSeries = appContext.appLanguageContext().getString(R.string.type_series)
         fun displayTitle(addon: Addon, catalog: CatalogDescriptor): String {
             val key = catalogKey(addonId = addon.id, type = catalog.apiType, catalogId = catalog.id)
             val custom = titlesSnapshot[key]
@@ -334,7 +358,6 @@ private fun HomeViewModel.resetCatalogGenerationState() {
     trailerPreviewAudioUrlsState.clear()
     activeTrailerPreviewItemId = null
     prefetchedExternalMetaIds.clear()
-    externalMetaPrefetchInFlightIds.clear()
     focusEnrichJob?.cancel()
     pendingFocusEnrichItemId = null
 }
@@ -363,70 +386,69 @@ internal fun HomeViewModel.loadCatalogPipeline(
             }
             scheduleUpdateCatalogRows()
         }
-        catalogLoadSemaphore.withPermit {
-            if (generation != catalogLoadGeneration) return@withPermit
-            val supportsSkip = catalog.supportsExtra("skip")
-            val skipStep = catalog.skipStep()
-            Log.d(
-                HomeViewModel.TAG,
-                "Loading home catalog addonId=${addon.id} addonName=${addon.name} type=${catalog.apiType} catalogId=${catalog.id} catalogName=${catalog.name} supportsSkip=$supportsSkip skipStep=$skipStep"
-            )
-            catalogRepository.getCatalog(
-                addonBaseUrl = addon.baseUrl,
-                addonId = addon.id,
-                addonName = addon.displayName,
-                catalogId = catalog.id,
-                catalogName = catalog.name,
-                type = catalog.apiType,
-                skip = 0,
-                skipStep = skipStep,
-                extraArgs = catalog.requiredExtraDefaults(),
-                supportsSkip = supportsSkip,
-                packGate = false // Spec 117 P5b: Home applies the packs when it draws
-            ).collect { result ->
-                if (generation != catalogLoadGeneration) return@collect
-                when (result) {
-                    is NetworkResult.Success -> {
-                        val key = catalogKey(
-                            addonId = addon.id,
-                            type = catalog.apiType,
-                            catalogId = catalog.id
-                        )
-                        // The load captured its Addon (lazy loads long before they run): take a
-                        // rename made since then from the current list (C4-R2).
-                        replaceCatalogRow(key, result.data.withAddonNameFrom(addonDisplayNames(addonsCache)))
-                        // Remove placeholder descriptor now that real data is available
-                        synchronized(catalogStateLock) {
-                            placeholderDescriptors.removeAll { it.catalogKey == key }
-                        }
-                        settleOnce()
-                        Log.d(
-                            HomeViewModel.TAG,
-                            "Home catalog loaded addonId=${addon.id} type=${catalog.apiType} catalogId=${catalog.id} items=${result.data.items.size} pending=${pendingCatalogLoads.count}"
-                        )
-                        publishArrival()
+        if (generation != catalogLoadGeneration) return@launch
+        val supportsSkip = catalog.supportsExtra("skip")
+        val skipStep = catalog.skipStep()
+        Log.d(
+            HomeViewModel.TAG,
+            "Loading home catalog addonId=${addon.id} addonName=${addon.name} type=${catalog.apiType} catalogId=${catalog.id} catalogName=${catalog.name} supportsSkip=$supportsSkip skipStep=$skipStep"
+        )
+        catalogRepository.getCatalog(
+            addonBaseUrl = addon.baseUrl,
+            addonId = addon.id,
+            addonName = addon.displayName,
+            catalogId = catalog.id,
+            catalogName = catalog.name,
+            type = catalog.apiType,
+            skip = 0,
+            skipStep = skipStep,
+            extraArgs = catalog.requiredExtraDefaults(),
+            supportsSkip = supportsSkip,
+            packGate = false, // Spec 117 P5b: Home applies the packs when it draws
+            networkLimit = catalogLoadSemaphore
+        ).collect { result ->
+            if (generation != catalogLoadGeneration) return@collect
+            when (result) {
+                is NetworkResult.Success -> {
+                    val key = catalogKey(
+                        addonId = addon.id,
+                        type = catalog.apiType,
+                        catalogId = catalog.id
+                    )
+                    // The load captured its Addon (lazy loads long before they run): take a
+                    // rename made since then from the current list (C4-R2).
+                    replaceCatalogRow(key, result.data.withAddonNameFrom(addonDisplayNames(addonsCache)))
+                    // Remove placeholder descriptor now that real data is available
+                    synchronized(catalogStateLock) {
+                        placeholderDescriptors.removeAll { it.catalogKey == key }
                     }
-                    is NetworkResult.Error -> {
-                        val errorKey = catalogKey(
-                            addonId = addon.id,
-                            type = catalog.apiType,
-                            catalogId = catalog.id
-                        )
-                        // Remove placeholder on error so it doesn't show forever
-                        synchronized(catalogStateLock) {
-                            placeholderDescriptors.removeAll { it.catalogKey == errorKey }
-                        }
-                        settleOnce()
-                        Log.w(
-                            HomeViewModel.TAG,
-                            "Home catalog failed addonId=${addon.id} type=${catalog.apiType} catalogId=${catalog.id} code=${result.code} message=${result.message}"
-                        )
-                        // Same as success: the failed row's placeholder goes now.
-                        publishArrival()
+                    settleOnce()
+                    Log.d(
+                        HomeViewModel.TAG,
+                        "Home catalog loaded addonId=${addon.id} type=${catalog.apiType} catalogId=${catalog.id} items=${result.data.items.size} pending=${pendingCatalogLoads.count}"
+                    )
+                    publishArrival()
+                }
+                is NetworkResult.Error -> {
+                    val errorKey = catalogKey(
+                        addonId = addon.id,
+                        type = catalog.apiType,
+                        catalogId = catalog.id
+                    )
+                    // Remove placeholder on error so it doesn't show forever
+                    synchronized(catalogStateLock) {
+                        placeholderDescriptors.removeAll { it.catalogKey == errorKey }
                     }
-                    NetworkResult.Loading -> {
-                        /* Handled by individual row */
-                    }
+                    settleOnce()
+                    Log.w(
+                        HomeViewModel.TAG,
+                        "Home catalog failed addonId=${addon.id} type=${catalog.apiType} catalogId=${catalog.id} code=${result.code} message=${result.message}"
+                    )
+                    // Same as success: the failed row's placeholder goes now.
+                    publishArrival()
+                }
+                NetworkResult.Loading -> {
+                    /* Handled by individual row */
                 }
             }
         }
@@ -436,35 +458,45 @@ internal fun HomeViewModel.loadCatalogPipeline(
 }
 
 /**
- * Spec 105 S5b1: MdbListHomeRows' rows into [HomeViewModel.catalogsMap] under their order keys (stale ones out). A
- * title already stored keeps its stored (possibly enriched) copy, as a catalog's next page keeps loaded titles. The order
- * is rebuilt when the keys change. Main-only, like the order's other writers.
+ * Spec 105 S5b1 (MDBList), Spec 166 W3e (WeTrakr): one tracker's list rows ([trackerAddonId] = their addon id) into
+ * [HomeViewModel.catalogsMap] under their order keys (that tracker's stale ones out). A title already stored keeps its
+ * stored (possibly enriched) copy, as a catalog's next page keeps loaded titles. The order is rebuilt when the
+ * tracker's [keys] change. Main-only, like the order's other writers.
  */
-internal fun HomeViewModel.applyMdbListRowsPipeline(state: MdbListHomeRowsState) {
+internal fun HomeViewModel.applyTrackerListRowsPipeline(trackerAddonId: String, keys: List<String>, rows: Map<String, CatalogRow>) {
+    val ownKey: (String) -> Boolean = when (trackerAddonId) {
+        MDBLIST_HOME_ADDON_ID -> HomeCatalogOrdering::isMdbListKey
+        WETRAKR_HOME_ADDON_ID -> HomeCatalogOrdering::isWeTrakrListKey
+        else -> error("Not a tracker's Home rows: $trackerAddonId")
+    }
     synchronized(catalogStateLock) {
         catalogsMap.keys
-            .filter { HomeCatalogOrdering.isMdbListKey(it) && it !in state.rows }
+            .filter { ownKey(it) && it !in rows }
             .forEach { removeCatalogRow(it) }
         // A row equal to the one last applied (its titles the same list) is skipped: no remerge of up to 5,000 titles.
-        mdbListAppliedRows.keys.retainAll(state.rows.keys)
-        state.rows.forEach { (key, row) ->
-            if (mdbListAppliedRows[key] == row) return@forEach
-            mdbListAppliedRows[key] = row
+        trackerListAppliedRows.keys.removeAll { ownKey(it) && it !in rows }
+        rows.forEach { (key, row) ->
+            if (trackerListAppliedRows[key] == row) return@forEach
+            trackerListAppliedRows[key] = row
             val stored = catalogsMap[key]?.items?.associateBy { it.apiType to it.id }.orEmpty()
             replaceCatalogRow(key, row.copy(items = row.items.map { stored[it.apiType to it.id] ?: it }))
         }
     }
-    if (state.keys != mdbListKeys) {
-        mdbListKeys = state.keys
+    if (keys != trackerListKeys[trackerAddonId].orEmpty()) {
+        trackerListKeys = trackerListKeys + (trackerAddonId to keys)
         rebuildCatalogOrder(addonsCache)
     }
     scheduleUpdateCatalogRows()
 }
 
 internal fun HomeViewModel.loadMoreCatalogItemsPipeline(catalogId: String, addonId: String, type: String) {
-    // MDBList rows page through their own reader (cursor pages), stored under their order key.
+    // Tracker list rows page through their own reader, stored under their order key.
     if (addonId == MDBLIST_HOME_ADDON_ID && readCatalogRow(catalogId)?.isMdbListHomeRow() == true) {
         mdbListHomeRows.loadMore(catalogId)
+        return
+    }
+    if (addonId == WETRAKR_HOME_ADDON_ID && readCatalogRow(catalogId)?.isWeTrakrHomeRow() == true) {
+        weTrakrHomeRows.loadMore(catalogId)
         return
     }
     val key = catalogKey(addonId = addonId, type = type, catalogId = catalogId)
@@ -520,9 +552,17 @@ internal fun HomeViewModel.loadMoreCatalogItemsPipeline(catalogId: String, addon
 internal suspend fun HomeViewModel.updateCatalogRowsPipeline() {
     // Read on every draw (117/P5b): a settings edit applies at the next draw. Read before the snapshot,
     // so the rows drawn are never older than this suspension.
-    val drawFilter = HomeDrawFilter.of(activeContentFilter.current(), titleTagLookup)
+    val activeFilter = activeContentFilter.current()
+    val drawFilter = HomeDrawFilter.of(activeFilter, titleTagLookup)
+    val titlesLimited = titlesLimited(activeRatingCap.current(), activeFilter)
     homeDrawFilter = drawFilter
     val (orderedKeys, catalogSnapshot) = snapshotCatalogState()
+    // Spec 206: taken with the rows (both on Main), so a catalog answering during this pass keeps its
+    // placeholder until the next one instead of missing from both.
+    val generation = catalogLoadGeneration
+    val (placeholdersByKey, laterCatalogKeys) = synchronized(catalogStateLock) {
+        placeholderDescriptors.associateBy { it.catalogKey } to (pendingLazyCatalogs.keys + lazyLoadRequestedKeys)
+    }
     val collectionsSnapshot = collectionsCache.associateBy { "collection_${it.id}" }
     // Spec 145: published with the rows built from this snapshot.
     val collectionsLoaded = collectionsLoadedOnce
@@ -544,17 +584,13 @@ internal suspend fun HomeViewModel.updateCatalogRowsPipeline() {
         keyedRows.map { it.first } to drawCatalogRows(releasedRows, drawFilter)
     }
     val (displayRows, baseHeroItems, heldRowKeys) = drawn
-    val strTypeMovie = appContext.getString(R.string.type_movie)
-    val strTypeSeries = appContext.getString(R.string.type_series)
+    val strTypeMovie = appContext.appLanguageContext().getString(R.string.type_movie)
+    val strTypeSeries = appContext.appLanguageContext().getString(R.string.type_series)
 
     val computedHomeRows = withContext(Dispatchers.Default) {
         buildList {
-            // By order key: an MDBList row's (Spec 105 S5b1) is not its legacyKey; drawn rows keep the keyed rows' order.
+            // By order key: a tracker list row's (Spec 105 S5b1) is not its legacyKey; drawn rows keep the keyed rows' order.
             val displayRowsByKey = drawnKeys.zip(displayRows).toMap()
-            // Build a lookup of placeholder descriptors by key for lazy catalogs
-            val placeholdersByKey = synchronized(catalogStateLock) {
-                placeholderDescriptors.associateBy { it.catalogKey }
-            }
             val addedCollectionIds = mutableSetOf<String>()
             collectionsCache.forEach { collection ->
                 val key = "collection_${collection.id}"
@@ -583,9 +619,12 @@ internal suspend fun HomeViewModel.updateCatalogRowsPipeline() {
         }
     }
 
+    val settled = firstCatalogsSettled(computedHomeRows, laterCatalogKeys)
+
     // Clear any stale error when content is now available (e.g., hero
-    // catalogs loaded after the initial startup race set an error).
-    val hasContent = computedHomeRows.isNotEmpty() || baseHeroItems.isNotEmpty() || displayRows.isNotEmpty()
+    // catalogs loaded after the initial startup race set an error). A loaded row left with no title
+    // is no content: rows kept after the last addon went must not clear "no addons" (Spec 206).
+    val hasContent = computedHomeRows.isNotEmpty() || baseHeroItems.isNotEmpty()
 
     _uiState.update { state ->
         state.copy(
@@ -593,7 +632,11 @@ internal suspend fun HomeViewModel.updateCatalogRowsPipeline() {
             heroItems = if (state.heroItems == baseHeroItems) state.heroItems else baseHeroItems,
             homeRows = if (state.homeRows == computedHomeRows) state.homeRows else computedHomeRows,
             collectionsLoaded = state.collectionsLoaded || collectionsLoaded,
-            isLoading = false,
+            // A load that started during this pass has not settled.
+            firstCatalogsSettled = if (generation == catalogLoadGeneration) settled else state.firstCatalogsSettled,
+            titlesLimited = titlesLimited,
+            // Rows drawn before the first addon load do not end the loading state; that load does.
+            isLoading = state.isLoading && activeCatalogLoadSignature == null,
             error = if (hasContent) null else state.error
         )
     }
@@ -668,7 +711,10 @@ internal fun HomeViewModel.reconcilePosterStatusObserversPipeline(rows: List<Cat
     val allSeriesItemsByKey = linkedMapOf<String, String>()
     rows.asSequence()
         .flatMap { row -> row.items.asSequence() }
-        .filter { it.apiType.equals("series", ignoreCase = true) || it.apiType.equals("tv", ignoreCase = true) }
+        .filter {
+            it.apiType.equals("series", ignoreCase = true) || it.apiType.equals("tv", ignoreCase = true) ||
+                it.apiType.equals("anime", ignoreCase = true)
+        }
         .forEach { item ->
             val key = homeItemStatusKey(item.id, item.apiType)
             if (key !in allSeriesItemsByKey) {
@@ -685,12 +731,15 @@ internal fun HomeViewModel.reconcilePosterStatusObserversPipeline(rows: List<Cat
             movieWatchedBatchJob = viewModelScope.launch {
                 watchProgressRepository.observeWatchedMovieIds()
                     .collectLatest { watchedIds ->
-                        _uiState.update { state ->
-                            val movieStatus = buildMap {
+                        // Built off Main: a Home of many rows holds hundreds of posters.
+                        val movieStatus = withContext(Dispatchers.Default) {
+                            buildMap {
                                 allMovieItemsByKey.forEach { (statusKey, contentId) ->
                                     put(statusKey, contentId in watchedIds)
                                 }
                             }
+                        }
+                        _uiState.update { state ->
                             // Merge with existing status to preserve series entries.
                             val merged = state.movieWatchedStatus
                                 .filterKeys { it !in desiredMovieKeys } + movieStatus
@@ -707,7 +756,14 @@ internal fun HomeViewModel.reconcilePosterStatusObserversPipeline(rows: List<Cat
 
     // Update series watched status from CW pipeline's fully-watched resolution.
     // This piggybacks on the meta lookups CW already performs — no extra network calls.
-    if (allSeriesItemsByKey.isNotEmpty()) {
+    // Restarted only when its keys change (or it ended), not on every reconcile (Spec 162 S12, A8 Y4-19).
+    val desiredSeriesKeys = allSeriesItemsByKey.keys
+    if (desiredSeriesKeys.isEmpty()) {
+        lastSeriesWatchedItemKeys = emptySet()
+        seriesWatchedObserverJob?.cancel()
+        seriesWatchedObserverJob = null
+    } else if (desiredSeriesKeys != lastSeriesWatchedItemKeys || seriesWatchedObserverJob?.isActive != true) {
+        lastSeriesWatchedItemKeys = desiredSeriesKeys
         seriesWatchedObserverJob?.cancel()
         seriesWatchedObserverJob = viewModelScope.launch {
             combine(
@@ -716,34 +772,36 @@ internal fun HomeViewModel.reconcilePosterStatusObserversPipeline(rows: List<Cat
             ) { fullyWatched, watchedItems ->
                 fullyWatched to watchedItems
             }.collectLatest { (fullyWatched, watchedItems) ->
-                val effectiveFullyWatched = reconcileFullyWatchedFromLocalItems(
-                    fullyWatched = fullyWatched,
-                    watchedItems = watchedItems,
-                    seriesContentIds = allSeriesItemsByKey.values
-                )
-                val seriesStatus = buildMap {
-                    allSeriesItemsByKey.forEach { (statusKey, contentId) ->
-                        put(statusKey, contentId in effectiveFullyWatched)
+                val profileId = profileManager.activeProfileId.value
+                val seriesStatus = withContext(Dispatchers.Default) {
+                    val effectiveFullyWatched = reconcileFullyWatchedFromLocalItems(
+                        fullyWatched = fullyWatched,
+                        watchedItems = watchedItems,
+                        seriesContentIds = allSeriesItemsByKey.values,
+                        profileId = profileId
+                    )
+                    buildMap {
+                        allSeriesItemsByKey.forEach { (statusKey, contentId) ->
+                            put(statusKey, contentId in effectiveFullyWatched)
+                        }
                     }
                 }
                 _uiState.update { state ->
                     val merged = state.movieWatchedStatus
-                        .filterKeys { it !in allSeriesItemsByKey.keys } + seriesStatus
+                        .filterKeys { it !in desiredSeriesKeys } + seriesStatus
                     if (state.movieWatchedStatus == merged) state
                     else state.copy(movieWatchedStatus = merged)
                 }
             }
         }
-    } else {
-        seriesWatchedObserverJob?.cancel()
-        seriesWatchedObserverJob = null
     }
 }
 
 private fun HomeViewModel.reconcileFullyWatchedFromLocalItems(
     fullyWatched: Set<String>,
     watchedItems: List<WatchedItem>,
-    seriesContentIds: Iterable<String>
+    seriesContentIds: Iterable<String>,
+    profileId: Int
 ): Set<String> {
     val watchedEpisodesByContentId = watchedItems
         .filter { it.season != null && it.episode != null }
@@ -764,15 +822,24 @@ private fun HomeViewModel.reconcileFullyWatchedFromLocalItems(
     }
     if (cacheResolvedIds.isEmpty()) return fullyWatched
     val mergedHolderIds = (fullyWatched - cacheResolvedIds) + cacheResolvedFullyWatched
+    // Runs off Main: a profile switch meanwhile cleared the cache and the holder, so this pass's
+    // old-profile ids must not be written into the new profile (Spec 48 P2).
+    if (profileManager.activeProfileId.value != profileId) return mergedHolderIds
     if (mergedHolderIds != fullyWatchedSeriesIds.fullyWatchedSeriesIds.value) {
         // Re-applied to the holder's current IDs under its lock (L4-78): `fullyWatched` may be stale.
-        fullyWatchedSeriesIds.transformWithValidation(validatedIds = cacheResolvedIds) { current ->
+        fullyWatchedSeriesIds.transformWithValidation(
+            validatedIds = cacheResolvedIds,
+            // Only a show that became fully watched here gets a new check-again time: another one's can be
+            // its next release.
+            keepDeadlineIds = cacheResolvedIds - (cacheResolvedFullyWatched - fullyWatched)
+        ) { current ->
             (current - cacheResolvedIds) + cacheResolvedFullyWatched
         }
     }
     return mergedHolderIds
 }
 
+private const val EMPTY_ADDON_LIST_WAIT_MS = 300L
 private const val CATALOG_SWEEP_CONCURRENCY = 2
 private const val CATALOG_SWEEP_YIELD_POLL_MS = 150L
 
@@ -782,9 +849,9 @@ private const val CATALOG_SWEEP_YIELD_POLL_MS = 150L
 // rows fill in on their own without the user scrolling to them. It yields to
 // eager and on-demand (scrolled-to) loads: it only dispatches while no non-sweep
 // catalogue load is pending and while fewer than CATALOG_SWEEP_CONCURRENCY sweep
-// loads are already in flight, leaving at least three of the shared five
-// catalogLoadSemaphore permits free so a scrolled-to row never queues behind
-// background work. Aborts if the catalogue generation changes (refresh / layout
+// loads are already in flight. That bounds only the sweep's own share of catalogLoadSemaphore
+// (network calls; a stored row needs no permit): eager rows drawn from disk count as settled, so
+// their refreshes may still hold every permit when a scrolled-to row with no stored copy asks. Aborts if the catalogue generation changes (refresh / layout
 // switch).
 internal fun HomeViewModel.startReservedHeadroomSweep(generation: Long) {
     catalogSweepJob?.cancel()

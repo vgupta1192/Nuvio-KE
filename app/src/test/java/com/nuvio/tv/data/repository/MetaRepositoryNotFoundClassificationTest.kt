@@ -138,6 +138,68 @@ class MetaRepositoryNotFoundClassificationTest {
         coVerify(exactly = 2) { api.getMeta(any()) }
     }
 
+    // Spec 217 L15-06: Details' all-addons lookup after its card's own addon failed.
+
+    @Test
+    fun `an addon that just failed is not asked again, and its failure still counts`() = runTest {
+        val api = mockk<AddonApi>()
+        coEvery { api.getMeta(match { "first" in it }) } throws IOException("timeout")
+        coEvery { api.getMeta(match { "second" in it }) } returns Response.error(404, errorBody())
+        val repository = newRepository(
+            api,
+            addon(metaTypes = listOf("series"), id = "first", baseUrl = "https://first.example"),
+            addon(metaTypes = listOf("series"), id = "second", baseUrl = "https://second.example")
+        )
+
+        repository.getMeta("https://first.example/", "tv", contentId).last()
+        val result = repository.getMetaFromAllAddons("tv", contentId, alreadyAskedBaseUrl = "https://first.example/").last()
+
+        coVerify(exactly = 1) { api.getMeta(match { "first" in it }) }
+        coVerify(exactly = 1) { api.getMeta(match { "second" in it }) }
+        // The first addon failed rather than missed: retryable, so not remembered as not-found.
+        assertNull((result as NetworkResult.Error).code)
+        repository.getMetaFromAllAddons("tv", contentId).last()
+        coVerify(exactly = 2) { api.getMeta(match { "first" in it }) }
+    }
+
+    @Test
+    fun `an addon that just answered missing is not asked again and the miss is final`() = runTest {
+        val api = apiAnswering(404)
+        val repository = newRepository(api, addon(metaTypes = listOf("series")))
+
+        repository.getMeta("https://addon.example", "tv", contentId).last()
+        val result = repository.getMetaFromAllAddons("tv", contentId, alreadyAskedBaseUrl = "https://addon.example").last()
+
+        assertEquals(NetworkResult.META_NOT_FOUND_CODE, (result as NetworkResult.Error).code)
+        coVerify(exactly = 1) { api.getMeta(any()) }
+    }
+
+    @Test
+    fun `reaching the source addon after another addon failed stays retryable`() = runTest {
+        val source = addon(metaTypes = listOf("series"), id = "second", baseUrl = "https://second.example")
+        val first = addon(metaTypes = listOf("series"), id = "first", baseUrl = "https://first.example")
+        suspend fun codeWhenFirst(answer: () -> Response<MetaResponseDto>): Int? {
+            val api = mockk<AddonApi> { coEvery { getMeta(match { "first" in it }) } coAnswers { answer() } }
+            val result = newRepository(api, first, source).getMetaFromAllAddons("tv", contentId, source.baseUrl).last()
+            return (result as NetworkResult.Error).code
+        }
+        assertNull(codeWhenFirst { throw IOException("timeout") })
+        assertEquals(NetworkResult.SOURCE_SUFFICIENT_CODE, codeWhenFirst { Response.error(404, errorBody()) })
+    }
+
+    @Test
+    fun `a not-found from an addon that only declares the type is remembered`() = runTest {
+        val api = apiAnswering(404)
+        val repository = newRepository(api, addon(metaTypes = listOf("series")).copy(idPrefixes = listOf("kitsu"), rawTypes = listOf("series")))
+
+        repeat(2) {
+            val result = repository.getMetaFromAllAddons("series", contentId).last()
+            assertEquals(NetworkResult.META_NOT_FOUND_CODE, (result as NetworkResult.Error).code)
+        }
+
+        coVerify(exactly = 1) { api.getMeta(any()) }
+    }
+
     private fun errorBody(): ResponseBody = "".toResponseBody()
 
     private fun apiAnswering(code: Int): AddonApi = mockk<AddonApi>().also { api ->

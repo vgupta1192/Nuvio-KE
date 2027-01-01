@@ -11,6 +11,8 @@ import kotlinx.serialization.json.Json
  * - `textOnlyWords`: text only (`tagNameToo = false`);
  * - `tagOnlyWords`: inside keyword names only (`textToo = false`);
  * - `wholeTagWords`: only a keyword whose whole name is the word.
+ * Keywords: `keywords` hit by id; `animationKeywords` (Spec 167 B) hit by id only on a title TMDB tags as
+ * Animation (16). Both names show on the pack's page.
  */
 object BuiltInPacks {
     const val ASSET_NAME = "content_filter_packs.json"
@@ -36,6 +38,7 @@ internal data class PackEntry(
     @SerialName("adult") val adult: Boolean = false,
     @SerialName("japaneseAnimation") val japaneseAnimation: Boolean = false,
     @SerialName("keywords") val keywords: List<PackKeyword> = emptyList(),
+    @SerialName("animationKeywords") val animationKeywords: List<PackKeyword> = emptyList(),
     @SerialName("words") val words: List<String> = emptyList(),
     @SerialName("textOnlyWords") val textOnlyWords: List<String> = emptyList(),
     @SerialName("tagOnlyWords") val tagOnlyWords: List<String> = emptyList(),
@@ -56,7 +59,9 @@ internal data class PackEntry(
         genreIds = genreIds.toSet(),
         genreNames = genreNames.toSet(),
         keywordIds = keywords.mapTo(LinkedHashSet()) { it.id },
-        keywordNames = keywords.map { it.name },
+        animationKeywordIds = animationKeywords.mapTo(LinkedHashSet()) { it.id },
+        keywordNames = (keywords + animationKeywords).map { it.name },
+        keywordNamesById = (keywords + animationKeywords).associate { it.id to it.name },
         adult = adult,
         japaneseAnimation = japaneseAnimation,
         allowTitles = allowTitles.mapTo(HashSet()) { "${it.kind}:${it.tmdbId}" },

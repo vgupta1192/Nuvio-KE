@@ -112,6 +112,24 @@ class LayoutPreferenceCatalogOwnerTest {
     }
 
     @Test
+    fun `a cloud pull keeps the rows of an addon it does not name, but no hidden key in the old format`() = runTest {
+        layout.setHomeCatalogOrderKeys(listOf("off_movie_x", "addon_movie_a"))
+        layout.setDisabledHomeCatalogKeys(listOf("off_movie_x", "addon_movie_a", "https://addon.example_movie_a_Name"))
+        assertTrue(layout.setCustomCatalogTitle("off_movie_x", "Mine", originalName = "X"))
+        assertTrue(layout.setCustomCatalogTitle("addon_movie_a", "Old", originalName = "A"))
+
+        // The other TV has that addon disabled, shows a again and took its title back.
+        layout.applyCatalogSettingsFromRemote(
+            SyncHomeCatalogPayload(items = listOf(SyncCatalogItem("addon", "movie", "a", order = 0))),
+            profileId = 2
+        )
+
+        assertEquals(listOf("off_movie_x", "addon_movie_a"), layout.homeCatalogOrderKeys.first())
+        assertEquals(listOf("off_movie_x"), layout.disabledHomeCatalogKeys.first())
+        assertEquals(mapOf("off_movie_x" to "Mine"), layout.customCatalogTitles.first())
+    }
+
+    @Test
     fun `own-addons profile writes are visible to its reads`() = runTest {
         layout.setHomeCatalogOrderKeys(listOf("child.reordered"))
 

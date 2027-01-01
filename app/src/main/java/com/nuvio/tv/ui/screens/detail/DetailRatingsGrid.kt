@@ -55,6 +55,7 @@ import com.nuvio.tv.ui.components.NuvioScrollDefaults
 import com.nuvio.tv.ui.components.marquee.formatRatingScore
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.util.rememberFocusRestorerTarget
 
 private const val VISIBLE_SEASON_ROWS = 3
 private const val NO_RATING = "\u2014"
@@ -123,14 +124,15 @@ internal fun DetailRatingsGrid(
     val seasonScrollSpec = remember(density, ringRoom) {
         NuvioScrollDefaults.minimalScrollSpec(marginPx = with(density) { ringRoom.roundToPx() })
     }
+    // W5.1: the first season row is lazy; only resolve it while composed.
+    val restorerTarget = rememberFocusRestorerTarget {
+        if (seasonListState.layoutInfo.visibleItemsInfo.any { it.index == 0 }) firstCellRequester else FocusRequester.Default
+    }
     // Taller than the section box by the ring room; it draws into the band's bottom inset.
     Box(
         modifier = Modifier
             .wrapContentHeight(align = Alignment.Top, unbounded = true)
-            .focusRestorer(
-                // W5.1: the first season row is lazy; only resolve it while composed.
-                if (seasonListState.layoutInfo.visibleItemsInfo.any { it.index == 0 }) firstCellRequester else FocusRequester.Default
-            )
+            .focusRestorer(restorerTarget)
             .focusGroup()
             .horizontalScroll(rememberScrollState())
     ) {

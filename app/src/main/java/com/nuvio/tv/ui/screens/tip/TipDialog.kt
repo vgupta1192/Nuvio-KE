@@ -75,8 +75,8 @@ class TipViewModel @Inject constructor(repository: TipLinkRepository) : ViewMode
 }
 
 /**
- * One entry point's QR card: the tip card (T3: Welcome, What's new, About), or About's subreddit
- * card (Spec 124). [open] captures the link, so a refresh landing while the card is up neither swaps
+ * One entry point's QR card: the tip card (T3: Welcome, What's new, About), or About's Community
+ * card (Spec 124, Discussions since Spec 157). [open] captures the link, so a refresh landing while the card is up neither swaps
  * its QR nor closes it; closing puts focus back on [focus], the entry's button or row (D6), else (a
  * paused tip link removed the entry meanwhile) on the caller's fallback. Show it with [TipEntryDialog].
  */
@@ -121,7 +121,7 @@ internal fun TipButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
 /**
  * The card of [state] while open, in its own window above the caller's; then focus back on the
  * entry, or on [fallback] (the caller's first button or row) when the entry is gone. [card] draws
- * it: the tip card, or another QR card with the same open / close / refocus (Spec 124's subreddit).
+ * it: the tip card, or another QR card with the same open / close / refocus (Spec 124's Community card).
  */
 @Composable
 internal fun TipEntryDialog(
@@ -280,10 +280,18 @@ internal fun BoxScope.TipQrCard(gap: Dp, content: @Composable ColumnScope.() -> 
 
 /**
  * The card's eyebrow, its line, the QR of [link] ([qrMargin] above and below its tile) and the link
- * written out (without `https://`).
+ * written out as [linkText] (default: [link] without `https://`), centred, one line per `\n` in it
+ * (Spec 157 D2: a link wider than the card is passed pre-broken; the tip's stays one line).
  */
 @Composable
-internal fun TipQrCardTop(eyebrow: String, line: String, link: String, qrDescription: String, qrMargin: Dp = 0.dp) {
+internal fun TipQrCardTop(
+    eyebrow: String,
+    line: String,
+    link: String,
+    qrDescription: String,
+    qrMargin: Dp = 0.dp,
+    linkText: String = link.removePrefix("https://")
+) {
     PanelEyebrowText(text = eyebrow)
     Text(
         text = line,
@@ -293,10 +301,11 @@ internal fun TipQrCardTop(eyebrow: String, line: String, link: String, qrDescrip
     )
     TipQrTile(link, qrDescription, Modifier.padding(vertical = qrMargin))
     Text(
-        text = link.removePrefix("https://"),
+        text = linkText,
         style = NuvioTheme.textStyles.welcomeRowLabel,
         color = NuvioPrimitives.white,
-        maxLines = 1,
+        textAlign = TextAlign.Center,
+        maxLines = linkText.count { it == '\n' } + 1,
         overflow = TextOverflow.Ellipsis
     )
 }

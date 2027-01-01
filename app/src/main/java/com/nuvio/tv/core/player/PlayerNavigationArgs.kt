@@ -7,6 +7,7 @@ import com.nuvio.tv.domain.model.Subtitle
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import org.json.JSONArray
 
 internal data class PlayerNavigationArgs(
@@ -127,7 +128,10 @@ private val subtitleListSerializer = ListSerializer(SubtitleDto.serializer())
  */
 internal fun encodeStreamSubtitlesArg(subtitles: List<Subtitle>): String =
     Json.encodeToString(subtitleListSerializer, subtitles.map {
-        SubtitleDto(id = it.id, url = it.url, lang = it.lang, movieReleaseName = it.releaseName, releaseGroup = it.releaseGroup)
+        SubtitleDto(
+            id = it.id, url = it.url, lang = it.lang, movieReleaseName = it.releaseName, releaseGroup = it.releaseGroup,
+            label = it.label?.let(::JsonPrimitive)
+        )
     })
 
 internal fun decodeStreamSubtitlesArg(json: String?, addonName: String?, addonLogo: String?): List<Subtitle> {

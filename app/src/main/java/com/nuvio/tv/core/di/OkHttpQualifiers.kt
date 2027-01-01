@@ -34,6 +34,15 @@ annotation class BackendAuth
 @Retention(AnnotationRetention.BINARY)
 annotation class Validated
 
+/**
+ * WeTrakr's API (Spec 166): [Validated] minus its disk cache (signed-in replies are per user), never following a
+ * redirect (the API answers JSON on its own host: a 3xx is a failure, not a write re-sent elsewhere or turned into a
+ * GET). Provided in `data/wetrakr/WeTrakrModule`.
+ */
+@Qualifier
+@Retention(AnnotationRetention.BINARY)
+annotation class WeTrakr
+
 /** Coil's callFactory client: short timeouts, own dispatcher, no OkHttp cache. */
 @Qualifier
 @Retention(AnnotationRetention.BINARY)

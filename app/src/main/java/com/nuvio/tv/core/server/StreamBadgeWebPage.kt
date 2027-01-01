@@ -3,6 +3,7 @@ package com.nuvio.tv.core.server
 import android.content.Context
 import com.nuvio.tv.R
 import com.nuvio.tv.core.streams.STREAM_BADGE_IMPORT_LIMIT
+import com.nuvio.tv.core.util.withAppLocale
 
 object StreamBadgeWebPage {
     fun html(rawContext: Context?): String {
@@ -38,7 +39,7 @@ object StreamBadgeWebPage {
         val previewCountTemplate = context?.getString(R.string.settings_fusion_badge_preview_count) ?: "%1\$d Fusion-style badges from this URL"
         return """
 <!DOCTYPE html>
-<html lang="en">
+<html ${context?.htmlLangDir() ?: HTML_LANG_DIR_EN}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
@@ -46,6 +47,7 @@ object StreamBadgeWebPage {
 <title>${appName.html()} - ${title.html()}</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
+${RTL_INPUT_CSS}
   * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body { font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #000; color: #fff; min-height: 100vh; line-height: 1.5; }
   .page { max-width: 600px; margin: 0 auto; padding: 0 1.5rem 6rem; }
@@ -94,7 +96,7 @@ object StreamBadgeWebPage {
   </div>
   <div class="field">
     <label for="badgeSource">${urlLabel.html()}</label>
-    <textarea id="badgeSource" spellcheck="false"></textarea>
+    <textarea id="badgeSource" dir="ltr" spellcheck="false"></textarea>
   </div>
   <div class="actions">
     <button class="btn" id="importBadges" type="button">${importAction.html()}</button>
@@ -188,7 +190,7 @@ function renderBadgeImports(){
     const status=activeState?labels.active:labels.inactive;
     const enabled=(importItem.filters||[]).filter(filter=>filter.isEnabled!==false).length;
     const activateButton=imports.length>1&&!activeState?'<button class="btn mini-btn" type="button" data-badge-active="'+index+'">'+labels.select+'</button>':'';
-    return '<div class="row"><div class="source">'+escapeHtml(importItem.sourceUrl)+'</div><div class="meta">'+fmt(labels.statusSummary,status,enabled,(importItem.groups||[]).length)+'</div><div class="row-actions">'+activateButton+'<button class="btn mini-btn" type="button" data-badge-preview="'+index+'">'+labels.preview+'</button><button class="btn mini-btn" type="button" data-badge-delete="'+index+'">'+labels.delete+'</button></div></div>';
+    return '<div class="row"><div class="source" dir="ltr">'+escapeHtml(importItem.sourceUrl)+'</div><div class="meta">'+fmt(labels.statusSummary,status,enabled,(importItem.groups||[]).length)+'</div><div class="row-actions">'+activateButton+'<button class="btn mini-btn" type="button" data-badge-preview="'+index+'">'+labels.preview+'</button><button class="btn mini-btn" type="button" data-badge-delete="'+index+'">'+labels.delete+'</button></div></div>';
   }).join('');
   document.querySelectorAll('[data-badge-active]').forEach(button=>button.addEventListener('click',()=>setActiveBadge(imports[Number(button.dataset.badgeActive)].sourceUrl)));
   document.querySelectorAll('[data-badge-delete]').forEach(button=>button.addEventListener('click',()=>deleteBadge(imports[Number(button.dataset.badgeDelete)].sourceUrl)));
@@ -208,7 +210,7 @@ function showBadgePreview(importItem){
     return '<span class="badge-chip" style="'+style+'"><img src="'+escapeHtml(filter.imageURL)+'" alt="'+escapeHtml(filter.name)+'"></span>';
   }).join('')+'</div></div>').join(''):'<div class="meta">'+labels.previewEmpty+'</div>';
   badgePreview.className='preview active';
-  badgePreview.innerHTML='<div class="preview-title">'+labels.previewTitle+'</div><div class="source">'+escapeHtml(importItem.sourceUrl)+'</div><div class="meta">'+fmt(labels.previewCount,badgeCount)+'</div>'+body;
+  badgePreview.innerHTML='<div class="preview-title">'+labels.previewTitle+'</div><div class="source" dir="ltr">'+escapeHtml(importItem.sourceUrl)+'</div><div class="meta">'+fmt(labels.previewCount,badgeCount)+'</div>'+body;
 }
 async function importBadges(){
   statusBox.textContent=labels.importing;

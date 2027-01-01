@@ -4,6 +4,7 @@ import android.util.Log
 import com.nuvio.tv.BuildConfig
 import com.nuvio.tv.core.auth.AuthManager
 import com.nuvio.tv.core.auth.withJwtRefreshRetry
+import com.nuvio.tv.core.logging.forLog
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.data.local.CollectionsDataStore
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
@@ -116,7 +117,7 @@ class HomeCatalogSettingsSyncService @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Push failed reason=$reason", e)
+            Log.e(TAG, "Push failed reason=$reason", e.forLog())
             Result.failure(e)
         }
     }.also { pushHealth.record(SyncDomain.HOME_CATALOG, profileId, it) }
@@ -182,7 +183,7 @@ class HomeCatalogSettingsSyncService @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to pull home catalog settings", e)
+            Log.e(TAG, "Failed to pull home catalog settings", e.forLog())
             Result.failure(e)
         }
     }

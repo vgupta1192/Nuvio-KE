@@ -1,8 +1,7 @@
 package com.nuvio.tv.core.server
 
 import android.content.Context
-import android.content.res.Configuration
-import com.nuvio.tv.LocaleCache
+import com.nuvio.tv.core.util.isRtl
 import fi.iki.elonen.NanoHTTPD
 import fi.iki.elonen.NanoHTTPD.IHTTPSession
 import fi.iki.elonen.NanoHTTPD.Response
@@ -10,7 +9,6 @@ import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.Locale
 import kotlinx.serialization.json.JsonObject
 
 // Response / lifecycle plumbing shared by the phone-page servers.
@@ -129,19 +127,6 @@ internal fun <S : NanoHTTPD> startOnFirstAvailablePort(
 }
 
 /**
- * This context re-localized to the app's chosen language (LocaleCache, hydrated
- * from the app_locale prefs at startup and updated on change), so the served web
- * pages match the TV UI; unchanged when the system language is in use.
- */
-internal fun Context.withAppLocale(): Context {
-    val tag = LocaleCache.localeTag.takeIf { it.isNotEmpty() && it != LocaleCache.UNSET }
-        ?: return this
-    val config = Configuration(resources.configuration)
-    config.setLocale(Locale.forLanguageTag(tag))
-    return createConfigurationContext(config)
-}
-
-/**
  * Text for a single-quoted JS string literal in the served pages (L10-42): escapes the
  * backslash, the quote and newlines. One home for AddonWebPage and StreamBadgeWebPage.
  */
@@ -149,3 +134,47 @@ internal fun String.jsEscaped(): String =
     replace("\\", "\\\\")
         .replace("'", "\\'")
         .replace("\n", "\\n")
+
+/**
+ * [id]'s quantity strings (unformatted, "%d issues") as a JS object keyed by CLDR plural category, for a
+ * page's `plural(forms, n)` (Intl.PluralRules in [jsLanguageTag]). Uses this context's language.
+ */
+internal fun Context.jsPluralForms(id: Int): String {
+    // Never null on a device (ICU falls back to its default rules); null under the unit tests' stub android.jar.
+    val rules: android.icu.text.PluralRules? = android.icu.text.PluralRules.forLocale(resources.configuration.locales[0])
+    return jsPluralForms(
+        category = { rules?.select(it.toDouble()) ?: "other" },
+        text = { resources.getQuantityString(id, it) }
+    )
+}
+
+/** The language tag a page's Intl.PluralRules uses, matching [jsPluralForms]' categories. */
+internal fun Context.jsLanguageTag(): String = resources.configuration.locales[0].toLanguageTag()
+
+/**
+ * A phone page's `<html>` attributes from its app-language context: `lang` and `dir`, so an Arabic page reads from
+ * the right like the TV (Spec 192 D13, sheet P1). Pages with technical fields also include [RTL_INPUT_CSS].
+ */
+internal fun Context.htmlLangDir(): String = resources.configuration.locales[0].let { htmlLangDir(it.toLanguageTag(), it.isRtl()) }
+
+internal fun htmlLangDir(tag: String, rtl: Boolean): String = """lang="$tag" dir="${if (rtl) "rtl" else "ltr"}""""
+
+/** [htmlLangDir] for a page built without a context (English). */
+internal val HTML_LANG_DIR_EN = htmlLangDir("en", rtl = false)
+
+/**
+ * Technical fields (URLs, keys, codes) carry `dir="ltr"` so they read as typed; in an RTL page their translated
+ * placeholder still reads from the right while the field is empty. A field whose placeholder is a fixed Latin sample
+ * ("https://", a host name) carries `data-ph="ltr"` and keeps it left to right.
+ */
+internal const val RTL_INPUT_CSS =
+    "[dir=rtl] input[dir=ltr]:not([data-ph=ltr]):placeholder-shown," +
+        "[dir=rtl] textarea[dir=ltr]:not([data-ph=ltr]):placeholder-shown{direction:rtl}"
+
+/**
+ * Each category's text from the first count 0-199 its rules place there; a category only larger or
+ * fractional counts reach is left out; the page's plural() then uses "other", else the first form listed.
+ */
+internal fun jsPluralForms(category: (Int) -> String, text: (Int) -> String): String =
+    (0 until 200).distinctBy(category)
+        .joinToString(",", "{", "}") { count -> "${category(count)}:'${text(count).jsEscaped()}'" }

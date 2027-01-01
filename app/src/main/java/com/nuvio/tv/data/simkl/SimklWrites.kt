@@ -21,7 +21,6 @@ import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.round
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -38,19 +37,18 @@ import kotlinx.serialization.json.putJsonArray
  * send nothing (the next event carries the position), so the policy stays [NONE][com.nuvio.tv.core.tracking
  * .TrackingSeekScrobblePolicy.NONE], and a pause saves a playback, so leaving while paused needs no stop. `stop` at 80 %
  * or more marks the title watched, below saves a playback; `409` on stop = already watched within the hour (success).
- * Failures are not retried: the next event covers them. While the active profile's daily allowance is spent, start and
- * pause are dropped and a watching stop becomes a pending mark ([SimklPendingMarks]), sent after the reset. A watching
+ * Failures are not retried: the next event covers them. While the profile's daily allowance is spent, start and
+ * pause are dropped and a watching stop becomes a pending mark ([SimklPendingMarks]), sent after the reset; so it does
+ * when it meets Simkl's write lock, as nothing follows it (waiting would hold every tracker's next play). A watching
  * stop is a history write too, so it goes through [SimklHistoryWriter]'s order (a kept unmark never undoes it).
  */
 class SimklScrobbler(
     private val session: SimklSession,
-    private val writer: SimklHistoryWriter,
-    private val activeProfileId: StateFlow<Int>
+    private val writer: SimklHistoryWriter
 ) : TrackingScrobbler {
     override val providerId = TrackingProviderId.SIMKL
 
-    override suspend fun scrobble(action: TrackingScrobbleAction, event: TrackingScrobbleEvent) {
-        val profileId = activeProfileId.value
+    override suspend fun scrobble(profileId: Int, action: TrackingScrobbleAction, event: TrackingScrobbleEvent) {
         val request = SimklRequest(SimklHttpMethod.POST, "/scrobble/${action.wireValue}", jsonBody = simklScrobbleBody(event))
         val send: suspend () -> Unit = {
             try {
@@ -79,8 +77,8 @@ class SimklScrobbler(
 /**
  * Simkl's watched marks (Spec 106 S2b): one `/sync/history` (or `/sync/history/remove`) call per router write; the two
  * share Simkl's 20 s per-user write lock, so a `400 rate_limit` waits that out and tries once more. While the profile's
- * allowance is spent the write is kept as pending marks and sent after the reset ([SimklPendingMarks]); it then counts
- * as done. Titles Simkl cannot match come back in `not_found`.
+ * allowance is spent, or the lock is met again, the write is kept as pending marks and sent by a later sync
+ * ([SimklPendingMarks]); it then counts as done. Titles Simkl cannot match come back in `not_found`.
  *
  * Writes run one at a time ([lock]): live ones, replayed ones and watching stops, so a replayed mark never overtakes
  * the user's later live word on the same title. A live write drops the kept marks of the opposite op on its keys
@@ -109,8 +107,9 @@ class SimklHistoryWriter(
 
     override suspend fun addToHistory(profileId: Int, items: Collection<TrackingHistoryItem>): TrackingMutationResult {
         if (items.isEmpty()) return TrackingMutationResult(0)
-        return liveWrite(profileId, items.map { it.media }, SimklPendingOp.ADD, pend = { pendAdds(profileId, items) }) {
-            write(profileId, SimklPendingOp.ADD, items)
+        val pend = suspend { pendAdds(profileId, items) }
+        return liveWrite(profileId, items.map { it.media }, SimklPendingOp.ADD, pend) {
+            write(profileId, SimklPendingOp.ADD, items, onLocked = pend)
         }
     }
 
@@ -130,8 +129,9 @@ class SimklHistoryWriter(
             lock.withLock { pending.supersede(profileId, items, onlyOp = SimklPendingOp.ADD) }
             return TrackingMutationResult(items.size)
         }
-        return liveWrite(profileId, items, SimklPendingOp.REMOVE, pend = { pending.remove(profileId, sendable.map { it.first }) }) {
-            write(profileId, SimklPendingOp.REMOVE, sendable.map { TrackingHistoryItem(checkNotNull(it.second)) })
+        val pend = suspend { pending.remove(profileId, sendable.map { it.first }) }
+        return liveWrite(profileId, items, SimklPendingOp.REMOVE, pend) {
+            write(profileId, SimklPendingOp.REMOVE, sendable.map { TrackingHistoryItem(checkNotNull(it.second)) }, onLocked = pend)
         }
     }
 
@@ -220,7 +220,8 @@ class SimklHistoryWriter(
             pend()
             return@withLock TrackingMutationResult(keys.size)
         } catch (failure: SimklApiException) {
-            if (!failure.isDailyLimit) throw failure
+            // Still locked after [sendOnceMore]'s wait, or a watching stop's first try: the next sync sends it.
+            if (!failure.isDailyLimit && !failure.isWriteLocked) throw failure
             pend()
             return@withLock TrackingMutationResult(keys.size)
         }
@@ -245,18 +246,31 @@ class SimklHistoryWriter(
             sendOnceMore(profileId, request)
         }
 
-    /** A live write: one call, and once more after Simkl's write lock. */
-    private suspend fun write(profileId: Int, op: SimklPendingOp, items: Collection<TrackingHistoryItem>): TrackingMutationResult {
+    /**
+     * A live write: one call, and once more after Simkl's write lock. [onLocked] keeps it before that wait, which may
+     * outlast the router's 30 s; [liveWrite] drops what was kept once the write went.
+     */
+    private suspend fun write(
+        profileId: Int,
+        op: SimklPendingOp,
+        items: Collection<TrackingHistoryItem>,
+        onLocked: suspend () -> Unit
+    ): TrackingMutationResult {
         // Entry-numbered specials are never sent ([isEntryNumberedSpecial]); nothing else left = no call.
         if (items.all { it.media.isEntryNumberedSpecial }) return TrackingMutationResult(items.size)
-        val reply = sendOnceMore(profileId, historyRequest(op, items))
+        val reply = sendOnceMore(profileId, historyRequest(op, items), onLocked)
         return TrackingMutationResult(attemptedCount = items.size, notFoundCount = simklNotFoundCount(reply.body))
     }
 
-    private suspend fun sendOnceMore(profileId: Int, request: SimklRequest): SimklResponse = try {
+    private suspend fun sendOnceMore(
+        profileId: Int,
+        request: SimklRequest,
+        onLocked: suspend () -> Unit = {}
+    ): SimklResponse = try {
         session.call(profileId, request)
     } catch (failure: SimklApiException) {
         if (!failure.isWriteLocked) throw failure
+        onLocked()
         sleep(WRITE_LOCK_MS)
         session.call(profileId, request)
     }
@@ -282,8 +296,9 @@ internal const val SIMKL_WATCHED_PERCENT = 80.0
 
 internal val SimklApiException.isDailyLimit: Boolean get() = status == 429 && error == SIMKL_ERROR_USER_LIMIT
 
-/** Simkl's 20 s per-user write lock (another write went within it). */
-internal val SimklApiException.isWriteLocked: Boolean get() = status == 400 && error == SIMKL_ERROR_RATE_LIMIT
+/** Simkl's 20 s per-user write lock (another write went within it). Simkl's pages give the code in either case. */
+internal val SimklApiException.isWriteLocked: Boolean
+    get() = status == 400 && error.equals(SIMKL_ERROR_RATE_LIMIT, ignoreCase = true)
 
 /**
  * A write Simkl will refuse the same way every time (a bad body): a 4xx that is not about the account (401, 403), a
@@ -291,7 +306,7 @@ internal val SimklApiException.isWriteLocked: Boolean get() = status == 400 && e
  * page) is not Simkl's word on the body either.
  */
 internal val SimklApiException.isRefusedForGood: Boolean
-    get() = status in 400..499 && status !in setOf(401, 403, 408, 429) && error != SIMKL_ERROR_RATE_LIMIT &&
+    get() = status in 400..499 && status !in setOf(401, 403, 408, 429) && !isWriteLocked &&
         (status != 400 || error != null)
 
 /** An anime episode as its own entry numbers it (Spec 106 D17): the entry's id ([key] kitsu/mal/anilist/anidb) and number. */

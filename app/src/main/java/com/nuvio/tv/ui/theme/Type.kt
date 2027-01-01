@@ -1,44 +1,129 @@
 package com.nuvio.tv.ui.theme
 
+import android.content.Context
+import android.graphics.Typeface
+import android.graphics.fonts.Font as PlatformFont
+import android.graphics.fonts.FontFamily as PlatformFontFamily
+import android.graphics.fonts.FontStyle as PlatformFontStyle
+import android.graphics.fonts.FontVariationAxis
+import android.os.Build
+import androidx.annotation.FontRes
+import androidx.annotation.RequiresApi
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.AndroidFont
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontLoadingStrategy
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Typography
 import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.AppFont
+import java.nio.ByteBuffer
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
-val DMSansFamily = FontFamily(
-    Font(R.font.dm_sans_variable, FontWeight.Normal),
-    Font(R.font.dm_sans_variable, FontWeight.Medium),
-    Font(R.font.dm_sans_variable, FontWeight.SemiBold),
-    Font(R.font.dm_sans_variable, FontWeight.Bold),
-    Font(R.font.dm_sans_variable, FontWeight.ExtraBold)
+/** The weights each app font family lists; Compose picks the nearest for any other weight. */
+private val FAMILY_WEIGHTS = listOf(FontWeight.Normal, FontWeight.Medium, FontWeight.SemiBold, FontWeight.Bold, FontWeight.ExtraBold)
+
+// Font(res, weight) alone sets no variation axis and draws every weight as the file's default 400 (Spec 200 L10-03).
+// Only `wght` is set: the other axes (opsz, wdth) stay at the file's defaults, which the layouts were fitted to
+// (Spec 205).
+private fun variableFamily(@FontRes res: Int): FontFamily = FontFamily(
+    FAMILY_WEIGHTS.map { Font(res, it, variationSettings = FontVariation.Settings(FontVariation.weight(it.weight))) },
 )
 
-val InterFamily = FontFamily(
-    Font(R.font.inter_variable, FontWeight.Normal),
-    Font(R.font.inter_variable, FontWeight.Medium),
-    Font(R.font.inter_variable, FontWeight.SemiBold),
-    Font(R.font.inter_variable, FontWeight.Bold),
-    Font(R.font.inter_variable, FontWeight.ExtraBold)
-)
+val DMSansFamily = variableFamily(AppFont.DM_SANS.fontRes)
 
-val OpenSansFamily = FontFamily(
-    Font(R.font.opensans_variable, FontWeight.Normal),
-    Font(R.font.opensans_variable, FontWeight.Medium),
-    Font(R.font.opensans_variable, FontWeight.SemiBold),
-    Font(R.font.opensans_variable, FontWeight.Bold),
-    Font(R.font.opensans_variable, FontWeight.ExtraBold)
-)
+val InterFamily = variableFamily(AppFont.INTER.fontRes)
 
-fun getFontFamily(appFont: AppFont): FontFamily = when (appFont) {
-    AppFont.INTER -> InterFamily
-    AppFont.DM_SANS -> DMSansFamily
-    AppFont.OPEN_SANS -> OpenSansFamily
+val OpenSansFamily = variableFamily(AppFont.OPEN_SANS.fontRes)
+
+/**
+ * [appFont]'s family. With [nastaliq] (Urdu, [drawsNastaliq]) on API 29+, Arabic script the font lacks draws in the
+ * bundled Noto Nastaliq Urdu before the system fonts (Spec 192 D14); below API 29 it keeps the system Naskh.
+ */
+fun getFontFamily(appFont: AppFont, nastaliq: Boolean = false): FontFamily = when {
+    nastaliq && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> FontFamily(
+        FAMILY_WEIGHTS.map { NastaliqFallbackFont(appFont.fontRes, it) },
+    )
+    else -> when (appFont) {
+        AppFont.INTER -> InterFamily
+        AppFont.DM_SANS -> DMSansFamily
+        AppFont.OPEN_SANS -> OpenSansFamily
+    }
+}
+
+/** Whether this locale's text draws in Nastaliq: Urdu only; Arabic and Persian keep the system Naskh (Spec 192 D14). */
+fun Locale.drawsNastaliq(): Boolean = language == "ur"
+
+private val AppFont.fontRes: Int
+    @FontRes get() = when (this) {
+        AppFont.INTER -> R.font.inter_variable
+        AppFont.DM_SANS -> R.font.dm_sans_variable
+        AppFont.OPEN_SANS -> R.font.opensans_variable
+    }
+
+/** Noto Nastaliq Urdu's `wght` axis. */
+private val NASTALIQ_WGHT = 400..700
+
+/**
+ * The app font [res] as the plain family draws it, then Noto Nastaliq Urdu at [weight] ([NASTALIQ_WGHT], clamped), as one
+ * platform fallback chain. Compose picks a family's font by weight, never by glyph coverage, so the chain is built
+ * below it (Spec 192 D14, ported from the owner's other TV app). The bundled Nastaliq file's units per em are 1450, not 1000, so it draws at 69%
+ * (Spec 192 D19 U2).
+ */
+@RequiresApi(Build.VERSION_CODES.Q)
+private class NastaliqFallbackFont(@param:FontRes private val res: Int, override val weight: FontWeight) :
+    AndroidFont(FontLoadingStrategy.Blocking, Loader, FontVariation.Settings()) {
+    override val style: FontStyle = FontStyle.Normal
+
+    // Compose caches typefaces by font: equal fonts must be one key.
+    override fun equals(other: Any?): Boolean = other is NastaliqFallbackFont && other.res == res && other.weight == weight
+
+    override fun hashCode(): Int = 31 * res + weight.hashCode()
+
+    override fun toString(): String = "NastaliqFallbackFont(res=$res, weight=$weight)"
+
+    private object Loader : TypefaceLoader {
+        override fun loadBlocking(context: Context, font: AndroidFont): Typeface {
+            val weight = font.weight.weight
+            // Drawn as the plain families draw it (variableFamily: `wght` only), so Latin matches every other language
+            // pixel for pixel.
+            val latin = platformFont(context, (font as NastaliqFallbackFont).res, wght = weight, declared = weight)
+            val nastaliq = platformFont(context, R.font.noto_nastaliq_urdu, wght = weight.coerceIn(NASTALIQ_WGHT), declared = weight)
+            return Typeface.CustomFallbackBuilder(PlatformFontFamily.Builder(latin).build())
+                .addCustomFallback(PlatformFontFamily.Builder(nastaliq).build())
+                .setStyle(PlatformFontStyle(weight, PlatformFontStyle.FONT_SLANT_UPRIGHT))
+                .build()
+        }
+
+        override suspend fun awaitLoad(context: Context, font: AndroidFont): Typeface = loadBlocking(context, font)
+
+        /** [res] at [wght], declared as the asked weight so the platform never adds a faked bold on top. */
+        private fun platformFont(context: Context, @FontRes res: Int, wght: Int, declared: Int): PlatformFont =
+            PlatformFont.Builder(file(context, res))
+                .setFontVariationSettings(arrayOf(FontVariationAxis("wght", wght.toFloat())))
+                .setWeight(declared).build()
+
+        // Each font file read once per process and shared by every weight's chain (Font.Builder(resources, id) would
+        // decompress it again for each of the five).
+        private val files = ConcurrentHashMap<Int, ByteBuffer>()
+
+        private fun file(context: Context, @FontRes res: Int): ByteBuffer = files.getOrPut(res) {
+            val bytes = context.resources.openRawResource(res).use { it.readBytes() }
+            ByteBuffer.allocateDirect(bytes.size).apply { put(bytes); position(0) }
+        }.duplicate()
+    }
 }
 
 @Immutable
@@ -170,6 +255,13 @@ fun buildNuvioTypography(fontFamily: FontFamily): Typography = Typography(
         lineHeight = 44.sp,
         letterSpacing = 0.sp
     ),
+    displaySmall = TextStyle(
+        fontFamily = fontFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 36.sp,
+        lineHeight = 44.sp,
+        letterSpacing = 0.sp
+    ),
     headlineLarge = TextStyle(
         fontFamily = fontFamily,
         fontWeight = FontWeight.SemiBold,
@@ -178,6 +270,13 @@ fun buildNuvioTypography(fontFamily: FontFamily): Typography = Typography(
         letterSpacing = 0.sp
     ),
     headlineMedium = TextStyle(
+        fontFamily = fontFamily,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 24.sp,
+        lineHeight = 32.sp,
+        letterSpacing = 0.sp
+    ),
+    headlineSmall = TextStyle(
         fontFamily = fontFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 24.sp,
@@ -632,6 +731,26 @@ fun buildNuvioTextStyles(typography: Typography): NuvioTextStyleTokens = NuvioTe
 )
 
 private const val TABULAR_FIGURES = "tnum"
+
+/**
+ * For content text (titles, names, overviews, addon text, user input), never our own strings: it lays out by its
+ * first strong character, so "Title (2021)" keeps its ")" at the end in an RTL UI (Spec 192 D12). Start/End
+ * alignment stays on the layout's side (it would otherwise follow the text's direction), so only the order inside a
+ * line changes. A Start/End `textAlign` belongs in the style, not on Text (which would override it); Center is
+ * the same either way.
+ */
+@Composable
+fun TextStyle.forContent(): TextStyle = contentTextStyle(this, LocalLayoutDirection.current)
+
+internal fun contentTextStyle(style: TextStyle, layout: LayoutDirection): TextStyle {
+    val rtl = layout == LayoutDirection.Rtl
+    val align = when (style.textAlign) {
+        TextAlign.Unspecified, TextAlign.Start -> if (rtl) TextAlign.Right else TextAlign.Left
+        TextAlign.End -> if (rtl) TextAlign.Left else TextAlign.Right
+        else -> style.textAlign
+    }
+    return style.copy(textDirection = TextDirection.Content, textAlign = align)
+}
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 val NuvioTextStyles = buildNuvioTextStyles(NuvioTypography)

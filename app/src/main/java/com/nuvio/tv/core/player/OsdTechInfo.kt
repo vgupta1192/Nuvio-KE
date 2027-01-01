@@ -3,7 +3,10 @@ package com.nuvio.tv.core.player
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import com.nuvio.tv.R
+import com.nuvio.tv.core.util.UiStrings
 import com.nuvio.tv.data.local.Dv7HandlingMode
+import java.text.NumberFormat
 import java.util.Locale
 
 /**
@@ -105,6 +108,7 @@ internal fun audioOutputMode(
  * "23.976 → 60 HZ"; the PCM and safe-audio rungs keep the audio text.
  */
 internal fun osdTechBadges(
+    s: UiStrings,
     width: Int,
     height: Int,
     hdrType: String?,
@@ -121,7 +125,7 @@ internal fun osdTechBadges(
     if (width > 0 && height > 0) {
         val software = PlaybackDegradation.VC1_SOFTWARE in degradations
         val label = resolutionLabel(width, height)
-        OsdTechBadge(if (software) "$label · SOFTWARE" else label, degraded = software)
+        OsdTechBadge(if (software) s.get(R.string.player_osd_badge_software, label) else label, degraded = software)
     } else null,
     hdrType?.takeUnless { it == HDR_TYPE_SDR }?.let {
         if (PlaybackDegradation.DOLBY_VISION in degradations) {
@@ -131,7 +135,7 @@ internal fun osdTechBadges(
         }
     },
     if (PlaybackDegradation.AUDIO_OFF in degradations) {
-        OsdTechBadge("AUDIO OFF", degraded = true)
+        OsdTechBadge(s.get(R.string.player_osd_badge_audio_off), degraded = true)
     } else audioCodec?.let { codec ->
         val layout = audioChannelCount?.let(TrackFormatNames::getChannelLayoutName)
         val name = listOfNotNull(codec, layout).joinToString(" ")
@@ -162,9 +166,9 @@ private fun hdrBadgeLabel(hdrType: String, dvProfile: String?, dvEnhancementLaye
     return listOfNotNull(hdrType.uppercase(Locale.ROOT), profile, layer).joinToString(" ")
 }
 
-/** "23.976", "24", "29.97": three decimals, trailing zeros dropped. */
+/** "23.976", "24", "29.97": three decimals, trailing zeros dropped, in the app language ("23,976" in de). */
 internal fun frameRateLabel(fps: Float): String =
-    String.format(Locale.ROOT, "%.3f", fps).trimEnd('0').trimEnd('.')
+    NumberFormat.getInstance().apply { maximumFractionDigits = 3 }.format(fps.toDouble())
 
 /**
  * True when [refreshHz] shows [fps] cleanly: a whole multiple (24 Hz for 23.976, 48 for 24, 50 for 25)
@@ -211,8 +215,8 @@ internal fun resolutionLabel(width: Int, height: Int): String {
 
 /** Binary units, one decimal from a GiB up ("23.4 GB"), whole MiB below ("850 MB"). */
 internal fun fileSizeLabel(bytes: Long): String =
-    if (bytes >= GIB) String.format(Locale.ROOT, "%.1f GB", bytes / GIB.toDouble())
-    else String.format(Locale.ROOT, "%.0f MB", bytes / MIB.toDouble())
+    if (bytes >= GIB) String.format(Locale.getDefault(), "%.1f GB", bytes / GIB.toDouble())
+    else String.format(Locale.getDefault(), "%.0f MB", bytes / MIB.toDouble())
 
 private const val MIB = 1_048_576L
 private const val GIB = 1_073_741_824L
@@ -220,6 +224,20 @@ private const val HDR_TYPE_SDR = "SDR"
 private const val HDR_TYPE_DOLBY_VISION = "Dolby Vision"
 private const val HDR_TYPE_HDR10 = "HDR10"
 private const val HDR_TYPE_HLG = "HLG"
+/**
+ * False when an HEVC, AV1 or VP9 track names no colour transfer anywhere ([colorTransfer] is the
+ * container's, else the SPS's, else [Format.NO_VALUE]): the TV may still be sent HDR, so the missing
+ * data must not read as SDR. AVC with no colour data is SDR.
+ */
+internal fun videoDynamicRangeKnown(mimeType: String?, colorTransfer: Int): Boolean {
+    val mime = mimeType?.lowercase()
+    return mime == MimeTypes.VIDEO_DOLBY_VISION ||
+        colorTransfer != Format.NO_VALUE ||
+        mime !in HDR_CAPABLE_VIDEO_MIMES
+}
+
+private val HDR_CAPABLE_VIDEO_MIMES = setOf(MimeTypes.VIDEO_H265, MimeTypes.VIDEO_AV1, MimeTypes.VIDEO_VP9)
+
 /** An output type from [friendlyVideoHdrType] the TV receives as HDR (Spec 62 D7). */
 internal fun isHdrOutputType(type: String?): Boolean =
     type == HDR_TYPE_DOLBY_VISION || type == HDR_TYPE_HDR10 || type == HDR_TYPE_HLG
@@ -236,6 +254,11 @@ internal fun friendlyVideoHdrType(
     dvConversionOccurred: Boolean
 ): String? {
     val isDolbyVisionMime = mimeType?.lowercase() == MimeTypes.VIDEO_DOLBY_VISION
+    // A base-layer mode is armed per playback (AUTO), so a plain AVC/SDR file can land in it: only a DV or
+    // HEVC track with no transfer is assumed to be the HDR10 base layer.
+    val baseLayerDefault = HDR_TYPE_HDR10.takeIf {
+        isDolbyVisionMime || mimeType?.lowercase() == MimeTypes.VIDEO_H265
+    }
     fun fromTransfer(): String? = when (colorTransfer) {
         C.COLOR_TRANSFER_ST2084 -> HDR_TYPE_HDR10
         C.COLOR_TRANSFER_HLG -> HDR_TYPE_HLG
@@ -244,9 +267,9 @@ internal fun friendlyVideoHdrType(
     }
     return when {
         // Ignore DV data: output is HDR10/SDR, never Dolby Vision.
-        effectiveModeName == "HDR10_BASE_LAYER" -> fromTransfer() ?: HDR_TYPE_HDR10
+        effectiveModeName == "HDR10_BASE_LAYER" -> fromTransfer() ?: baseLayerDefault
         // DV RPU stripped: output is HDR10 base layer, never Dolby Vision.
-        effectiveModeName == "STRIP_DV" -> fromTransfer() ?: HDR_TYPE_HDR10
+        effectiveModeName == "STRIP_DV" -> fromTransfer() ?: baseLayerDefault
         // DV8.1 conversion, but only label it DV if a conversion actually ran. AUTO arms
         // this mode for every file on a DV display, so plain SDR/HDR10 lands here too.
         effectiveModeName == "DV81_LIBDOVI" && dvConversionOccurred -> HDR_TYPE_DOLBY_VISION

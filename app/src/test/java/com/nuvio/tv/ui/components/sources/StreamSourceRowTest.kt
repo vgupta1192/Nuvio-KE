@@ -141,6 +141,27 @@ class StreamSourceRowTest {
         assertEquals("P2P", kind("p2p"))
     }
 
+    // Spec 165 D3: any torrent row reads P2P; an AIOStreams row keeps its own kind, never a second one.
+    @Test
+    fun `every torrent row has a kind, P2P, and AIOStreams rows keep theirs`() {
+        val hash = "0123456789abcdef0123456789abcdef01234567"
+        fun aio(type: String, service: String? = null) =
+            AioStreamData(size = null, filename = null, cached = null, parsedFile = null, type = type, serviceId = service)
+        val torrent = stream().copy(url = null, infoHash = hash)
+        assertEquals("P2P", streamRowKind(torrent))
+        assertEquals("P2P", streamRowKind(torrent, hideNames = true))
+        assertEquals("P2P", streamRowKind(stream().copy(url = "magnet:?xt=urn:btih:$hash")))
+        assertEquals("P2P", streamRowKind(stream().copy(url = "torrent:$hash")))
+        assertEquals("P2P", streamRowKind(torrent.copy(streamData = aio("p2p"))))
+        // An http row carrying a hash (a debrid link) is not a torrent.
+        assertNull(streamRowKind(stream().copy(url = "https://cdn.example/f.mkv", infoHash = hash)))
+        assertEquals("RD", streamRowKind(stream().copy(url = "https://cdn.example/f.mkv", infoHash = hash, streamData = aio("debrid", "realdebrid"))))
+        assertNull(streamRowKind(stream().copy(url = "https://cdn.example/f.mkv", infoHash = hash, streamData = aio("debrid", "realdebrid")), hideNames = true))
+        assertEquals("WEB", streamRowKind(stream().copy(url = "https://cdn.example/f.mkv", streamData = aio("http"))))
+        assertNull(streamRowKind(stream().copy(url = "https://cdn.example/f.mkv")))
+        assertEquals("EN · P2P", streamRowLanguageLine("EN", streamRowKind(torrent)))
+    }
+
     private fun hiddenText(stream: Stream, useAddonFormatting: Boolean): String? =
         streamRowDetailText(stream, NAME, useAddonFormatting, hideNames = true)
 

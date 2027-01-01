@@ -8,6 +8,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -66,6 +67,129 @@ class ChannelRepositoryTest {
         now += ChannelRepository.LOST_RETENTION_MS
         r.replaceSource("a", listOf(ch("a", "x")))
         assertEquals(listOf("a#id:x"), r.channels.value.map { it.key })
+    }
+
+    @Test
+    fun `a learned provider id survives a restart and a source refresh`() = runTest {
+        // Spec 176 G1: an addon channel's streams resolve only at tune time; what they said is kept.
+        val id = "plu-5ddbf866b1862a0009a0648e"
+        val r = repo()
+        r.replaceSource("a", listOf(ch("a", "x"), ch("a", "y")))
+        r.learnProviderIds("a#id:x", listOf(id))
+        val learned = r.channels.value.single { it.key == "a#id:x" }
+        assertEquals(listOf(id), learned.learnedProviderIds)
+        assertEquals(listOf("5ddbf866b1862a0009a0648e"), ChannelIdentity.providerIds(learned))
+        // The channel cache holds no learned ids (rewriting it would cost Spec 115's 221 MiB).
+        assertFalse(File(tmp.root, "channels.json").readText().contains("learnedProviderIds"))
+
+        // A restart reads them back from their own file.
+        val second = repo()
+        second.load()
+        assertEquals(listOf(id), second.channels.value.single { it.key == "a#id:x" }.learnedProviderIds)
+
+        // A refresh lists the channel afresh, with no ids of its own: the kept ones come back by key.
+        now += 1000
+        second.replaceSource("a", listOf(ch("a", "x"), ch("a", "y")))
+        assertEquals(listOf(id), second.channels.value.single { it.key == "a#id:x" }.learnedProviderIds)
+    }
+
+    @Test
+    fun `learning ids the channel knows again writes nothing`() = runTest {
+        val r = repo()
+        r.replaceSource("a", listOf(ch("a", "x")))
+        r.learnProviderIds("a#id:x", listOf("plu-5ddbf866b1862a0009a0648e"))
+        val held = r.channels.value
+        r.learnProviderIds("a#id:x", listOf("plu-5ddbf866b1862a0009a0648e"))
+        assertSame(held, r.channels.value)
+        // A key the cache does not hold learns nothing, and adds no file entry.
+        r.learnProviderIds("a#id:gone", listOf("sam-in4000600q"))
+        assertSame(held, r.channels.value)
+        assertFalse(File(tmp.root, "learned-provider-ids.json").readText().contains("sam-"))
+    }
+
+    @Test
+    fun `a held refresh stays unpublished when a channel learns`() = runTest {
+        val r = repo()
+        r.replaceSource("a", listOf(ch("a", "x")))
+        val published = r.channels.value
+        r.replaceSource("a", listOf(ch("a", "x"), ch("a", "y")), publish = false)
+        r.learnProviderIds("a#id:y", listOf("plu-5ddbf866b1862a0009a0648e"))
+        assertSame(published, r.channels.value)
+        // The refresh's own publish carries the learned ids out with it.
+        r.publishLatest()
+        assertEquals(
+            listOf("plu-5ddbf866b1862a0009a0648e"),
+            r.channels.value.single { it.key == "a#id:y" }.learnedProviderIds
+        )
+    }
+
+    @Test
+    fun `a pruned channel takes its learned ids with it`() = runTest {
+        val r = repo()
+        r.replaceSource("a", listOf(ch("a", "x"), ch("a", "y")))
+        r.learnProviderIds("a#id:y", listOf("plu-5ddbf866b1862a0009a0648e"))
+        r.replaceSource("a", listOf(ch("a", "x")))
+        now += ChannelRepository.LOST_RETENTION_MS
+        r.replaceSource("a", listOf(ch("a", "x")))
+        assertFalse(File(tmp.root, "learned-provider-ids.json").readText().contains("a#id:y"))
+        // Listed again later, it is a fresh channel with nothing learned.
+        r.replaceSource("a", listOf(ch("a", "x"), ch("a", "y")))
+        assertNull(r.channels.value.single { it.key == "a#id:y" }.learnedProviderIds)
+    }
+
+    @Test
+    fun `removing a source drops its learned ids and keeps another source's`() = runTest {
+        val r = repo()
+        r.replaceSource("a", listOf(ch("a", "x")))
+        r.replaceSource("b", listOf(ch("b", "x")))
+        r.learnProviderIds("a#id:x", listOf("plu-5ddbf866b1862a0009a0648e"))
+        r.learnProviderIds("b#id:x", listOf("sam-in4000600q"))
+        r.removeSource("a")
+        val text = File(tmp.root, "learned-provider-ids.json").readText()
+        assertFalse(text.contains("a#id:x"))
+        assertTrue(text.contains("b#id:x"))
+        val reloaded = repo()
+        reloaded.load()
+        assertEquals(listOf("sam-in4000600q"), reloaded.channels.value.single { it.key == "b#id:x" }.learnedProviderIds)
+    }
+
+    @Test
+    fun `unload empties channels and the next load reads learned ids back`() = runTest {
+        val id = "plu-5ddbf866b1862a0009a0648e"
+        val r = repo()
+        r.replaceSource("a", listOf(ch("a", "x")))
+        r.learnProviderIds("a#id:x", listOf(id))
+        r.unload()
+        assertTrue(r.channels.value.isEmpty())
+        r.load()
+        assertEquals(listOf(id), r.channels.value.single { it.key == "a#id:x" }.learnedProviderIds)
+    }
+
+    @Test
+    fun `a corrupt learned-ids file starts empty without touching channels`() = runTest {
+        repo().replaceSource("a", listOf(ch("a", "x")))
+        File(tmp.root, "learned-provider-ids.json").writeText("{not json")
+        val r = repo()
+        r.load()
+        assertEquals(1, r.channels.value.size)
+        assertNull(r.channels.value.single().learnedProviderIds)
+    }
+
+    @Test
+    fun `refreshing one source drops learned ids of another source's pruned channel`() = runTest {
+        val r = repo()
+        r.replaceSource("a", listOf(ch("a", "x")))
+        r.replaceSource("b", listOf(ch("b", "x"), ch("b", "y")))
+        r.learnProviderIds("b#id:y", listOf("plu-5ddbf866b1862a0009a0648e"))
+        // b#id:y vanishes and ages past retention; refreshing source "a" prunes it too.
+        r.replaceSource("b", listOf(ch("b", "x")))
+        now += ChannelRepository.LOST_RETENTION_MS
+        r.replaceSource("a", listOf(ch("a", "x")))
+        assertFalse(r.channels.value.any { it.key == "b#id:y" })
+        assertFalse(File(tmp.root, "learned-provider-ids.json").readText().contains("b#id:y"))
+        // Listed again later, it has nothing learned.
+        r.replaceSource("b", listOf(ch("b", "x"), ch("b", "y")))
+        assertNull(r.channels.value.single { it.key == "b#id:y" }.learnedProviderIds)
     }
 
     @Test
@@ -230,5 +354,66 @@ class ChannelRepositoryTest {
         r.replaceSource("b", listOf(ch("b", "y")), publish = false)
         r.publishLatest()
         assertSame(r.latest(), r.channels.value)
+    }
+
+    // Spec 220 D11: keys saved by 1.4.0 or older could hold a stream address.
+
+    private val oldUrl = "http://tv.example.net/live/user/pass/101.ts"
+    private val newKey = ChannelIdentity.m3uKey("a", null, oldUrl)
+
+    private fun seedOldKeys(): Channel {
+        val listed = Channel(key = newKey, sourceId = "a", name = "N", streams = listOf(LiveStream(oldUrl)))
+        val old = listed.copy(key = "a#url:$oldUrl")
+        JsonFile(File(tmp.root, "channels.json"), ChannelCache.serializer()).write(ChannelCache(channels = listOf(old, ch("a", "x"))))
+        File(tmp.root, "epg-overrides.json").writeText("""{"a#url:$oldUrl":{"ref":{"epgSourceId":"g","epgChannelId":"c"}}}""")
+        File(tmp.root, "learned-provider-ids.json").writeText("""{"a#url:$oldUrl":["sam-in4000600q"]}""")
+        return listed
+    }
+
+    @Test
+    fun `old keys convert on load without a write, and a refresh loses no channel, guide or learned id`() = runTest {
+        val listed = seedOldKeys()
+        val files = listOf("channels.json", "epg-overrides.json", "learned-provider-ids.json").map { File(tmp.root, it) }
+        val before = files.map { it.readText() }
+        // A full disk: a load that wrote would throw here.
+        val blocker = File(tmp.root, "channels.json.tmp").apply { mkdirs() }
+        val r = repo()
+        r.load()
+        assertEquals(before, files.map { it.readText() })
+        assertEquals(listOf(newKey, "a#id:x"), r.channels.value.map { it.key })
+        assertEquals(EpgRef("g", "c"), r.overrides.value.getValue(newKey).ref)
+        assertEquals(listOf("sam-in4000600q"), r.channels.value.first().learnedProviderIds)
+
+        // The refresh lists what the cache holds: written all the same, once, for the keys.
+        assertTrue(runCatching { r.replaceSource("a", listOf(listed, ch("a", "x"))) }.isFailure)
+        blocker.delete()
+        r.replaceSource("a", listOf(listed, ch("a", "x")))
+        assertEquals(listOf(newKey, "a#id:x"), r.channels.value.map { it.key })
+        assertTrue(r.channels.value.none { it.lost })
+        assertFalse("#url:" in files[0].readText())
+        files[0].delete()
+        r.replaceSource("a", listOf(listed, ch("a", "x")))
+        assertFalse(files[0].exists()) // nothing left to convert: an unchanged refresh writes nothing again
+
+        r.setOverride("a#id:x", EpgOverride(null))
+        r.learnProviderIds("a#id:x", listOf("sam-in4000600r"))
+        assertFalse("://" in files[1].readText() + files[2].readText())
+
+        // The next start reads the new form and finds everything again.
+        val second = repo()
+        second.load()
+        assertEquals(EpgRef("g", "c"), second.overrides.value.getValue(newKey).ref)
+        second.replaceSource("a", listOf(listed, ch("a", "x")))
+        assertEquals(listOf("sam-in4000600q"), second.channels.value.single { it.key == newKey }.learnedProviderIds)
+    }
+
+    @Test
+    fun `a cache holding a channel under both keys keeps one`() = runTest {
+        val listed = Channel(key = newKey, sourceId = "a", name = "N", streams = listOf(LiveStream(oldUrl)))
+        JsonFile(File(tmp.root, "channels.json"), ChannelCache.serializer())
+            .write(ChannelCache(channels = listOf(listed.copy(key = "a#url:$oldUrl"), listed)))
+        val r = repo()
+        r.load()
+        assertEquals(listOf(newKey), r.channels.value.map { it.key })
     }
 }

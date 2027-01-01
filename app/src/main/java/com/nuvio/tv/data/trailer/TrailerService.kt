@@ -29,6 +29,9 @@ private const val TAG = "TrailerService"
 private const val TMDB_TRAILER_FALLBACK_LANGUAGE = "en-US"
 private val YOUTUBE_SOURCE_CACHE_TTL: Duration = Duration.ofHours(3)
 
+/** How long a lookup that failed (not one that found no trailer) keeps the title without one. */
+private val FAILED_LOOKUP_TTL: Duration = Duration.ofMinutes(5)
+
 @Singleton
 class TrailerService(
     private val tmdbApi: TmdbApi,
@@ -160,11 +163,12 @@ class TrailerService(
      * Caches [source] under [key] unless [clearCache] ran since [generation] was read. The first check
      * keeps a stale result from overwriting a newer generation's entry; the put-then-check covers a
      * clear landing in between: it either bumps the generation before the second check (removed here)
-     * or clears after the put (removed there), so a stale entry never outlives a clear.
+     * or clears after the put (removed there), so a stale entry never outlives a clear. [ttl]: how long, when
+     * not for as long as the source's own URL.
      */
-    private fun cacheIfCurrent(key: String, generation: Int, source: TrailerPlaybackSource) {
+    private fun cacheIfCurrent(key: String, generation: Int, source: TrailerPlaybackSource, ttl: Duration? = null) {
         if (cacheGeneration.get() != generation) return
-        val entry = cachedEntry(source)
+        val entry = cachedEntry(source).let { if (ttl == null) it else it.copy(expiresAt = it.cachedAt.plus(ttl)) }
         cache[key] = entry
         if (cacheGeneration.get() != generation) cache.remove(key, entry)
     }
@@ -220,6 +224,7 @@ class TrailerService(
             // on null (no trailer >=720p -- SD-only or scene-only title) fall through to the
             // existing TMDB->YouTube path below. This is the null-means-fallthrough contract the
             // hero/detail callers already expect (they treat a returned source as cacheable).
+            var imdbSettled = true
             if (trailerSource == TrailerSource.IMDB) {
                 val resolvedImdbId = imdbId
                     ?: tmdbId?.toIntOrNull()?.let { runCatching { tmdbService.tmdbToImdb(it, type ?: "movie") }.getOrNullUnlessCancelled() }
@@ -231,6 +236,7 @@ class TrailerService(
                     }
                     Log.d(TAG, "IMDb resolve returned null for $resolvedImdbId; falling through to YouTube")
                 }
+                imdbSettled = resolvedImdbId != null && imdbTrailerResolver.hasNoTrailer(resolvedImdbId)
             }
 
             // TMDB->YouTube path. Gated on `useTrailers` (#1647): when trailers are
@@ -244,20 +250,22 @@ class TrailerService(
             }
 
             val tmdbLanguage = normalizeTmdbTrailerLanguage(tmdbSettingsLanguage)
-            val tmdbSource = getTrailerPlaybackSourceFromTmdbId(
+            val tmdbLookup = getTrailerPlaybackSourceFromTmdbId(
                 tmdbId = tmdbId,
                 type = type,
                 tmdbLanguage = tmdbLanguage
             )
-            if (tmdbSource != null) {
-                cacheIfCurrent(cacheKey, generation, tmdbSource)
-                return tmdbSource
+            if (tmdbLookup.source != null) {
+                cacheIfCurrent(cacheKey, generation, tmdbLookup.source)
+                return tmdbLookup.source
             }
             Log.w(TAG, "TMDB path exhausted; no YouTube trailer resolved")
             // Only cache negative result if tmdbId was available — if null, enrichment
-            // may not have completed yet and a retry with tmdbId could succeed.
+            // may not have completed yet and a retry with tmdbId could succeed. A failure (TMDB, IMDb or a
+            // listed video that would not extract) is kept only briefly.
             if (tmdbId != null) {
-                cacheIfCurrent(cacheKey, generation, NEGATIVE_CACHE)
+                val ttl = if (tmdbLookup.noTrailer && imdbSettled) null else FAILED_LOOKUP_TTL
+                cacheIfCurrent(cacheKey, generation, NEGATIVE_CACHE, ttl)
             }
             null
         } catch (e: CancellationException) {
@@ -265,6 +273,18 @@ class TrailerService(
         } catch (e: Exception) {
             Log.e(TAG, "Error fetching trailer for $title: ${e.message}", e)
             null
+        }
+    }
+
+    /** What the TMDB path found: a [source]; none, and [noTrailer] = TMDB answered and lists none; else a failure. */
+    private class TmdbLookup(val source: TrailerPlaybackSource?, val noTrailer: Boolean = false)
+
+    /** Videos TMDB lists; [answered] = every request behind [results] succeeded. */
+    private class TmdbVideos(val results: List<TmdbVideoResult>, val answered: Boolean) {
+        operator fun plus(other: TmdbVideos) = TmdbVideos(results + other.results, answered && other.answered)
+
+        companion object {
+            val FAILED = TmdbVideos(emptyList(), answered = false)
         }
     }
 
@@ -276,26 +296,26 @@ class TrailerService(
         tmdbId: String?,
         type: String?,
         tmdbLanguage: String
-    ): TrailerPlaybackSource? = withContext(Dispatchers.IO) {
-        val numericTmdbId = tmdbId?.toIntOrNull() ?: return@withContext null
+    ): TmdbLookup = withContext(Dispatchers.IO) {
+        val numericTmdbId = tmdbId?.toIntOrNull() ?: return@withContext TmdbLookup(null, noTrailer = true)
         val mediaType = normalizeTmdbMediaType(type)
         Log.d(
             TAG,
             "TMDB trailer lookup start: tmdbId=$numericTmdbId type=${mediaType ?: "unknown"} language=$tmdbLanguage"
         )
 
-        val tmdbResults = when (mediaType) {
+        val videos = when (mediaType) {
             "movie" -> fetchTmdbMovieVideos(numericTmdbId, tmdbLanguage)
             "tv" -> fetchTmdbTvVideos(numericTmdbId, tmdbLanguage)
             else -> fetchTmdbMovieVideos(numericTmdbId, tmdbLanguage) + fetchTmdbTvVideos(numericTmdbId, tmdbLanguage)
         }
 
-        val candidates = rankTmdbVideoCandidates(tmdbResults, preferredLanguageCode = tmdbLanguage)
+        val candidates = rankTmdbVideoCandidates(videos.results, preferredLanguageCode = tmdbLanguage)
+            .filterNot { it.key.isNullOrBlank() }
         Log.d(TAG, "TMDB candidate count: ${candidates.size}")
 
         for (candidate in candidates) {
             val key = candidate.key?.trim().orEmpty()
-            if (key.isBlank()) continue
             Log.d(
                 TAG,
                 "TMDB selected candidate: type=${candidate.type.orEmpty()} " +
@@ -305,7 +325,7 @@ class TrailerService(
             val youtubeUrl = "https://www.youtube.com/watch?v=$key"
             val source = getTrailerPlaybackSourceFromYouTubeUrl(youtubeUrl)
             if (source != null) {
-                return@withContext source
+                return@withContext TmdbLookup(source)
             }
 
             Log.d(
@@ -314,7 +334,7 @@ class TrailerService(
             )
         }
 
-        null
+        TmdbLookup(null, noTrailer = videos.answered && candidates.isEmpty())
     }
 
     /** Resolve a YouTube trailer URL to a playback source via in-app extraction. */
@@ -352,25 +372,25 @@ class TrailerService(
         }
     }
 
-    private suspend fun fetchTmdbMovieVideos(tmdbId: Int, preferredLanguage: String): List<TmdbVideoResult> {
+    private suspend fun fetchTmdbMovieVideos(tmdbId: Int, preferredLanguage: String): TmdbVideos {
         val localized = fetchTmdbMovieVideosOnce(tmdbId, preferredLanguage)
-        if (localized.isNotEmpty() || preferredLanguage.equals(TMDB_TRAILER_FALLBACK_LANGUAGE, ignoreCase = true)) {
+        if (localized.results.isNotEmpty() || preferredLanguage.equals(TMDB_TRAILER_FALLBACK_LANGUAGE, ignoreCase = true)) {
             return localized
         }
         Log.d(TAG, "TMDB movie videos localized miss for $tmdbId ($preferredLanguage), retrying $TMDB_TRAILER_FALLBACK_LANGUAGE")
-        return fetchTmdbMovieVideosOnce(tmdbId, TMDB_TRAILER_FALLBACK_LANGUAGE)
+        return localized + fetchTmdbMovieVideosOnce(tmdbId, TMDB_TRAILER_FALLBACK_LANGUAGE)
     }
 
-    private suspend fun fetchTmdbTvVideos(tmdbId: Int, preferredLanguage: String): List<TmdbVideoResult> {
+    private suspend fun fetchTmdbTvVideos(tmdbId: Int, preferredLanguage: String): TmdbVideos {
         val localized = fetchTmdbTvVideosOnce(tmdbId, preferredLanguage)
-        if (localized.isNotEmpty() || preferredLanguage.equals(TMDB_TRAILER_FALLBACK_LANGUAGE, ignoreCase = true)) {
+        if (localized.results.isNotEmpty() || preferredLanguage.equals(TMDB_TRAILER_FALLBACK_LANGUAGE, ignoreCase = true)) {
             return localized
         }
         Log.d(TAG, "TMDB tv videos localized miss for $tmdbId ($preferredLanguage), retrying $TMDB_TRAILER_FALLBACK_LANGUAGE")
-        return fetchTmdbTvVideosOnce(tmdbId, TMDB_TRAILER_FALLBACK_LANGUAGE)
+        return localized + fetchTmdbTvVideosOnce(tmdbId, TMDB_TRAILER_FALLBACK_LANGUAGE)
     }
 
-    private suspend fun fetchTmdbMovieVideosOnce(tmdbId: Int, language: String): List<TmdbVideoResult> {
+    private suspend fun fetchTmdbMovieVideosOnce(tmdbId: Int, language: String): TmdbVideos {
         return try {
             val response = tmdbApi.getMovieVideos(
                 movieId = tmdbId,
@@ -379,19 +399,20 @@ class TrailerService(
             )
             if (!response.isSuccessful) {
                 Log.w(TAG, "TMDB movie videos request failed ($tmdbId/$language): ${response.code()}")
-                emptyList()
+                // 404: TMDB has no such title, an answer.
+                TmdbVideos(emptyList(), answered = response.code() == 404)
             } else {
-                response.body()?.results.orEmpty()
+                TmdbVideos(response.body()?.results.orEmpty(), answered = true)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "TMDB movie videos error ($tmdbId/$language): ${e.message}")
-            emptyList()
+            TmdbVideos.FAILED
         }
     }
 
-    private suspend fun fetchTmdbTvVideosOnce(tmdbId: Int, language: String): List<TmdbVideoResult> {
+    private suspend fun fetchTmdbTvVideosOnce(tmdbId: Int, language: String): TmdbVideos {
         return try {
             val response = tmdbApi.getTvVideos(
                 tvId = tmdbId,
@@ -400,15 +421,16 @@ class TrailerService(
             )
             if (!response.isSuccessful) {
                 Log.w(TAG, "TMDB tv videos request failed ($tmdbId/$language): ${response.code()}")
-                emptyList()
+                // 404: TMDB has no such title, an answer.
+                TmdbVideos(emptyList(), answered = response.code() == 404)
             } else {
-                response.body()?.results.orEmpty()
+                TmdbVideos(response.body()?.results.orEmpty(), answered = true)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "TMDB tv videos error ($tmdbId/$language): ${e.message}")
-            emptyList()
+            TmdbVideos.FAILED
         }
     }
 

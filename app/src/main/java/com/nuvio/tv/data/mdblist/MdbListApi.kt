@@ -5,6 +5,11 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
 /** Where MDBList calls go (Spec 105 S1a). [appVersion] goes in the User-Agent. */
@@ -60,14 +65,16 @@ open class MdbListException(message: String, cause: Throwable? = null) : IOExcep
 
 /**
  * MDBList answered with a non-2xx status. [dailyLimit] is true for the daily `429` ("Daily API limit exceeded!"), false
- * for every other status, the 5-minute `429` included. The body's human `error` text is never kept (it may echo input).
+ * for every other status, the 5-minute `429` included. [reason] is MDBList's own words ([mdbListReason]): for
+ * the log only, never for the screen, and not in [message] (it may echo input).
  */
 class MdbListApiException(
     val status: Int,
     val dailyLimit: Boolean = false,
     val retryAfterSeconds: Long? = null,
     val rateLimitLimit: Int? = null,
-    val rateLimitResetEpochSeconds: Long? = null
+    val rateLimitResetEpochSeconds: Long? = null,
+    val reason: String? = null
 ) : MdbListException("MDBList HTTP $status${if (dailyLimit) " daily limit" else ""}")
 
 /** Today's requests are used up (or were, and the reset has not come yet): no request was sent (Spec 105 D5). */
@@ -76,8 +83,8 @@ class MdbListQuotaExceededException(val pausedUntilEpochMs: Long) : MdbListExcep
 /** A reply over [MDBLIST_MAX_BODY_BYTES]: not retried (it would only download the same reply again). */
 class MdbListReplyTooLargeException : MdbListException("MDBList reply too large")
 
-/** No usable MDBList key on that profile (never connected, disconnected, or MDBList refused the key). */
-class MdbListSignedOutException : MdbListException("Not connected to MDBList")
+/** No usable MDBList key on that profile (never connected, disconnected, or MDBList refused the key: [cause] is its answer). */
+class MdbListSignedOutException(cause: MdbListApiException? = null) : MdbListException("Not connected to MDBList", cause)
 
 /** The one boundary instance for MDBList JSON (KT-JSON-02). */
 internal val mdbListJson: Json = Json {
@@ -114,6 +121,35 @@ internal fun isDailyLimitError(body: String): Boolean {
     return error?.contains("daily", ignoreCase = true) == true
 }
 
+/**
+ * What MDBList says about a refusal (Spec 201 A1), safe to log: the body's `error`, `detail` or `message` (any JSON), else
+ * the whole JSON body, on one line, without [apiKey] and without URLs. Null for a body that is not a JSON object (an edge
+ * page).
+ */
+internal fun mdbListReason(body: String, apiKey: String): String? {
+    if (body.isBlank() || body.length > MAX_ERROR_BODY_CHARS) return null
+    val json = try {
+        mdbListJson.parseToJsonElement(body) as? JsonObject
+    } catch (_: SerializationException) {
+        null
+    } ?: return null
+    val said = listOf("error", "detail", "message").firstNotNullOfOrNull { name -> json[name]?.takeIf { it.saysSomething() } } ?: json
+    val text = (said as? JsonPrimitive)?.content ?: said.toString()
+    return text.replace(apiKey, "<key>", ignoreCase = true)
+        .replace(WORD) { if ("://" in it.value || QUERY_PARAMETER.containsMatchIn(it.value)) "<url>" else it.value }
+        .replace(NOT_PRINTABLE, " ").trim().ifEmpty { null }
+}
+
+/** Not a flag, a blank or nothing: `{"error":true,"message":"..."}` says why in `message`. */
+private fun JsonElement.saysSomething(): Boolean =
+    if (this is JsonPrimitive) this !is JsonNull && booleanOrNull == null && content.isNotBlank() else true
+
+/** [text] with every whole-word [word] (any case) blanked; unchanged for a blank word. */
+internal fun withoutWord(text: String, word: String?): String {
+    if (word.isNullOrBlank()) return text
+    return text.replace(Regex("(?<![\\p{L}\\p{N}])${Regex.escape(word.trim())}(?![\\p{L}\\p{N}])", RegexOption.IGNORE_CASE), "<name>")
+}
+
 /** Decodes a 2xx body; a wrong shape is an [MdbListException] (never the raw message: it may echo the body). */
 internal fun <T> decodeMdbList(serializer: kotlinx.serialization.KSerializer<T>, body: String): T = try {
     mdbListJson.decodeFromString(serializer, body)
@@ -129,3 +165,7 @@ private data class MdbListErrorEnvelope(@SerialName("error") val error: String? 
 internal const val API_KEY_PARAM = "apikey"
 private val SAFE_PATH = Regex("(/[A-Za-z0-9_-]+)+/?")
 private const val MAX_ERROR_BODY_CHARS = 16 * 1024
+
+private val WORD = Regex("""[^\s"]+""")
+private val QUERY_PARAMETER = Regex("""[?&][A-Za-z0-9_-]+=""")
+private val NOT_PRINTABLE = Regex("""[\p{C}\s]+""")

@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -25,6 +26,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import com.nuvio.tv.ui.theme.NuvioMotion
@@ -37,6 +41,9 @@ import kotlinx.coroutines.delay
 class MarqueeToastState {
     /** The last message shown; it stays set while the toast fades out. */
     var message by mutableStateOf("")
+        private set
+    /** A second, quieter part after [message] (Spec 222 X3-08); null = none. */
+    internal var detail by mutableStateOf<String?>(null)
         private set
     internal val transition = MutableTransitionState(false)
     internal var shownCount by mutableIntStateOf(0)
@@ -52,8 +59,9 @@ class MarqueeToastState {
     val onScreen: Boolean
         get() = transition.targetState || transition.currentState
 
-    fun show(message: String, durationMs: Long? = null, success: Boolean = false) {
+    fun show(message: String, durationMs: Long? = null, success: Boolean = false, detail: String? = null) {
         this.message = message
+        this.detail = detail
         this.durationMs = durationMs
         this.success = success
         transition.targetState = true
@@ -76,11 +84,15 @@ val LocalMarqueeToast = staticCompositionLocalOf<MarqueeToastState?> { null }
  * `.l10toast`: the message in a pill, faded in and out, gone after the toast tokens' duration
  * (or the one its [MarqueeToastState.show] asked for); a success message leads with a green check
  * and a green edge (`.toast.ok`).
- * Place it where it should sit (callers align it bottom-centre over their screen); it never
- * takes focus.
+ * Place it where it should sit (callers align it bottom-centre over their screen, [bottom] above
+ * its edge); it never takes focus.
  */
 @Composable
-fun MarqueeToastHost(state: MarqueeToastState, modifier: Modifier = Modifier) {
+fun MarqueeToastHost(
+    state: MarqueeToastState,
+    modifier: Modifier = Modifier,
+    bottom: Dp = NuvioTheme.marquee.toast.bottom
+) {
     val tokens = NuvioTheme.marquee.toast
     LaunchedEffect(state.shownCount) {
         val shown = state.shownCount
@@ -95,13 +107,16 @@ fun MarqueeToastHost(state: MarqueeToastState, modifier: Modifier = Modifier) {
         modifier = modifier
     ) {
         val success = state.success
+        val detail = state.detail
         Row(
             modifier = Modifier
-                .padding(bottom = tokens.bottom)
+                .padding(bottom = bottom)
                 .background(tokens.fill, CircleShape)
                 .border(NuvioTheme.spacing.hairline, if (success) tokens.successEdge else tokens.edge, CircleShape)
                 .then(
-                    if (success) {
+                    if (detail != null) {
+                        Modifier.heightIn(min = tokens.detailHeight).padding(horizontal = tokens.paddingHorizontal)
+                    } else if (success) {
                         Modifier.padding(
                             start = tokens.successPaddingStart,
                             end = tokens.successPaddingEnd,
@@ -125,9 +140,22 @@ fun MarqueeToastHost(state: MarqueeToastState, modifier: Modifier = Modifier) {
             }
             Text(
                 text = state.message,
-                style = if (success) NuvioTheme.textStyles.meta else NuvioTheme.textStyles.cardLabel,
+                style = when {
+                    detail != null -> NuvioTheme.textStyles.bodyHome.copy(fontWeight = FontWeight.SemiBold)
+                    success -> NuvioTheme.textStyles.meta
+                    else -> NuvioTheme.textStyles.cardLabel
+                },
                 color = NuvioPrimitives.white
             )
+            if (detail != null) {
+                Text(
+                    text = detail,
+                    style = NuvioTheme.textStyles.meta,
+                    color = NuvioPrimitives.white.copy(alpha = 0.75f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

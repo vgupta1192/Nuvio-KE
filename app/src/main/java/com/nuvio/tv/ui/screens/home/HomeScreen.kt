@@ -39,9 +39,6 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.res.stringResource
 import com.nuvio.tv.R
 import com.nuvio.tv.data.local.StartupAuthNotice
-import kotlinx.coroutines.delay
-
-private const val HOME_STABLE_GATE_TIMEOUT_MS = 5_000L
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -80,9 +77,7 @@ fun HomeScreen(
             (uiState.heroSectionEnabled && hasHeroContent && !hasCatalogContent && !hasCollectionContent)
     var showHomeContentWithAnimation by rememberSaveable { mutableStateOf(false) }
     var hasShownInitialHomeContent by rememberSaveable { mutableStateOf(false) }
-    // Once we've shown stable home content, never go back to loading gate.
-    var homeStableGateReleased by rememberSaveable { mutableStateOf(false) }
-    // Latched once the gate effect has seen installed addons (installedAddonsCount > 0).
+    // Latched once the effect below has seen installed addons (installedAddonsCount > 0).
     var addonsSeen by rememberSaveable { mutableStateOf(false) }
 
     // Notify ViewModel of locale changes after activity recreation
@@ -115,54 +110,38 @@ fun HomeScreen(
     val onContinueWatchingPlayManuallyStable = remember(onContinueWatchingPlayManually) { onContinueWatchingPlayManually }
     val onNavigateToFolderDetailStable = remember(onNavigateToFolderDetail) { onNavigateToFolderDetail }
     val hasInstalledAddons = uiState.installedAddonsCount > 0
-    // Spec 145: computed in composition, so the effect below is keyed on the result itself.
+    // Spec 145: computed in composition, so the gate's effect is keyed on the result itself.
     val homeGateIsReady = homeGateReady(
         addonsSeen = addonsSeen || hasInstalledAddons,
         isLoading = uiState.isLoading,
         initialCwResolved = initialCwResolved,
         modernPresentationReady = modernPresentationReady,
+        continueWatchingDrawn = uiState.continueWatchingDrawn(modernPresentation),
         hasCatalogContent = hasCatalogContent,
         homeCatalogsExpected = uiState.homeCatalogsExpected,
-        collectionsLoaded = uiState.collectionsLoaded
+        collectionsLoaded = uiState.collectionsLoaded,
+        firstCatalogsSettled = uiState.firstCatalogsSettled,
+        hasOtherRows = uiState.hasOtherRows()
     )
-    LaunchedEffect(homeGateIsReady, hasInstalledAddons) {
+    LaunchedEffect(hasInstalledAddons) {
         // Latch: a later load with no addons does not re-arm the gate.
-        if (hasInstalledAddons) {
-            addonsSeen = true
-        }
-        if (!homeStableGateReleased && homeGateIsReady) {
-            Log.d("HomeGate", "RELEASE: catalogs=$hasCatalogContent catalogsExpected=${uiState.homeCatalogsExpected} collections=${uiState.collectionsLoaded} cwResolved=$initialCwResolved cwItems=${uiState.continueWatchingItems.size} addons=${uiState.installedAddonsCount}")
-            homeStableGateReleased = true
-        }
+        if (hasInstalledAddons) addonsSeen = true
     }
-
-    LaunchedEffect(Unit) {
-        // Safety timeout — if catalogs and CW haven't loaded within this
-        // window, show whatever is available.  Covers edge cases like
-        // clean cache (addons loading from remote sync) and users with
-        // no addons at all.
-        delay(HOME_STABLE_GATE_TIMEOUT_MS)
-        if (!homeStableGateReleased) {
-            Log.d("HomeGate", "RELEASE timeout: isLoading=${uiState.isLoading} cwResolved=$initialCwResolved catalogs=$hasCatalogContent catalogsExpected=${uiState.homeCatalogsExpected} collections=${uiState.collectionsLoaded} addonsSeen=$addonsSeen cwItems=${uiState.continueWatchingItems.size}")
-            homeStableGateReleased = true
-        }
+    val homeStableGateReleased = rememberHomeGateReleased(homeGateIsReady) { timedOut ->
+        Log.d("HomeGate", "RELEASE${if (timedOut) " timeout" else ""}: isLoading=${uiState.isLoading} cwResolved=$initialCwResolved cwDrawn=${uiState.continueWatchingDrawn(modernPresentation)} cwItems=${uiState.continueWatchingItems.size} catalogs=$hasCatalogContent catalogsExpected=${uiState.homeCatalogsExpected} catalogsSettled=${uiState.firstCatalogsSettled} collections=${uiState.collectionsLoaded} addonsSeen=$addonsSeen addons=${uiState.installedAddonsCount}")
     }
 
     val noAddonsError = stringResource(R.string.home_error_no_addons)
     val noCatalogAddonsError = stringResource(R.string.home_error_no_catalog_addons)
-    val hasAnyContent = uiState.catalogRows.isNotEmpty() ||
-        (uiState.continueWatchingEnabled && uiState.continueWatchingItems.isNotEmpty()) ||
-        uiState.heroItems.isNotEmpty() ||
-        hasCollectionContent
-    val showStartupLoader = when {
-        !uiState.layoutPreferencesReady -> true
-        uiState.isLoading && !hasAnyContent -> true
-        uiState.error == noAddonsError && uiState.catalogRows.isEmpty() -> !homeStableGateReleased
-        uiState.error == noCatalogAddonsError && uiState.catalogRows.isEmpty() && !hasCollectionContent && !hasHeroContent -> !homeStableGateReleased
-        uiState.error != null && uiState.catalogRows.isEmpty() -> false
-        !uiState.isLoading && !hasAnyContent -> !homeStableGateReleased
-        else -> !homeStableGateReleased || !modernPresentationReady || !showHomeContentWithAnimation
-    }
+    val surface = homeSurface(
+        uiState = uiState,
+        noAddonsError = noAddonsError,
+        noCatalogAddonsError = noCatalogAddonsError,
+        gateReleased = homeStableGateReleased,
+        presentationReady = modernPresentationReady
+    )
+    val showStartupLoader = surface == HomeSurface.LOADING ||
+        (surface == HomeSurface.CONTENT && !showHomeContentWithAnimation)
 
     // Reports the home screen as fully drawn once it leaves the loading state so startup timing is measurable and post-launch work can be deferred.
     ReportDrawnWhen { !showStartupLoader }
@@ -170,98 +149,83 @@ fun HomeScreen(
     Box(
         modifier = Modifier.fillMaxSize()
     ) {
-        when {
-            // Nothing drawn here: the startup loader below covers these states.
-            !uiState.layoutPreferencesReady -> {}
+        when (surface) {
+            // Nothing drawn here: the startup loader below covers it.
+            HomeSurface.LOADING -> {}
 
-            uiState.isLoading && !hasAnyContent -> {}
+            HomeSurface.NO_ADDONS -> MarqueeHomeMessage(
+                title = noAddonsError,
+                body = AnnotatedString(stringResource(R.string.home_empty_no_addons_body)),
+                action = HomeMessageAction.OPEN_ADDONS,
+                onAction = onNavigateToAddons
+            )
 
-            uiState.error == noAddonsError && uiState.catalogRows.isEmpty() -> {
-                if (homeStableGateReleased) {
-                    MarqueeHomeMessage(
-                        title = noAddonsError,
-                        body = AnnotatedString(stringResource(R.string.home_empty_no_addons_body)),
-                        action = HomeMessageAction.OPEN_ADDONS,
-                        onAction = onNavigateToAddons
-                    )
-                }
-            }
+            HomeSurface.NO_CATALOG_ADDONS -> MarqueeHomeMessage(
+                title = noCatalogAddonsError,
+                body = AnnotatedString(stringResource(R.string.home_empty_no_catalog_addons_body)),
+                action = HomeMessageAction.OPEN_ADDONS,
+                onAction = onNavigateToAddons
+            )
 
-            uiState.error == noCatalogAddonsError && uiState.catalogRows.isEmpty() && !hasCollectionContent && !hasHeroContent -> {
-                if (homeStableGateReleased) {
-                    MarqueeHomeMessage(
-                        title = noCatalogAddonsError,
-                        body = AnnotatedString(stringResource(R.string.home_empty_no_catalog_addons_body)),
-                        action = HomeMessageAction.OPEN_ADDONS,
-                        onAction = onNavigateToAddons
-                    )
-                }
-            }
+            HomeSurface.ERROR -> MarqueeHomeMessage(
+                title = stringResource(R.string.home_error_title),
+                body = errorStateText(uiState.error.orEmpty()),
+                action = HomeMessageAction.RETRY,
+                onAction = { viewModel.onEvent(HomeEvent.OnRetry) }
+            )
 
-            uiState.error != null && uiState.catalogRows.isEmpty() -> {
-                MarqueeHomeMessage(
-                    title = stringResource(R.string.home_error_title),
-                    body = errorStateText(uiState.error.orEmpty()),
-                    action = HomeMessageAction.RETRY,
-                    onAction = { viewModel.onEvent(HomeEvent.OnRetry) }
-                )
-            }
+            HomeSurface.EMPTY -> MarqueeHomeMessage(
+                title = stringResource(R.string.home_empty_no_catalogs_title),
+                body = AnnotatedString(stringResource(R.string.home_empty_no_catalogs_body)),
+                action = HomeMessageAction.RETRY,
+                onAction = { viewModel.onEvent(HomeEvent.OnRetry) }
+            )
 
-            !uiState.isLoading && !hasAnyContent -> {
-                // Don't show "no catalogs" until the stable gate has released:
-                // addons may still be loading from remote after a cache clear.
-                if (homeStableGateReleased) {
-                    MarqueeHomeMessage(
-                        title = stringResource(R.string.home_empty_no_catalogs_title),
-                        body = AnnotatedString(stringResource(R.string.home_empty_no_catalogs_body)),
-                        action = HomeMessageAction.RETRY,
-                        onAction = { viewModel.onEvent(HomeEvent.OnRetry) }
-                    )
-                }
-            }
+            HomeSurface.LIMITED -> MarqueeHomeMessage(
+                title = stringResource(R.string.home_limited_title),
+                body = AnnotatedString(stringResource(R.string.home_limited_body)),
+                action = HomeMessageAction.RETRY,
+                onAction = { viewModel.onEvent(HomeEvent.OnRetry) }
+            )
 
-            else -> {
-                // On first launch, wait for stable content before revealing home.
-                // Once released, never go back to loading (homeStableGateReleased is rememberSaveable).
-                if (homeStableGateReleased && modernPresentationReady) {
-                    // Flip showHomeContentWithAnimation on the next frame so
-                    // AnimatedVisibility can run its enter transition.
-                    LaunchedEffect(Unit) {
-                        if (!showHomeContentWithAnimation) {
-                            kotlinx.coroutines.yield()
-                            showHomeContentWithAnimation = true
-                        }
+            HomeSurface.CONTENT -> {
+                // Flip showHomeContentWithAnimation on the next frame so
+                // AnimatedVisibility can run its enter transition.
+                LaunchedEffect(Unit) {
+                    if (!showHomeContentWithAnimation) {
+                        kotlinx.coroutines.yield()
+                        showHomeContentWithAnimation = true
                     }
-                    LaunchedEffect(showHomeContentWithAnimation) {
-                        if (showHomeContentWithAnimation) {
-                            hasShownInitialHomeContent = true
-                        }
+                }
+                LaunchedEffect(showHomeContentWithAnimation) {
+                    if (showHomeContentWithAnimation) {
+                        hasShownInitialHomeContent = true
                     }
-                    AnimatedVisibility(
-                        visible = showHomeContentWithAnimation,
-                        enter = if (hasShownInitialHomeContent) {
-                            EnterTransition.None
-                        } else {
-                            fadeIn(animationSpec = tween(320)) +
-                                slideInVertically(
-                                    initialOffsetY = { it / 24 },
-                                    animationSpec = tween(320)
-                                )
-                        }
-                    ) {
-                        ModernHomeRoute(
-                            viewModel = viewModel,
-                            uiState = uiState,
-                            onNavigateToDetail = onNavigateToDetailStable,
-                            onContinueWatchingClick = onContinueWatchingClickStable,
-                            onContinueWatchingStartFromBeginning = onContinueWatchingStartFromBeginningStable,
-                            onContinueWatchingPlayManually = onContinueWatchingPlayManuallyStable,
-                            showContinueWatchingManualPlayOption = effectiveAutoplayEnabled,
-                            onNavigateToFolderDetail = onNavigateToFolderDetailStable,
-                            isCatalogItemWatched = isCatalogItemWatched,
-                            onCatalogItemLongPress = onCatalogItemLongPress
-                        )
+                }
+                AnimatedVisibility(
+                    visible = showHomeContentWithAnimation,
+                    enter = if (hasShownInitialHomeContent) {
+                        EnterTransition.None
+                    } else {
+                        fadeIn(animationSpec = tween(320)) +
+                            slideInVertically(
+                                initialOffsetY = { it / 24 },
+                                animationSpec = tween(320)
+                            )
                     }
+                ) {
+                    ModernHomeRoute(
+                        viewModel = viewModel,
+                        uiState = uiState,
+                        onNavigateToDetail = onNavigateToDetailStable,
+                        onContinueWatchingClick = onContinueWatchingClickStable,
+                        onContinueWatchingStartFromBeginning = onContinueWatchingStartFromBeginningStable,
+                        onContinueWatchingPlayManually = onContinueWatchingPlayManuallyStable,
+                        showContinueWatchingManualPlayOption = effectiveAutoplayEnabled,
+                        onNavigateToFolderDetail = onNavigateToFolderDetailStable,
+                        isCatalogItemWatched = isCatalogItemWatched,
+                        onCatalogItemLongPress = onCatalogItemLongPress
+                    )
                 }
             }
         }

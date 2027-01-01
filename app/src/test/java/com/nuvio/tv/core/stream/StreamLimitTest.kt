@@ -6,6 +6,8 @@ import com.nuvio.tv.core.assessment.ServiceNetworkTables
 import com.nuvio.tv.core.assessment.ServiceTable
 import com.nuvio.tv.domain.model.AioStreamData
 import com.nuvio.tv.domain.model.Stream
+import com.nuvio.tv.domain.model.StreamBehaviorHints
+import com.nuvio.tv.domain.model.UsenetRow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -155,6 +157,21 @@ class StreamLimitTest {
         val atFigure = verdict(stream(sizeBytes = 27_000_000_000L), settings = manual.copy(manualMbps = 60))!!
         assertEquals(60.0, atFigure.estimateMbps, 0.0)
         assertFalse(atFigure.hidden)
+    }
+
+    @Test
+    fun `a built-in Usenet row is never judged by the network test, but manual judges it by size`() {
+        // Spec 163 F7.1: no URL (the player resolves its target), so no table could reach it; said by its own branch.
+        val usenet = Stream(
+            name = "Usenet 2160p · Geek", title = "Film.2160p.WEB-DL", description = null, url = null, ytId = null,
+            infoHash = null, fileIdx = null, externalUrl = null,
+            behaviorHints = StreamBehaviorHints(null, null, null, null, videoSize = 60_000_000_000L, filename = "Film.2160p.WEB-DL"),
+            addonName = "Usenet", addonLogo = null, usenet = UsenetRow("ab".repeat(16), 0L, "Geek")
+        )
+        assertNull(verdict(usenet))
+        val manual = verdict(usenet, settings = StreamLimitSettings(StreamLimitMode.MANUAL, manualMbps = 40))!!
+        assertTrue(manual.hidden)
+        assertNull(manual.source)
     }
 
     @Test

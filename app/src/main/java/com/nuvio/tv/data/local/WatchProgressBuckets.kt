@@ -59,3 +59,17 @@ internal fun mergeWatchProgressBuckets(
         putAll(recent)
     }
 }
+
+/**
+ * The values of [mergeWatchProgressBuckets] in its exact order (archive's keys first, each with
+ * recent's value when recent has the key, then recent's own keys), without building the map
+ * (Spec 180 S4: per-title readers scan this on every progress save).
+ */
+internal inline fun forEachMergedProgress(
+    recent: Map<String, WatchProgress>,
+    archive: Map<String, WatchProgress>,
+    action: (WatchProgress) -> Unit
+) {
+    for ((key, value) in archive) action(recent[key] ?: value)
+    for ((key, value) in recent) if (key !in archive) action(value)
+}

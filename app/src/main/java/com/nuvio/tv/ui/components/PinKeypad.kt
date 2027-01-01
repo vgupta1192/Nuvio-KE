@@ -13,6 +13,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -24,7 +25,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
@@ -53,38 +56,42 @@ fun PinKeypad(
     modifier: Modifier = Modifier
 ) {
     val tokens = NuvioTheme.marquee.profiles
-    Column(
-        modifier = modifier.graphicsLayer { alpha = if (enabled) 1f else tokens.keyDisabledAlpha },
-        verticalArrangement = Arrangement.spacedBy(tokens.keyGap)
-    ) {
-        KeypadRows.forEach { row ->
-            Row(horizontalArrangement = Arrangement.spacedBy(tokens.keyGap)) {
-                row.forEach { key ->
-                    when (key) {
-                        ' ' -> Spacer(Modifier.size(tokens.keyWidth, tokens.keyHeight))
-                        BACKSPACE -> PinKey(
-                            enabled = enabled,
-                            description = stringResource(R.string.dpad_setup_pin_backspace),
-                            onClick = onBackspace
-                        ) { focused ->
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Backspace,
-                                contentDescription = null,
-                                tint = if (focused) NuvioPrimitives.black else NuvioPrimitives.white,
-                                modifier = Modifier.size(tokens.keyIconSize)
-                            )
-                        }
-                        else -> PinKey(
-                            enabled = enabled,
-                            description = key.toString(),
-                            onClick = { onDigit(key) },
-                            modifier = if (key == '5') Modifier.focusRequester(initialFocus) else Modifier
-                        ) { focused ->
-                            Text(
-                                text = key.toString(),
-                                style = NuvioTheme.textStyles.pinKey,
-                                color = if (focused) NuvioPrimitives.black else NuvioPrimitives.white
-                            )
+    // A keypad is a fixed grid read by position: 1 2 3 from the left in every language, as Android's own PIN pad
+    // (Spec 192 D19 PIN1).
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Column(
+            modifier = modifier.graphicsLayer { alpha = if (enabled) 1f else tokens.keyDisabledAlpha },
+            verticalArrangement = Arrangement.spacedBy(tokens.keyGap)
+        ) {
+            KeypadRows.forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(tokens.keyGap)) {
+                    row.forEach { key ->
+                        when (key) {
+                            ' ' -> Spacer(Modifier.size(tokens.keyWidth, tokens.keyHeight))
+                            BACKSPACE -> PinKey(
+                                enabled = enabled,
+                                description = stringResource(R.string.dpad_setup_pin_backspace),
+                                onClick = onBackspace
+                            ) { focused ->
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Backspace,
+                                    contentDescription = null,
+                                    tint = if (focused) NuvioPrimitives.black else NuvioPrimitives.white,
+                                    modifier = Modifier.size(tokens.keyIconSize)
+                                )
+                            }
+                            else -> PinKey(
+                                enabled = enabled,
+                                description = key.toString(),
+                                onClick = { onDigit(key) },
+                                modifier = if (key == '5') Modifier.focusRequester(initialFocus) else Modifier
+                            ) { focused ->
+                                Text(
+                                    text = key.toString(),
+                                    style = NuvioTheme.textStyles.pinKey,
+                                    color = if (focused) NuvioPrimitives.black else NuvioPrimitives.white
+                                )
+                            }
                         }
                     }
                 }

@@ -226,8 +226,12 @@ class LiveSourceManager internal constructor(
      */
     suspend fun loadChannels() {
         store.load()
-        channels.load()
-        metadata.load()
+        coroutineScope {
+            val channelsLoad = async { channels.load() }
+            val metadataLoad = async { metadata.load() }
+            channelsLoad.await()
+            metadataLoad.await()
+        }
         retireGuides()
         if (!loginsSwept) sweepLogins()
     }
@@ -670,15 +674,16 @@ class LiveSourceManager internal constructor(
     /**
      * Refreshes every source [isStale] calls stale, one at a time (each takes the lock on its
      * own, so a removal can slip in between), after the iptv-org metadata when there are channel
-     * sources (L5c, every 3 days) so guide match counts see its names. Called on Live TV open,
+     * sources (L5c, every 3 days) so guide match counts see its names. Called each time Live TV shows,
      * off the UI path (D14). The channels it saves publish once, when it ends (Spec 115 D4: one
      * lineup re-derivation per refresh); guides publish as each is saved, so each old snapshot is
-     * freed at once. Any other channel write meanwhile publishes at once.
+     * freed at once. Any other channel write meanwhile publishes at once. [mayContinue] is asked before each
+     * source: false ends the pass there (Spec 146: no download starts once the screen has left for a movie).
      */
-    suspend fun refreshStale() {
+    suspend fun refreshStale(mayContinue: () -> Boolean = { true }) {
         unloadGate.withLock { refreshing++ }
         try {
-            refreshStaleCounted()
+            refreshStaleCounted(mayContinue)
         } finally {
             withContext(NonCancellable) { unloadGate.withLock { refreshing-- } }
         }
@@ -705,7 +710,7 @@ class LiveSourceManager internal constructor(
     }
 
     /** [refreshStale]'s work, run while it is counted in [refreshing] (so [unload] keeps out). */
-    private suspend fun refreshStaleCounted() {
+    private suspend fun refreshStaleCounted(mayContinue: () -> Boolean) {
         load()
         // Only playlists, Xtream logins and the pack carry tvg-ids to enrich; Stremio channels have provider ids.
         if (store.sources.value.any { it.kind == SourceKind.M3U || it.kind == SourceKind.PACK || it.kind == SourceKind.XTREAM }) {
@@ -713,6 +718,7 @@ class LiveSourceManager internal constructor(
         }
         try {
             for (id in store.sources.value.map { it.id }) {
+                if (!mayContinue()) break
                 // Re-checked under the lock: an overlapping call may have refreshed it meanwhile.
                 mutex.withLock {
                     val source = store.get(id) ?: return@withLock
@@ -927,15 +933,25 @@ class LiveSourceManager internal constructor(
      * that like a failed stream. Spec 147 F27: [channel] may be a screen's stale copy, so its source
      * and its current streams are read here: a removed source's channel throws [SOURCE_GONE] whatever
      * its kind (its stored Xtream URL carries the login), and an edited login's channel plays its
-     * new URL, not the copy's.
+     * new URL, not the copy's. What the answered URLs say about the channel's guide id is kept for the
+     * matcher (Spec 176 G1), and a failed write of that never fails the tune.
      */
     suspend fun streamsFor(channel: Channel): List<LiveStream> {
         val source = store.get(channel.sourceId) ?: throw SourceFetchException(SOURCE_GONE)
         val providerId = channel.providerId ?: return channels.latest()
             .firstOrNull { it.key == channel.key && it.sourceId == channel.sourceId }?.streams
             ?: throw SourceFetchException(SOURCE_GONE)
-        return withTimeoutOrNull(STREAM_LOOKUP_MS) { stremio.streams(source.url, providerId) }
-            ?: throw SourceFetchException("Addon did not answer")
+        val streams = withTimeoutOrNull(STREAM_LOOKUP_MS) { stremio.streams(source.url, providerId) }
+            ?: throw SourceFetchException(SourceReason.ADDON_NO_ANSWER)
+        val tokens = ChannelIdentity.providerTokens(streams)
+        if (tokens.isNotEmpty()) {
+            try {
+                channels.learnProviderIds(channel.key, tokens)
+            } catch (e: IOException) {
+                logFailure("learn provider ids", e)
+            }
+        }
+        return streams
     }
 
     private suspend fun save(source: LiveSource, loaded: Loaded, publish: Boolean = true) = when (loaded) {
@@ -997,12 +1013,12 @@ class LiveSourceManager internal constructor(
 
     private fun emptyReason(loaded: Loaded): String? = when (loaded) {
         is Loaded.Channels if loaded.list.isEmpty() -> when {
-            loaded.addonName != null -> "No channels in this addon"
-            loaded.account != null -> "No live channels on this account"
-            else -> "No channels in this playlist"
+            loaded.addonName != null -> SourceReason.EMPTY_ADDON.key
+            loaded.account != null -> SourceReason.EMPTY_ACCOUNT.key
+            else -> SourceReason.EMPTY_PLAYLIST.key
         }
-        is Loaded.Guide if loaded.snapshot.channels.isEmpty() -> "No channels in this guide"
-        is Loaded.Pack if loaded.channels.isEmpty() -> "No channels in the channel pack"
+        is Loaded.Guide if loaded.snapshot.channels.isEmpty() -> SourceReason.EMPTY_GUIDE.key
+        is Loaded.Pack if loaded.channels.isEmpty() -> SourceReason.EMPTY_PACK.key
         else -> null
     }
 
@@ -1010,9 +1026,9 @@ class LiveSourceManager internal constructor(
         if (loaded is Loaded.Guide && !loaded.snapshot.complete) GUIDE_INCOMPLETE else null
 
     private fun noLongerReason(kind: SourceKind): String = when (kind) {
-        SourceKind.M3U -> "No longer an M3U playlist"
-        SourceKind.XMLTV -> "No longer an XMLTV guide"
-        SourceKind.STREMIO -> "No longer a Stremio addon"
+        SourceKind.M3U -> SourceReason.NO_LONGER_M3U.key
+        SourceKind.XMLTV -> SourceReason.NO_LONGER_XMLTV.key
+        SourceKind.STREMIO -> SourceReason.NO_LONGER_STREMIO.key
         SourceKind.PACK -> ChannelPack.FORMAT_CHANGED
         // Never fetched by URL ([refreshLocked] lists it through the adapter).
         SourceKind.XTREAM -> XtreamAdapter.NOT_XTREAM
@@ -1063,11 +1079,11 @@ class LiveSourceManager internal constructor(
         e is SourceFetchException -> e.message ?: UNRECOGNISED
         saving -> {
             logFailure("save", e)
-            "Could not save (${e.javaClass.simpleName})"
+            SourceReason.SAVE_FAILED.key(e.javaClass.simpleName)
         }
         else -> {
             logFailure("fetch", e)
-            "Network error (${e.javaClass.simpleName})"
+            SourceReason.NETWORK_ERROR.key(e.javaClass.simpleName)
         }
     }
 
@@ -1085,7 +1101,7 @@ class LiveSourceManager internal constructor(
          * suggested). One guide since Spec 55 S4 (D16): epg.pw India was dropped, its times 8 h late.
          */
         val INDIA_GUIDES = listOf(
-            guideRecord("preset-free-epg-in", "free-epg.de India", "https://www.free-epg.de/api/epg/in.xml.gz", "in")
+            countryGuide("preset-free-epg-in", "free-epg.de", "India", "https://www.free-epg.de/api/epg/in.xml.gz", "in")
         )
 
         /**
@@ -1132,19 +1148,35 @@ class LiveSourceManager internal constructor(
                 "au",
                 listOf(
                     openEpg("au", "australia", "Australia"),
-                    guideRecord("preset-mjh-au", "i.mjh.nz Australia", "https://i.mjh.nz/au/all/epg.xml.gz", "au")
+                    countryGuide("preset-mjh-au", "i.mjh.nz", "Australia", "https://i.mjh.nz/au/all/epg.xml.gz", "au")
                 ),
                 country = "au"
             ),
             GuidePreset("nz", listOf(openEpg("nz", "newzealand", "New Zealand")), country = "nz")
         )
 
-        private fun openEpg(country: String, file: String, countryName: String) = guideRecord(
+        /**
+         * The country preset guides by id, as first stored; a record still under this name is shown as its provider
+         * and its country in the app language (`live_tv_guide_preset_name`), a renamed one as stored.
+         */
+        val PRESET_COUNTRY_GUIDES: Map<String, LiveSource> =
+            GUIDE_PRESETS.flatMap { it.guides }.filter { it.country != null }.associateBy { it.id }
+
+        private fun openEpg(country: String, file: String, countryName: String) = countryGuide(
             "preset-open-epg-$country",
-            "open-epg $countryName",
+            "open-epg",
+            countryName,
             "https://www.open-epg.com/files/$file.xml.gz",
             country
         )
+
+        /**
+         * A country preset guide, stored as "<provider> <English country>" with a one-word [provider] (the name in
+         * `sources.json`; never change it, or stored records stop matching the default). [PRESET_COUNTRY_GUIDES] lets
+         * the screen name its country in the app language (Spec 192 T1c.3).
+         */
+        private fun countryGuide(id: String, provider: String, englishCountry: String, url: String, country: String) =
+            guideRecord(id, "$provider $englishCountry", url, country)
 
         private fun guideRecord(id: String, name: String, url: String, country: String?) =
             LiveSource(id = id, kind = SourceKind.XMLTV, name = name, url = url, addedAtMs = 0, country = country)
@@ -1172,7 +1204,7 @@ class LiveSourceManager internal constructor(
                 if (r < 0) break
                 n += r
             }
-            if (n > max) throw SourceFetchException("Larger than expected")
+            if (n > max) throw SourceFetchException(SourceReason.LARGER_THAN_EXPECTED)
             return String(bytes, 0, n, Charsets.UTF_8)
         }
 
@@ -1185,18 +1217,19 @@ class LiveSourceManager internal constructor(
         /** Guides: a cut-short snapshot is retried this long after its refresh. */
         const val GUIDE_MARGIN_MS = 60L * 60 * 1000
 
-        private const val UNRECOGNISED = "Not a playlist, guide or Stremio addon"
-        private const val ALREADY_ADDED = "Already added"
-        const val XTREAM_FILL_IN = "Fill in server, username and password"
+        // Reasons as their stored keys (SourceReason); the screen shows them through shownSourceReason.
+        private val UNRECOGNISED = SourceReason.UNRECOGNISED.key
+        private val ALREADY_ADDED = SourceReason.ALREADY_ADDED.key
+        val XTREAM_FILL_IN = SourceReason.XTREAM_FILL_IN.key
         /** A restored or damaged list holds the record but not its login (logins stay off backups, Spec 109 Q3). */
-        const val XTREAM_LOGIN_MISSING = "Login not on this TV; use Edit login"
+        val XTREAM_LOGIN_MISSING = SourceReason.XTREAM_LOGIN_MISSING.key
+        private val NOT_WEB_ADDRESS = SourceReason.NOT_WEB_ADDRESS.key
         /** Edit login with the password left unchanged and a new server: the stored one goes only to its own server. */
-        private const val NOT_WEB_ADDRESS = "Not a web address"
-        const val XTREAM_RETYPE_PASSWORD = "Type the password again for the new server"
+        val XTREAM_RETYPE_PASSWORD = SourceReason.XTREAM_RETYPE_PASSWORD.key
         /** An edit of a source removed meanwhile. */
-        const val SOURCE_GONE = "Source removed"
+        val SOURCE_GONE = SourceReason.SOURCE_GONE.key
         /** A guide refresh that kept part of a cut-short file (Sources shows it as partial, not failed). */
-        internal const val GUIDE_INCOMPLETE = "Guide file incomplete; kept what was read"
+        internal val GUIDE_INCOMPLETE = SourceReason.GUIDE_INCOMPLETE.key
         private const val TAG = "LiveSourceManager"
         private val COUNTRY_STEM = Regex("""(?:^|[_.-])([A-Za-z]{2})\d?$""")
 
@@ -1249,14 +1282,14 @@ class LiveSourceManager internal constructor(
 
         /**
          * Spec 92 W2: how far before local midnight a guide parse starts, the largest positive guide shift
-         * among [channels] (`tvg-shift`, [GuideShift.of] with each source's header shift), 0 for none. A
+         * among [channels] ([GuideShift.lookBackOf]: `tvg-shift` with each source's header shift, a "+1" channel's hour), 0 for none. A
          * channel shifted +N h shows the guide's programme from N h ago, so after local midnight its
          * current programme is yesterday's in guide time; without these hours it showed nothing. At most
-         * [GuideShift]'s 24 h. Read at parse time: a shift added later counts from the next guide refresh.
+         * [GuideShift]'s 24 h, 25 for a "+1" channel. Read at parse time: a shift added later counts from the next guide refresh.
          */
         internal fun guideLookBackMs(channels: List<Channel>, sources: List<LiveSource>): Long {
             val headers = GuideShift.headerShifts(sources.associate { it.id to it.playlistAttrs })
-            return channels.maxOfOrNull { GuideShift.of(it, headers[it.sourceId] ?: 0L) }?.coerceAtLeast(0L) ?: 0L
+            return channels.maxOfOrNull { GuideShift.lookBackOf(it, headers[it.sourceId] ?: 0L) }?.coerceAtLeast(0L) ?: 0L
         }
 
         /** Where a guide parse's window starts: [dayStartMs] ([dayWindow]'s start) less [lookBackMs]. */

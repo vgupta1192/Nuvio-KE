@@ -17,7 +17,13 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 @Serializable
-internal data class HiddenFile(val version: Int = 1, val keys: Set<String> = emptySet())
+internal data class HiddenFile(val version: Int = 1, val keys: Set<String> = emptySet()) {
+    /** Keys saved by 1.4.0 or older could hold a stream address ([addressFreeKey]). */
+    fun addressFree(): HiddenFile {
+        val hash = AddressHash()
+        return copy(keys = keys.mapTo(LinkedHashSet()) { addressFreeKey(it, hash) })
+    }
+}
 
 /**
  * Channels the household hid (D16 "Hide channel"; unhidden from Sources > Hidden channels), by
@@ -30,9 +36,14 @@ class HiddenChannelStore internal constructor(dir: File, private val io: Corouti
     @Inject
     constructor(@ApplicationContext context: Context) : this(File(context.filesDir, "livetv"), Dispatchers.IO)
 
-    private val file = JsonFile(File(dir, "hidden.json"), HiddenFile.serializer())
+    private val path = File(dir, "hidden.json")
+    private val file = JsonFile(path, HiddenFile.serializer())
     private val mutex = Mutex()
     private var loaded = false
+
+    /** As `SourceStore.unreadable`: the file was there at load but could not be read, so [keys] is empty until a write. */
+    @Volatile var unreadable = false
+        private set
 
     private val _keys = MutableStateFlow<Set<String>>(emptySet())
     val keys: StateFlow<Set<String>> = _keys.asStateFlow()
@@ -50,6 +61,7 @@ class HiddenChannelStore internal constructor(dir: File, private val io: Corouti
             } catch (_: IOException) {
                 return@withLock false
             }
+            unreadable = false
             _keys.value = updated
             true
         }
@@ -57,7 +69,9 @@ class HiddenChannelStore internal constructor(dir: File, private val io: Corouti
 
     private fun ensureLoaded() {
         if (loaded) return
-        _keys.value = file.read()?.keys.orEmpty()
+        val stored = file.read()
+        unreadable = stored == null && path.exists()
+        _keys.value = stored?.addressFree()?.keys.orEmpty()
         loaded = true
     }
 }

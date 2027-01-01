@@ -22,9 +22,14 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import org.junit.Rule
+import com.nuvio.tv.DefaultLocaleRule
 
 /** Spec 33 D8: the first-launch decision, the tuned signal and the welcome card's text. */
 class DeviceWelcomeTest {
+
+    @get:Rule
+    val locale = DefaultLocaleRule()
 
     private val stringNames: Map<Int, String> by lazy {
         R.string::class.java.fields.associate { it.getInt(null) to it.name }

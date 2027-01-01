@@ -14,6 +14,7 @@ import com.nuvio.tv.core.network.tls.isAddonCertificateFailure
 import com.nuvio.tv.core.util.safeHost
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
 import java.io.File
 import java.io.IOException
 import javax.inject.Inject
@@ -89,7 +90,7 @@ class SubtitleFileCache @Inject constructor(
                     return@executeCancellable false
                 }
 
-                val bodyBytes = cappedBytes(response.body)
+                val bodyBytes = cappedSubtitleBytes(response.body)
                 val normalizedText = SubtitleCharsetDetector.decode(bodyBytes, languageHint = input.lang)
                 val sanitizedText = com.nuvio.tv.core.player.SubtitleMojibakeSanitizer.sanitize(normalizedText).toString()
                 file.writeText(sanitizedText, Charsets.UTF_8)
@@ -116,24 +117,6 @@ class SubtitleFileCache @Inject constructor(
             file.delete()
             null
         }
-    }
-
-    /**
-     * Reads the subtitle body capped at [MAX_SUBTITLE_BYTES]: the URL is
-     * addon-supplied and untrusted (W2.2 class), and the old
-     * `response.body.bytes()` heap-buffered whatever the host served.
-     */
-    private fun cappedBytes(body: okhttp3.ResponseBody): ByteArray {
-        val buffer = Buffer()
-        body.source().use { source ->
-            while (!source.exhausted()) {
-                source.read(buffer, 64 * 1024)
-                if (buffer.size > MAX_SUBTITLE_BYTES) {
-                    throw IOException("Subtitle exceeds ${MAX_SUBTITLE_BYTES / 1_000_000}MB cap")
-                }
-            }
-        }
-        return buffer.readByteArray()
     }
 
     /**
@@ -167,8 +150,31 @@ class SubtitleFileCache @Inject constructor(
     companion object {
         private const val TAG = "SubtitleFileCache"
         private const val SUBTITLE_CACHE_DIR = "subtitles"
-
-        /** Subtitles are text; anything past 10MB from an addon URL is abuse. */
-        internal const val MAX_SUBTITLE_BYTES = 10_000_000L
     }
 }
+
+/** Subtitles are text; anything past 10MB from an addon URL is abuse. */
+internal const val MAX_SUBTITLE_BYTES = 10_000_000L
+
+/**
+ * Reads a subtitle body capped at [MAX_SUBTITLE_BYTES]: the URL is addon-supplied and untrusted
+ * (W2.2 class), and `body.bytes()` would buffer on the heap whatever the host serves.
+ */
+internal fun cappedSubtitleBytes(body: ResponseBody): ByteArray {
+    val buffer = Buffer()
+    body.source().use { source ->
+        while (!source.exhausted()) {
+            source.read(buffer, 64 * 1024)
+            if (buffer.size > MAX_SUBTITLE_BYTES) {
+                throw SubtitleTooLargeException()
+            }
+        }
+    }
+    return buffer.readByteArray()
+}
+
+/**
+ * The body passed [MAX_SUBTITLE_BYTES]; asking again gives the same body, so it is not retried. No message: Manual
+ * sync shows an exception's message as it is, and without one its own translated line.
+ */
+internal class SubtitleTooLargeException : IOException()

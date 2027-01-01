@@ -3,11 +3,15 @@ package com.nuvio.tv.core.player
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import com.nuvio.tv.core.util.RealUiStrings
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.Rule
+import com.nuvio.tv.DefaultLocaleRule
 
 /**
  * Pins the OSD top-band badges (wave U3a; data st7: DV profile, audio output mode, frame rate; st8:
@@ -16,26 +20,37 @@ import org.junit.Test
  */
 class OsdTechInfoTest {
 
+    @get:Rule
+    val locale = DefaultLocaleRule()
+
+    @Test
+    fun `frame rate and size use the app language's separator`() {
+        Locale.setDefault(Locale.GERMANY)
+        assertEquals("23,976", frameRateLabel(23.976f))
+        assertEquals("24", frameRateLabel(24f))
+        assertEquals("23,4 GB", fileSizeLabel(25_125_558_681L))
+    }
+
     @Test
     fun `4K Dolby Vision remux reads resolution, HDR, audio, size in order`() {
         assertEquals(
             listOf("4K", "DOLBY VISION", "TRUEHD 7.1", "23.4 GB"),
-            osdTechBadges(3840, 2160, "Dolby Vision", "TrueHD", 8, 25_125_558_681L).texts()
+            osdTechBadges(RealUiStrings, 3840, 2160, "Dolby Vision", "TrueHD", 8, 25_125_558_681L).texts()
         )
     }
 
     @Test
     fun `SDR gets no HDR badge and unknown parts are left out`() {
-        assertEquals(listOf("1080p", "E-AC-3 5.1"), osdTechBadges(1920, 1080, "SDR", "E-AC-3", 6, null).texts())
-        assertEquals(listOf("720p"), osdTechBadges(1280, 720, null, null, null, 0L).texts())
-        assertEquals(emptyList<String>(), osdTechBadges(0, 0, null, null, null, null).texts())
+        assertEquals(listOf("1080p", "E-AC-3 5.1"), osdTechBadges(RealUiStrings, 1920, 1080, "SDR", "E-AC-3", 6, null).texts())
+        assertEquals(listOf("720p"), osdTechBadges(RealUiStrings, 1280, 720, null, null, null, 0L).texts())
+        assertEquals(emptyList<String>(), osdTechBadges(RealUiStrings, 0, 0, null, null, null, null).texts())
     }
 
     @Test
     fun `audio badge needs a codec and adds the layout when the channel count is known`() {
-        assertEquals(listOf("DTS-HD"), osdTechBadges(0, 0, null, "DTS-HD", null, null).texts())
-        assertEquals(listOf("FLAC 3CH"), osdTechBadges(0, 0, null, "FLAC", 3, null).texts())
-        assertEquals(emptyList<String>(), osdTechBadges(0, 0, null, null, 6, null).texts())
+        assertEquals(listOf("DTS-HD"), osdTechBadges(RealUiStrings, 0, 0, null, "DTS-HD", null, null).texts())
+        assertEquals(listOf("FLAC 3CH"), osdTechBadges(RealUiStrings, 0, 0, null, "FLAC", 3, null).texts())
+        assertEquals(emptyList<String>(), osdTechBadges(RealUiStrings, 0, 0, null, null, 6, null).texts())
     }
 
     @Test
@@ -94,8 +109,33 @@ class OsdTechInfoTest {
     }
 
     @Test
+    fun `base-layer modes assume HDR10 only for a DV or HEVC track without a transfer`() {
+        // Spec 162 S12 (A8 Y4-40): AUTO arms a base-layer mode per playback, so plain AVC lands there too.
+        val avc = MimeTypes.VIDEO_H264
+        assertEquals("HDR10", friendlyVideoHdrType(MimeTypes.VIDEO_H265, null, "HDR10_BASE_LAYER", false))
+        assertEquals("HDR10", friendlyVideoHdrType(MimeTypes.VIDEO_H265, null, "STRIP_DV", false))
+        assertEquals("HDR10", friendlyVideoHdrType(MimeTypes.VIDEO_DOLBY_VISION, null, "STRIP_DV", false))
+        assertNull(friendlyVideoHdrType(avc, null, "HDR10_BASE_LAYER", false))
+        assertNull(friendlyVideoHdrType(avc, null, "STRIP_DV", false))
+        assertEquals("SDR", friendlyVideoHdrType(avc, C.COLOR_TRANSFER_SDR, "STRIP_DV", false))
+    }
+
+    @Test
+    fun `an HDR-capable codec naming no transfer has an unknown dynamic range`() {
+        // Spec 162 S12 (A8 Y2-6): the Stats HDR row says Unknown, not SDR.
+        assertFalse(videoDynamicRangeKnown(MimeTypes.VIDEO_H265, Format.NO_VALUE))
+        assertFalse(videoDynamicRangeKnown(MimeTypes.VIDEO_AV1, Format.NO_VALUE))
+        assertFalse(videoDynamicRangeKnown(MimeTypes.VIDEO_VP9, Format.NO_VALUE))
+        assertTrue(videoDynamicRangeKnown(MimeTypes.VIDEO_H265, C.COLOR_TRANSFER_SDR))
+        assertTrue(videoDynamicRangeKnown(MimeTypes.VIDEO_H264, Format.NO_VALUE))
+        assertTrue(videoDynamicRangeKnown(MimeTypes.VIDEO_DOLBY_VISION, Format.NO_VALUE))
+        assertFalse(videoDynamicRangeKnown("Video/HEVC", Format.NO_VALUE))
+    }
+
+    @Test
     fun `st7 row names the DV profile, the audio output and the matched frame rate before the size`() {
         val badges = osdTechBadges(
+            RealUiStrings,
             3840, 2160, "Dolby Vision", "TrueHD", 8, 25_125_558_681L,
             dvProfile = "7", dvEnhancementLayer = "FEL", audioOutput = AudioOutputMode.BITSTREAM,
             frameRate = 23.976f, displayRefreshHz = 23.976f
@@ -109,17 +149,17 @@ class OsdTechInfoTest {
 
     @Test
     fun `audio badge carries every output word, and an unmatched rate has no tick`() {
-        assertEquals(listOf("TRUEHD 7.1 · MAT"), osdTechBadges(0, 0, null, "TrueHD", 8, null, audioOutput = AudioOutputMode.MAT).texts())
-        assertEquals(listOf("DTS-HD 5.1 · AC-3"), osdTechBadges(0, 0, null, "DTS-HD", 6, null, audioOutput = AudioOutputMode.AC3_TRANSCODE).texts())
-        assertEquals(listOf("TRUEHD 7.1 · PCM"), osdTechBadges(0, 0, null, "TrueHD", 8, null, audioOutput = AudioOutputMode.PCM).texts())
-        assertEquals(listOf(OsdTechBadge("23.976")), osdTechBadges(0, 0, null, null, null, null, frameRate = 23.976f))
+        assertEquals(listOf("TRUEHD 7.1 · MAT"), osdTechBadges(RealUiStrings, 0, 0, null, "TrueHD", 8, null, audioOutput = AudioOutputMode.MAT).texts())
+        assertEquals(listOf("DTS-HD 5.1 · AC-3"), osdTechBadges(RealUiStrings, 0, 0, null, "DTS-HD", 6, null, audioOutput = AudioOutputMode.AC3_TRANSCODE).texts())
+        assertEquals(listOf("TRUEHD 7.1 · PCM"), osdTechBadges(RealUiStrings, 0, 0, null, "TrueHD", 8, null, audioOutput = AudioOutputMode.PCM).texts())
+        assertEquals(listOf(OsdTechBadge("23.976")), osdTechBadges(RealUiStrings, 0, 0, null, null, null, null, frameRate = 23.976f))
     }
 
     @Test
     fun `DV badge drops an unknown layer and profile, other HDR types ignore them`() {
-        assertEquals(listOf("DOLBY VISION P8"), osdTechBadges(0, 0, "Dolby Vision", null, null, null, dvProfile = "8", dvEnhancementLayer = "unknown").texts())
-        assertEquals(listOf("DOLBY VISION"), osdTechBadges(0, 0, "Dolby Vision", null, null, null).texts())
-        assertEquals(listOf("HDR10"), osdTechBadges(0, 0, "HDR10", null, null, null, dvProfile = "7", dvEnhancementLayer = "FEL").texts())
+        assertEquals(listOf("DOLBY VISION P8"), osdTechBadges(RealUiStrings, 0, 0, "Dolby Vision", null, null, null, dvProfile = "8", dvEnhancementLayer = "unknown").texts())
+        assertEquals(listOf("DOLBY VISION"), osdTechBadges(RealUiStrings, 0, 0, "Dolby Vision", null, null, null).texts())
+        assertEquals(listOf("HDR10"), osdTechBadges(RealUiStrings, 0, 0, "HDR10", null, null, null, dvProfile = "7", dvEnhancementLayer = "FEL").texts())
     }
 
     @Test
@@ -127,8 +167,8 @@ class OsdTechInfoTest {
         assertEquals("23.976", frameRateLabel(23.976f))
         assertEquals("24", frameRateLabel(24f))
         assertEquals("29.97", frameRateLabel(29.97f))
-        assertEquals(listOf("25"), osdTechBadges(0, 0, null, null, null, null, frameRate = 25f).texts())
-        assertEquals(emptyList<String>(), osdTechBadges(0, 0, null, null, null, null, frameRate = 0f).texts())
+        assertEquals(listOf("25"), osdTechBadges(RealUiStrings, 0, 0, null, null, null, null, frameRate = 25f).texts())
+        assertEquals(emptyList<String>(), osdTechBadges(RealUiStrings, 0, 0, null, null, null, null, frameRate = 0f).texts())
     }
 
     @Test
@@ -163,6 +203,7 @@ class OsdTechInfoTest {
     @Test
     fun `st8 row turns the degraded badges amber and says what happened`() {
         val badges = osdTechBadges(
+            RealUiStrings,
             3840, 2160, "HDR10", "TrueHD", 8, 25_125_558_681L,
             dvProfile = "7", dvEnhancementLayer = "FEL", audioOutput = AudioOutputMode.PCM,
             frameRate = 23.976f, displayRefreshHz = 60f,
@@ -179,27 +220,28 @@ class OsdTechInfoTest {
     fun `audio off, safe audio and VC-1 software mark their badge`() {
         assertEquals(
             listOf(OsdTechBadge("AUDIO OFF", degraded = true)),
-            osdTechBadges(0, 0, null, null, null, null, degradations = setOf(PlaybackDegradation.AUDIO_OFF))
+            osdTechBadges(RealUiStrings, 0, 0, null, null, null, null, degradations = setOf(PlaybackDegradation.AUDIO_OFF))
         )
         assertEquals(
             listOf(OsdTechBadge("E-AC-3 5.1 · BITSTREAM", degraded = true)),
             osdTechBadges(
+                RealUiStrings,
                 0, 0, null, "E-AC-3", 6, null,
                 audioOutput = AudioOutputMode.BITSTREAM, degradations = setOf(PlaybackDegradation.AUDIO_SAFE)
             )
         )
         assertEquals(
             listOf(OsdTechBadge("1080p · SOFTWARE", degraded = true)),
-            osdTechBadges(1920, 1080, null, null, null, null, degradations = setOf(PlaybackDegradation.VC1_SOFTWARE))
+            osdTechBadges(RealUiStrings, 1920, 1080, null, null, null, null, degradations = setOf(PlaybackDegradation.VC1_SOFTWARE))
         )
     }
 
     @Test
     fun `frame rate ticks on a match and stays plain while the mismatch is not reported`() {
-        assertEquals(listOf(OsdTechBadge("24", matched = true)), osdTechBadges(0, 0, null, null, null, null, frameRate = 24f, displayRefreshHz = 48f))
+        assertEquals(listOf(OsdTechBadge("24", matched = true)), osdTechBadges(RealUiStrings, 0, 0, null, null, null, null, frameRate = 24f, displayRefreshHz = 48f))
         // Track AFR still switching: the controller holds FRAME_RATE back, so no amber yet.
-        assertEquals(listOf(OsdTechBadge("24")), osdTechBadges(0, 0, null, null, null, null, frameRate = 24f, displayRefreshHz = 60f))
-        assertEquals(listOf(OsdTechBadge("24")), osdTechBadges(0, 0, null, null, null, null, frameRate = 24f))
+        assertEquals(listOf(OsdTechBadge("24")), osdTechBadges(RealUiStrings, 0, 0, null, null, null, null, frameRate = 24f, displayRefreshHz = 60f))
+        assertEquals(listOf(OsdTechBadge("24")), osdTechBadges(RealUiStrings, 0, 0, null, null, null, null, frameRate = 24f))
         assertTrue(isFrameRateMismatch(23.976f, 60f))
         assertFalse(isFrameRateMismatch(23.976f, 24f))
         assertFalse(isFrameRateMismatch(null, 60f))

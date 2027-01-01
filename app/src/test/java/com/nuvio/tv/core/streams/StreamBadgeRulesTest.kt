@@ -167,6 +167,48 @@ class StreamBadgeRulesTest {
         assertEquals(listOf("Dolby Vision", "Atmos"), badges.map { it.name })
     }
 
+    // Spec 162 S12 (A8 Y3-17): a DTS track gets one DTS badge, the most exact.
+    private fun dtsStream(file: String) = Stream(
+        name = "4K", title = file, description = null, url = "https://example.com/a.mkv", ytId = null,
+        infoHash = null, fileIdx = null, externalUrl = null, behaviorHints = null, addonName = "Addon", addonLogo = null
+    )
+
+    private val looseDts = StreamBadgeMatcher.compile(
+        StreamBadgeRules(
+            imports = listOf(
+                StreamBadgeImport(
+                    sourceUrl = "https://example.com/loose.json",
+                    filters = listOf(
+                        StreamBadgeFilter(name = "DTS:X", pattern = "(?i)dts[-_.: ]?x\\b", imageURL = "https://cdn/dtsx.png"),
+                        StreamBadgeFilter(name = "DTS-HD MA", pattern = "(?i)dts[-_. ]?hd[-_. ]?ma", imageURL = "https://cdn/dtshdma.png"),
+                        StreamBadgeFilter(name = "DTS-HD", pattern = "(?i)dts[-_. ]?hd", imageURL = "https://cdn/dtshd.png"),
+                        StreamBadgeFilter(name = "DTS", pattern = "(?i)\\bdts\\b", imageURL = "https://cdn/dts.png"),
+                        StreamBadgeFilter(name = "5.1", pattern = "\\b5[ .]1\\b", imageURL = "https://cdn/51.png")
+                    )
+                )
+            )
+        )
+    )
+
+    private fun dtsNames(file: String) = StreamBadgeMatcher.matchedBadges(dtsStream(file), looseDts).map { it.name }
+
+    @Test
+    fun `a DTS track shows only its most exact DTS badge`() {
+        assertEquals(listOf("DTS-HD MA", "5.1"), dtsNames("The.Pianist.2002.2160p.Remux.DTS-HD.MA.5.1-GRP.mkv"))
+        assertEquals(listOf("DTS-HD", "5.1"), dtsNames("Film.2010.1080p.BluRay.DTS-HD.5.1-GRP.mkv"))
+        assertEquals(listOf("DTS", "5.1"), dtsNames("Film.2010.1080p.BluRay.DTS.5.1-GRP.mkv"))
+        assertEquals(listOf("DTS:X"), dtsNames("Film.2019.2160p.Remux.DTS-X.7.1-GRP.mkv"))
+    }
+
+    @Test
+    fun `mostExactDts leaves non-DTS badges and a lone DTS badge alone`() {
+        val atmos = StreamBadge(name = "Atmos")
+        val dts = StreamBadge(name = "DTS")
+        assertEquals(listOf(atmos, dts), StreamBadgeMatcher.mostExactDts(listOf(atmos, dts)))
+        assertEquals(listOf(StreamBadge(name = "DTS-HD MA"), atmos),
+            StreamBadgeMatcher.mostExactDts(listOf(StreamBadge(name = "DTS-HD MA"), StreamBadge(name = "DTS-HD"), atmos, dts)))
+    }
+
     @Test
     fun `matches badge filters against regular addon streams`() {
         val stream = Stream(
@@ -227,6 +269,99 @@ class StreamBadgeRulesTest {
 
         assertEquals(listOf("DV", "Atmos"), badges.map { it.name })
         assertSame(pooled, badges[0])
+    }
+
+    @Test
+    fun `matches badge filters against behaviorHints bingeGroup`() {
+        val stream = Stream(
+            name = "AIOStreams",
+            title = "Movie",
+            description = null,
+            url = "https://example.com/movie.mkv",
+            ytId = null,
+            infoHash = null,
+            fileIdx = null,
+            externalUrl = null,
+            behaviorHints = StreamBehaviorHints(
+                notWebReady = null,
+                bingeGroup = "aiostreams|2160p|DV|Atmos",
+                countryWhitelist = null,
+                proxyHeaders = null,
+                filename = null
+            ),
+            addonName = "AIOStreams",
+            addonLogo = null
+        )
+        val compiled = StreamBadgeMatcher.compile(
+            StreamBadgeRules(
+                imports = listOf(
+                    StreamBadgeImport(
+                        sourceUrl = "https://example.com/badges.json",
+                        filters = listOf(
+                            StreamBadgeFilter(name = "Dolby Vision", pattern = "DV", imageURL = "https://cdn/dv.png"),
+                            StreamBadgeFilter(name = "Atmos", pattern = "Atmos", imageURL = "https://cdn/atmos.png")
+                        )
+                    )
+                )
+            )
+        )
+
+        val badges = StreamBadgeMatcher.matchedBadges(stream, compiled)
+
+        assertEquals(listOf("Dolby Vision", "Atmos"), badges.map { it.name })
+    }
+
+    @Test
+    fun `ignores null blank and over-long bingeGroup while keeping filename matches`() {
+        val compiled = StreamBadgeMatcher.compile(
+            StreamBadgeRules(
+                imports = listOf(
+                    StreamBadgeImport(
+                        sourceUrl = "https://example.com/badges.json",
+                        filters = listOf(
+                            StreamBadgeFilter(name = "Dolby Vision", pattern = "DV", imageURL = "https://cdn/dv.png"),
+                            StreamBadgeFilter(name = "Atmos", pattern = "Atmos", imageURL = "https://cdn/atmos.png")
+                        )
+                    )
+                )
+            )
+        )
+        fun streamWithBingeGroup(bingeGroup: String?) = Stream(
+            name = "AIOStreams",
+            title = "Movie",
+            description = null,
+            url = "https://example.com/movie.mkv",
+            ytId = null,
+            infoHash = null,
+            fileIdx = null,
+            externalUrl = null,
+            behaviorHints = StreamBehaviorHints(
+                notWebReady = null,
+                bingeGroup = bingeGroup,
+                countryWhitelist = null,
+                proxyHeaders = null,
+                filename = "Movie.2026.DV.mkv"
+            ),
+            addonName = "AIOStreams",
+            addonLogo = null
+        )
+
+        assertEquals(listOf("Dolby Vision"), StreamBadgeMatcher.matchedBadges(streamWithBingeGroup(null), compiled).map { it.name })
+        assertEquals(listOf("Dolby Vision"), StreamBadgeMatcher.matchedBadges(streamWithBingeGroup("   "), compiled).map { it.name })
+
+        val atLimit = "x".repeat(1018) + "|Atmos"
+        assertEquals(1024, atLimit.length)
+        assertEquals(
+            listOf("Dolby Vision", "Atmos"),
+            StreamBadgeMatcher.matchedBadges(streamWithBingeGroup(atLimit), compiled).map { it.name }
+        )
+
+        val overLimit = "x".repeat(1019) + "|Atmos"
+        assertEquals(1025, overLimit.length)
+        assertEquals(
+            listOf("Dolby Vision"),
+            StreamBadgeMatcher.matchedBadges(streamWithBingeGroup(overLimit), compiled).map { it.name }
+        )
     }
 
     private fun badgeImport(

@@ -2,11 +2,13 @@ package com.nuvio.tv.ui.screens.collection
 
 import android.content.Context
 import androidx.lifecycle.SavedStateHandle
+import com.nuvio.tv.R
 import com.nuvio.tv.core.sync.CollectionSyncService
 import com.nuvio.tv.core.tmdb.TmdbCollectionSourceResolver
 import com.nuvio.tv.core.tmdb.TmdbSourceImportMetadata
 import com.nuvio.tv.data.local.CollectionsDataStore
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
+import com.nuvio.tv.data.remote.api.TmdbCompanySearchResult
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.AddonCatalogCollectionSource
 import com.nuvio.tv.domain.model.CatalogDescriptor
@@ -15,6 +17,7 @@ import com.nuvio.tv.domain.model.Collection
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.CollectionFolder
 import com.nuvio.tv.domain.model.FolderViewMode
+import com.nuvio.tv.domain.model.TmdbCollectionFilters
 import com.nuvio.tv.domain.model.TmdbCollectionSource
 import com.nuvio.tv.domain.model.TmdbCollectionSourceType
 import com.nuvio.tv.domain.repository.AddonRepository
@@ -47,6 +50,7 @@ class CollectionEditorViewModelTest {
     private val mainDispatcher = StandardTestDispatcher()
     private val collectionsDataStore = mockk<CollectionsDataStore>(relaxed = true)
     private val resolver = mockk<TmdbCollectionSourceResolver>(relaxed = true)
+    private val appContext = mockk<Context>(relaxed = true)
 
     @Before
     fun setUp() {
@@ -389,6 +393,58 @@ class CollectionEditorViewModelTest {
         assertTrue(viewModel.uiState.value.landscapePosters)
     }
 
+    // Spec 218 L11-09
+    @Test
+    fun `switching the source type drops the Custom filters`() = runTest {
+        val viewModel = newViewModel()
+        advanceUntilIdle()
+        viewModel.addFolder()
+        viewModel.showTmdbSourcePicker()
+        viewModel.setTmdbBuilderMode(TmdbBuilderMode.DISCOVER)
+        viewModel.setTmdbFilters(TmdbCollectionFilters(withGenres = "28", year = 1999))
+
+        viewModel.setTmdbBuilderMode(TmdbBuilderMode.PRODUCTION)
+        viewModel.addTmdbCompany(3, "Pixar")
+        advanceUntilIdle()
+
+        val source = viewModel.uiState.value.editingFolder!!.sources.single() as TmdbCollectionSource
+        assertEquals(TmdbCollectionFilters(), source.filters)
+    }
+
+    // Spec 218 L11-13
+    @Test
+    fun `a search without results says so, the next one clears the line first`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        coEvery { resolver.searchCompanies("pixr") } returns emptyList()
+        coEvery { resolver.searchCompanies("pixar") } coAnswers {
+            gate.await()
+            listOf(TmdbCompanySearchResult(id = 3, name = "Pixar"))
+        }
+        coEvery { resolver.searchCollections("sagga") } returns emptyList()
+        every { appContext.getString(R.string.search_no_results_query, any()) } answers { "none: ${secondArg<Array<Any>>().single()}" }
+        val viewModel = newViewModel()
+        advanceUntilIdle()
+
+        viewModel.setTmdbInput(" pixr ")
+        viewModel.searchTmdbCompanies()
+        advanceUntilIdle()
+        assertEquals("none: pixr", viewModel.uiState.value.tmdbSearchError)
+
+        viewModel.setTmdbInput("pixar")
+        viewModel.searchTmdbCompanies()
+        advanceUntilIdle()
+        assertEquals(null, viewModel.uiState.value.tmdbSearchError)
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(null, viewModel.uiState.value.tmdbSearchError)
+        assertEquals(1, viewModel.uiState.value.tmdbCompanyResults.size)
+
+        viewModel.setTmdbInput("sagga")
+        viewModel.searchTmdbCollections()
+        advanceUntilIdle()
+        assertEquals("none: sagga", viewModel.uiState.value.tmdbSearchError)
+    }
+
     private fun storedCollection() = Collection(
         id = "c1",
         title = "Pixar",
@@ -443,7 +499,7 @@ class CollectionEditorViewModelTest {
         every { addonRepository.getInstalledAddons() } returns flowOf(addons)
         if (stored != null) every { collectionsDataStore.collections } returns flowOf(listOf(stored))
         return CollectionEditorViewModel(
-            appContext = mockk<Context>(relaxed = true),
+            appContext = appContext,
             savedStateHandle = SavedStateHandle(listOfNotNull(stored?.let { "collectionId" to it.id }).toMap()),
             collectionsDataStore = collectionsDataStore,
             addonRepository = addonRepository,

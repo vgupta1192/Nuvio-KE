@@ -52,7 +52,7 @@ internal fun PlayerRuntimeController.maybeRecoverFrozenPicture(player: Player, p
             )
             val failure = playbackFailure(
                 cause = com.nuvio.tv.core.stream.FailureCause.FROZEN,
-                message = context.getString(R.string.player_error_playback_fallback),
+                message = textContext.getString(R.string.player_error_playback_fallback),
                 facts = FailureFacts(frozenForMs = stalledForMs)
             )
             // A source that froze mid-play: the mid-play bucket (Spec 65 P5), ranked last for a day.

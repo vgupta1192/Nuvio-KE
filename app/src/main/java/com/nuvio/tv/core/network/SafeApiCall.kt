@@ -3,6 +3,7 @@ package com.nuvio.tv.core.network
 import android.content.Context
 import com.nuvio.tv.R
 import com.nuvio.tv.core.network.tls.isAddonCertificateFailure
+import com.nuvio.tv.core.util.appLanguageContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import retrofit2.Response
@@ -22,7 +23,7 @@ suspend fun <T> safeAddonApiCall(
     apiCall: suspend () -> Response<T>
 ): NetworkResult<T> {
     return withTimeoutOrNull(timeoutMs) { safeApiCall(context, apiCall) }
-        ?: NetworkResult.Error(context.getString(R.string.network_error_addon_timeout))
+        ?: NetworkResult.Error(context.appLanguageContext().getString(R.string.network_error_addon_timeout))
 }
 
 suspend fun <T> safeApiCall(
@@ -34,7 +35,7 @@ suspend fun <T> safeApiCall(
         if (response.isSuccessful) {
             response.body()?.let {
                 NetworkResult.Success(it)
-            } ?: NetworkResult.Error(context.getString(R.string.network_error_empty_response_body))
+            } ?: NetworkResult.Error(context.appLanguageContext().getString(R.string.network_error_empty_response_body))
         } else {
             NetworkResult.Error(response.message(), response.code())
         }
@@ -46,13 +47,13 @@ suspend fun <T> safeApiCall(
             // (kotlinx prints the JSON path + input) — classify as garbage and
             // never carry the raw message into logs or user-visible errors.
             NetworkResult.Error(
-                context.getString(R.string.network_error_malformed_json),
+                context.appLanguageContext().getString(R.string.network_error_malformed_json),
                 garbage = true
             )
         } else if (e.isAddonCertificateFailure()) {
-            NetworkResult.Error(context.getString(R.string.network_error_addon_certificate), certificate = true)
+            NetworkResult.Error(context.appLanguageContext().getString(R.string.network_error_addon_certificate), certificate = true)
         } else {
-            NetworkResult.Error(e.message ?: context.getString(R.string.network_error_unknown))
+            NetworkResult.Error(e.message ?: context.appLanguageContext().getString(R.string.network_error_unknown))
         }
     }
 }
@@ -68,10 +69,10 @@ fun Throwable.isDecodeGarbage(): Boolean =
 /**
  * W2.3: a message safe to log and surface for a failed fetch. Decode
  * failures embed remote-input snippets until serialization 1.11.0 — replace
- * them with a fixed string; everything else keeps its own message (or class
- * name when null).
+ * them with a fixed string (in the app language, Spec 192 D10); everything else
+ * keeps its own message (or class name when null).
  */
-fun Throwable.sanitizedFetchMessage(): String = when {
-    isDecodeGarbage() -> "Malformed response from source"
+fun Throwable.sanitizedFetchMessage(context: Context): String = when {
+    isDecodeGarbage() -> context.appLanguageContext().getString(R.string.network_error_malformed_json)
     else -> message ?: javaClass.simpleName
 }

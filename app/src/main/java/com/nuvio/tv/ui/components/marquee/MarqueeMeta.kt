@@ -31,6 +31,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
@@ -43,10 +44,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.text.BasicText
 import androidx.tv.material3.Text
 import com.nuvio.tv.ui.components.ImdbRatingSourceLabel
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import java.util.Locale
 
 // Text blocks over artwork (spec §Screens hero/info column, §Motion): meta row, progress bar
@@ -109,22 +112,26 @@ internal fun Modifier.marqueeStaggered(enter: MarqueeEnter, index: Int): Modifie
     translationY = (1f - p) * enter.risePx
 }
 
-/** Eyebrow in the ambient accent; [accent] is read here so its tween recomposes only this leaf. */
+/**
+ * Eyebrow in the ambient accent. [accent] is read at draw through a color producer (Spec 181 P104),
+ * so its tween redraws this text without recomposing it or its parent. The offscreen layer is what
+ * tv-material 1.1.0's `Text` adds around its `BasicText` (bytecode checked), kept for parity.
+ */
 @Composable
 internal fun MarqueeEyebrow(text: String, accent: () -> Color, modifier: Modifier = Modifier) {
-    Text(
+    BasicText(
         text = text.uppercase(),
         style = NuvioTheme.textStyles.eyebrow,
-        color = accent(),
+        color = { accent() },
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = modifier
+        modifier = modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
     )
 }
 
 /** A score as shown next to its IMDb or TMDB mark (one decimal); null hides the mark. */
 internal fun formatRatingScore(rating: Number?): String? =
-    rating?.toDouble()?.takeIf { it > 0.0 }?.let { String.format(Locale.US, "%.1f", it) }
+    rating?.toDouble()?.takeIf { it > 0.0 }?.let { String.format(Locale.getDefault(), "%.1f", it) }
 
 /**
  * One meta line: [parts] then the IMDb mark + [imdb], `meta` style in `onImage2`, separated by
@@ -287,7 +294,8 @@ internal fun MarqueeTechBadge(
             append(' ')
             withStyle(SpanStyle(color = tickColor)) { append(TICK) }
         },
-        style = NuvioTheme.textStyles.techBadge,
+        // Content direction: a Latin token with a number ("11.6 GB", "DV · HDR10+") keeps its order in RTL (Spec 198 F3).
+        style = NuvioTheme.textStyles.techBadge.forContent(),
         color = if (warn) tokens.warnText else NuvioPrimitives.white,
         maxLines = 1,
         modifier = modifier

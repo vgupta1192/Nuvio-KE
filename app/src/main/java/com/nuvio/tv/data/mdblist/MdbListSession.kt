@@ -38,10 +38,13 @@ class MdbListSession(
                 }
             )
         } catch (failure: MdbListApiException) {
-            if (failure.status == 401) throw MdbListSignedOutException()
+            if (failure.status == 401) throw MdbListSignedOutException(failure)
             throw failure
         }
     }
+
+    /** The name MDBList knows this profile's account by; null when signed out. */
+    internal suspend fun accountName(profileId: Int): String? = accounts.get(profileId, TrackingProviderId.MDBLIST)?.accountName
 
     /** The profile's key while MDBList still accepts it (a revoked key is no key). */
     internal suspend fun currentKey(profileId: Int): String? =

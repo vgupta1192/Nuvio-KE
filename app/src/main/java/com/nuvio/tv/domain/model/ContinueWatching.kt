@@ -59,7 +59,15 @@ data class NextUpInfo(
     val releaseTimestamp: Long? = null,
     val isReleaseAlert: Boolean = false,
     val isNewSeasonRelease: Boolean = false,
+    val isPremiere: Boolean = false,
     val seedSeason: Int? = null,
     val seedEpisode: Int? = null,
     val contentLanguage: String? = null
 )
+
+/**
+ * Whether this Next Up entry carries a playable stream target (not an unaired premiere and has a
+ * non-blank addon [NextUpInfo.videoId]). Shared by Watch Next publishing, CW prefetch, and card
+ * click routing so unplayable entries never reach Stream or Android TV Watch Next.
+ */
+fun NextUpInfo.hasPlayableStreamTarget(): Boolean = !isPremiere && videoId.isNotBlank()

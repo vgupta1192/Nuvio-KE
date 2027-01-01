@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.GridView
@@ -88,6 +89,7 @@ import com.nuvio.tv.ui.screens.account.AccountSettingsInline
 import com.nuvio.tv.ui.screens.settings.backup.BackupSettingsContent
 import com.nuvio.tv.ui.screens.settings.trackers.TrackersSettingsContent
 import com.nuvio.tv.ui.screens.settings.trackers.TrackersViewModel
+import com.nuvio.tv.ui.screens.settings.usenet.UsenetSettingsContent
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
@@ -118,6 +120,7 @@ private fun settingsSectionSpec(category: SettingsCategory): SettingsSectionSpec
     SettingsCategory.CONTENT_DISCOVERY ->
         SettingsSectionSpec(category, stringResource(R.string.settings_content_discovery), Icons.Default.Explore)
     SettingsCategory.INTEGRATION -> SettingsSectionSpec(category, stringResource(R.string.settings_integration), Icons.Default.Link)
+    SettingsCategory.USENET -> SettingsSectionSpec(category, stringResource(R.string.settings_usenet), Icons.Default.Dns)
     SettingsCategory.TRACKERS -> SettingsSectionSpec(category, stringResource(R.string.settings_trackers), Icons.Default.TrackChanges)
     SettingsCategory.PLAYBACK -> SettingsSectionSpec(category, stringResource(R.string.settings_playback), Icons.Rounded.PlayArrow)
     SettingsCategory.BACKUP -> SettingsSectionSpec(category, stringResource(R.string.settings_backup), Icons.Default.CloudUpload)
@@ -226,6 +229,7 @@ fun SettingsScreen(
     // The same instances About's pane resolves (this back-stack entry's store).
     updateViewModel: UpdateViewModel = hiltViewModel(),
     changelogViewModel: ChangelogViewModel = hiltViewModel(),
+    licencesViewModel: LicencesViewModel = hiltViewModel(),
     // The instance the Trackers pane resolves (this back-stack entry's store).
     trackersViewModel: TrackersViewModel = hiltViewModel()
 ) {
@@ -323,6 +327,8 @@ fun SettingsScreen(
         // An entry lands on a row of a pane: the changelog's page or list would hide it.
         changelogViewModel.closePage()
         changelogViewModel.closeList()
+        licencesViewModel.closePage()
+        licencesViewModel.closeList()
         focusedRailCategory = null
         selectedCategory = requested.target.category
         playbackSectionRequest = requested.playbackSection
@@ -356,9 +362,12 @@ fun SettingsScreen(
         selectedCategory = category
     }
 
-    // The changelog list belongs to About: another pane closes it.
+    // The changelog and licences lists belong to About: another pane closes them.
     LaunchedEffect(selectedCategory) {
-        if (selectedCategory != SettingsCategory.ABOUT) changelogViewModel.closeList()
+        if (selectedCategory != SettingsCategory.ABOUT) {
+            changelogViewModel.closeList()
+            licencesViewModel.closeList()
+        }
     }
 
     BackHandler(enabled = paneHasFocus) { focusRail() }
@@ -407,6 +416,20 @@ fun SettingsScreen(
                 // Back over the pane: the list's row takes focus (after the player, paneFocus is fresh: RAIL).
                 paneFocus = PaneFocus.RESTORED
                 changelogViewModel.closePage()
+            },
+            anchor = contentAnchor
+        )
+        return
+    }
+
+    // Spec 163 U1b L3: a licence's page takes the whole screen below the bar; Back returns to the list.
+    val licencePage = licencesViewModel.page.collectAsStateWithLifecycle().value
+    if (licencePage != null) {
+        LicencePageScreen(
+            page = licencePage,
+            onBack = {
+                paneFocus = PaneFocus.RESTORED
+                licencesViewModel.closePage()
             },
             anchor = contentAnchor
         )
@@ -628,6 +651,7 @@ private fun SettingsDetailPane(
             onKeyPanelOpened = onPanelOpened,
             onOpenMdbListAccount = { onOpenEntry(SettingsEntry.MDBLIST_ACCOUNT) }
         )
+        SettingsCategory.USENET -> UsenetSettingsContent(initialFocusRequester = initialFocusRequester)
         SettingsCategory.TRACKERS -> TrackersSettingsContent(
             initialFocusRequester = initialFocusRequester,
             openMdbListAccount = openPanel,

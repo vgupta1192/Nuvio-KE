@@ -146,6 +146,16 @@ class ReportScrubTest {
     }
 
     @Test
+    fun `NNTP login lines lose the user and password (Spec 163)`() {
+        assertEquals(
+            "> AUTHINFO USER <token>\n> AUTHINFO PASS <token>\nauthinfo pass <token>\nAUTHINFO SASL PLAIN",
+            bare("> AUTHINFO USER kamal\n> AUTHINFO PASS hunter2\nauthinfo pass two words\nAUTHINFO SASL PLAIN"),
+        )
+        // U2: a SASL initial response is the login (PLAIN: base64 of user and password).
+        assertEquals("> AUTHINFO SASL PLAIN <token>", bare("> AUTHINFO SASL PLAIN AGthbWFsAGh1bnRlcjI="))
+    }
+
+    @Test
     fun `empty known values and hosts change nothing`() {
         assertEquals("abc def", ReportScrub.scrub("abc def", setOf(""), mapOf("" to "X")))
     }

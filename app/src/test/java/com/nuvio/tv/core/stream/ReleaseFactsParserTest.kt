@@ -257,11 +257,112 @@ class ReleaseFactsParserTest {
         assertEquals(ReleaseResolution.P2160, named("Movie UHD BluRay").resolution)
         assertEquals(ReleaseResolution.P1080, named("Movie [FHD]").resolution)
 
-        // Dotted channel tokens: "5.1" glued to DDP is not a token, "7.1" is.
         val ddp = named("Movie.DDP5.1.Atmos")
-        assertEquals(listOf(ReleaseAudioChannel.UNKNOWN), ddp.audioChannels)
+        assertEquals(listOf(ReleaseAudioChannel.CH_5_1), ddp.audioChannels)
         assertEquals(listOf(ReleaseAudioTag.ATMOS, ReleaseAudioTag.DD_PLUS), ddp.audioTags)
         assertEquals(listOf(ReleaseAudioChannel.CH_7_1), named("Movie.TrueHD.7.1.Atmos").audioChannels)
+    }
+
+    /** What a release name states, by the fields Spec 219 S1 (L15-03, L15-04, L15-07) reads. */
+    private data class Named(
+        val resolution: ReleaseResolution,
+        val quality: ReleaseQuality,
+        val encode: ReleaseEncode,
+        val audio: Set<ReleaseAudioTag>,
+        val channels: List<ReleaseAudioChannel>
+    )
+
+    @Test
+    fun `release names read as they are written (L15-03, L15-04, L15-07)`() {
+        val dtsHdMa = setOf(ReleaseAudioTag.DTS_HD_MA, ReleaseAudioTag.DTS_HD, ReleaseAudioTag.DTS)
+        val dtsX = setOf(ReleaseAudioTag.DTS_X, ReleaseAudioTag.DTS)
+        val dts = setOf(ReleaseAudioTag.DTS)
+        val ddPlus = setOf(ReleaseAudioTag.DD_PLUS)
+        val aac = setOf(ReleaseAudioTag.AAC)
+        val noAudio = setOf(ReleaseAudioTag.UNKNOWN)
+        val ch51 = listOf(ReleaseAudioChannel.CH_5_1)
+        val ch71 = listOf(ReleaseAudioChannel.CH_7_1)
+        val ch20 = listOf(ReleaseAudioChannel.CH_2_0)
+        val noChannels = listOf(ReleaseAudioChannel.UNKNOWN)
+        val p2160 = ReleaseResolution.P2160
+        val p1080 = ReleaseResolution.P1080
+        val remux = ReleaseQuality.BLURAY_REMUX
+        val bluray = ReleaseQuality.BLURAY
+        val webDl = ReleaseQuality.WEB_DL
+        val hevc = ReleaseEncode.HEVC
+        val avc = ReleaseEncode.AVC
+
+        val expected = mapOf(
+            "Film.2010.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-EPSiLON.mkv" to Named(p1080, remux, avc, dtsHdMa, ch51),
+            "Film.2010.1080p.BluRay.DTS-HD-MA.7.1.x264-GRP" to Named(p1080, bluray, avc, dtsHdMa, ch71),
+            "Film 2010 1080p BluRay DTS-HD MA5.1 x265-GRP" to Named(p1080, bluray, hevc, dtsHdMa, ch51),
+            "Film.2010.2160p.BluRay.REMUX.HEVC.DTS-X.7.1-FGT" to Named(p2160, remux, hevc, dtsX, ch71),
+            "Film.2010.2160p.BluRay.HEVC.DTS.X.7.1-GRP" to Named(p2160, bluray, hevc, dtsX, ch71),
+            "Film 2010 1080p BluRay DTS x264-GRP" to Named(p1080, bluray, avc, dts, noChannels),
+            "Film.2010.1080p.BluRay.DTS-x265-GRP" to Named(p1080, bluray, hevc, dts, noChannels),
+            "Film.2010.1080p.BluRay.DTS.X.264-GRP" to Named(p1080, bluray, avc, dts, noChannels),
+            "Film.2010.1080p.BluRay.x264.DTS-HDChina" to Named(p1080, bluray, avc, dts, noChannels),
+            "Film.2010.2160p.BluRay.x265.DTS.HDR-GRP" to Named(p2160, bluray, hevc, dts, noChannels),
+            "Show.S01E01.1080p.WEB.H264-GROUP.mkv" to Named(p1080, webDl, avc, noAudio, noChannels),
+            "Show.S01E01.WEB.1080p.x264-GROUP" to Named(p1080, webDl, avc, noAudio, noChannels),
+            "Match.2024.1080p.WEB.H264-GRP.ts" to Named(p1080, webDl, avc, noAudio, noChannels),
+            "Cam.2018.1080p.WEB.H264-GRP" to Named(p1080, webDl, avc, noAudio, noChannels),
+            "Show S01E01 1080p WEB DL DDP5.1 H 264-GRP" to Named(p1080, webDl, avc, ddPlus, ch51),
+            "Show S01E01 1080p WEB Rip x264" to Named(p1080, ReleaseQuality.WEBRIP, avc, noAudio, noChannels),
+            "Madame.Web.2024.1080p.CAM.x264" to Named(p1080, ReleaseQuality.CAM, avc, noAudio, noChannels),
+            "Film.2024.1080p.WEB.SCR.x264" to Named(p1080, ReleaseQuality.SCR, avc, noAudio, noChannels),
+            "Film.2024.1080p.WEB.SCREENER.x264" to Named(p1080, ReleaseQuality.UNKNOWN, avc, noAudio, noChannels),
+            "Dark.Web.Cicada.3301.2021.1080p.CAM.x264" to Named(p1080, ReleaseQuality.CAM, avc, noAudio, noChannels),
+            "Dark.Web.Cicada.3301.2021.1080p.HDCAM.x264" to Named(p1080, ReleaseQuality.UNKNOWN, avc, noAudio, noChannels),
+            "Madame Web 1080p HDTS x264" to Named(p1080, ReleaseQuality.UNKNOWN, avc, noAudio, noChannels),
+            "Show S01E01 1080p/WEB/H264" to Named(p1080, webDl, avc, noAudio, noChannels),
+            "Madame Web 1080p TS x264" to Named(p1080, ReleaseQuality.TS, avc, noAudio, noChannels),
+            "Madame.Web.2024.1080p.WEB.H264-GRP.ts" to Named(p1080, webDl, avc, noAudio, noChannels),
+            "Film 2024 HDTS HD 1080p x264" to Named(p1080, ReleaseQuality.UNKNOWN, avc, noAudio, noChannels),
+            "Match.2024.1080p60fps.WEB.H264" to Named(p1080, webDl, avc, noAudio, noChannels),
+            "Film 2010 BluRay 1920x1080p x264" to Named(p1080, bluray, avc, noAudio, noChannels),
+            "Charlottes.Web.1080p.HDTV.x264" to Named(p1080, ReleaseQuality.HDTV, avc, noAudio, noChannels),
+            "Film.2023.2160p.WEB-DL.DDP5.1.H.265-GRP" to Named(p2160, webDl, hevc, ddPlus, ch51),
+            "Show.S01E01.1080p.WEB-DL.AAC2.0.H.264-GRP" to Named(p1080, webDl, avc, aac, ch20),
+            "Match.2024.1080p60.WEB-DL.AAC2.0.H.264" to Named(p1080, webDl, avc, aac, ch20),
+            "Match.2024.2160p50.WEB-DL.H.265" to Named(p2160, webDl, hevc, noAudio, noChannels),
+            "Match.2024.1080i.HDTV.H.264" to Named(p1080, ReleaseQuality.HDTV, avc, noAudio, noChannels),
+            "Film 2010 BluRay 1920x1080 x264" to Named(p1080, bluray, avc, noAudio, noChannels),
+            // Torrentio's size line and a formatter's bitrate are no channel layout; nor is a version.
+            "Film.2010.1080p.BluRay.x264\n👤 12 💾 5.1 GB ⚙️ TPB" to Named(p1080, bluray, avc, noAudio, noChannels),
+            "Film.2010.1080p.BluRay.x264\n7.1 Mbps" to Named(p1080, bluray, avc, noAudio, noChannels),
+            "Film.2010.1080p.BluRay.x264.v2.0" to Named(p1080, bluray, avc, noAudio, noChannels)
+        )
+        expected.forEach { (name, facts) ->
+            val read = facts(stream(name = name, resolve = null, description = null))
+            assertEquals(
+                name,
+                facts,
+                Named(read.resolution, read.quality, read.encode, read.audioTags.toSet(), read.audioChannels)
+            )
+        }
+    }
+
+    @Test
+    fun `a title or address with web in another field never hides a CAM (L15-04)`() {
+        fun quality(name: String, title: String, description: String? = null) =
+            facts(stream(name = name, resolve = null, description = description).copy(title = title)).quality
+        val cam = "Madame.Web.2024.1080p.CAM.x264"
+        assertEquals(ReleaseQuality.CAM, quality("Madame Web", cam))
+        assertEquals(ReleaseQuality.CAM, quality("Addon", cam, "Madame Web"))
+        assertEquals(ReleaseQuality.CAM, quality("Addon CAM", "Dark.Web.Cicada.3301.2021.HDCAM.x264"))
+        assertEquals(ReleaseQuality.CAM, quality("Addon", "Film.2024.1080p.CAM.x264", "https://web.example.org"))
+        assertEquals(ReleaseQuality.WEB_DL, quality("Madame Web", "Madame.Web.2024.1080p.WEB.H264-GRP"))
+    }
+
+    @Test
+    fun `HDR10P is HDR10+ (L15-07)`() {
+        val tags = listOf(
+            ReleaseVisualTag.HDR_DV, ReleaseVisualTag.HDR10_PLUS, ReleaseVisualTag.HDR10,
+            ReleaseVisualTag.DV, ReleaseVisualTag.HDR
+        )
+        assertEquals(tags, facts(stream(name = "Film.2023.2160p.WEB-DL.DV.HDR10P.H.265", resolve = null)).visualTags)
+        assertEquals(tags, facts(stream(resolve = resolve(hdr = listOf("DV", "HDR10P")))).visualTags)
     }
 
     @Test

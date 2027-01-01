@@ -10,6 +10,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withContext
+import com.nuvio.tv.core.util.lruCacheMap
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -20,6 +21,8 @@ private const val TAG = "TmdbService"
  * Service to handle TMDB ID conversions and lookups.
  * Provides caching to avoid redundant API calls.
  */
+private const val ID_CACHE_SIZE = 2048
+
 @Singleton
 class TmdbService(
     private val tmdbApi: TmdbApi,
@@ -33,11 +36,13 @@ class TmdbService(
     // caller never cancels the request other callers are awaiting.
     private val serviceScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
+    // Spec 149 L2: both id caches LRU-bounded at ID_CACHE_SIZE. Lite uses 128; an entry is ~150 B and
+    // cachedTmdbId feeds Continue Watching badges and Scout exclusions, so the fork keeps 2048 (~300 KB).
     // Cache: IMDB ID -> TMDB ID (keyed by "$imdbId:$mediaType")
-    private val imdbToTmdbCache = ConcurrentHashMap<String, Int>()
+    private val imdbToTmdbCache = lruCacheMap<String, Int>(ID_CACHE_SIZE)
     
     // Cache: TMDB ID -> IMDB ID (keyed by "$tmdbId:$mediaType")
-    private val tmdbToImdbCache = ConcurrentHashMap<String, String>()
+    private val tmdbToImdbCache = lruCacheMap<String, String>(ID_CACHE_SIZE)
 
     private val imdbToTmdbInFlight = ConcurrentHashMap<String, Deferred<Int?>>()
     private val tmdbToImdbInFlight = ConcurrentHashMap<String, Deferred<String?>>()
@@ -222,7 +227,10 @@ class TmdbService(
         }
     }
     
-    /** Returns the cached TMDB ID for an IMDB ID without making any network call. */
+    /**
+     * Returns the cached TMDB ID for an IMDB ID without making any network call. Best-effort: the
+     * cache is LRU-bounded (Spec 149 L2), so a long-unused mapping may have been dropped.
+     */
     fun cachedTmdbId(imdbId: String): Int? =
         imdbToTmdbCache["$imdbId:movie"] ?: imdbToTmdbCache["$imdbId:tv"]
 

@@ -13,7 +13,8 @@ internal fun AccountSignOutConfirmationDialog(
 ) {
     MarqueeConfirmPanel(
         eyebrow = stringResource(R.string.account_sign_out_confirm_title),
-        body = stringResource(R.string.account_sign_out_confirm_body),
+        body = stringResource(R.string.account_sign_out_confirm_body) + "\n\n" +
+            stringResource(R.string.account_sign_out_erases),
         confirmLabel = stringResource(R.string.account_sign_out_action),
         cancelLabel = stringResource(R.string.action_cancel),
         onConfirm = onConfirm,

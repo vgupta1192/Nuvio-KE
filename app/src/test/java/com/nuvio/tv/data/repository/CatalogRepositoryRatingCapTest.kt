@@ -64,7 +64,7 @@ class CatalogRepositoryRatingCapTest {
             healthStore = mockk(relaxed = true),
             wireJson = wireJson,
             activeRatingCap = activeCap,
-            ratingFilter = CatalogRatingFilter(metaRepository),
+            ratingFilter = CatalogRatingFilter(metaRepository, NO_MDBLIST_AGE),
             contentFilter = noContentFilter()
         )
     }
@@ -209,11 +209,30 @@ class CatalogRepositoryRatingCapTest {
         File(tmp.root, "catalog_rows_v1.json").writeText(
             JSONObject().put(
                 "https://addon.example/catalog/movie/top.json",
-                JSONObject().put("b", oldBlob).put("t", System.currentTimeMillis())
+                JSONObject().put("b", oldBlob).put("t", System.currentTimeMillis()).put("f", 3)
             ).toString()
         )
         val rows = repository(api()).rows()
         assertEquals(listOf(emptyList(), listOf("g", "pg")), rows.map { it.ids() })
+    }
+
+    @Test
+    fun `a disk row from an older format is never served (Spec 167 A)`() = runTest {
+        // Stale shapes: format 1 (no "f") held TV-Y beside a dropped map; format 2 (gap 3) held a TV-PG
+        // title whose map, two tiers above it, now overrules but was dropped at parse.
+        listOf<Int?>(null, 2).forEach { format ->
+            val oldBlob = wireJson.encodeToString(
+                CatalogResponseDto.serializer(),
+                CatalogResponseDto(metas = listOf(item("old-$format", "TV-PG")))
+            )
+            val row = JSONObject().put("b", oldBlob).put("t", System.currentTimeMillis())
+            format?.let { row.put("f", it) }
+            File(tmp.root, "catalog_rows_v1.json").writeText(
+                JSONObject().put("https://addon.example/catalog/movie/top.json", row).toString()
+            )
+            val rows = repository(api()).rows()
+            assertEquals("format $format", listOf(listOf("g", "pg")), rows.map { it.ids() })
+        }
     }
 
     @Test

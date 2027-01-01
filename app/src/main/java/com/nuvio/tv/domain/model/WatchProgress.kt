@@ -79,6 +79,16 @@ data class WatchProgress(
     fun isInProgress(startThreshold: Float = STARTED_THRESHOLD, endThreshold: Float = completionThreshold()): Boolean =
         progressPercentage >= startThreshold && progressPercentage < endThreshold
 
+    /**
+     * Returns true when the viewer can resume this entry: not completed, and either at/above
+     * [STARTED_THRESHOLD] or carrying any positive saved position or explicit percent.
+     */
+    fun canResume(): Boolean {
+        if (isCompleted()) return false
+        if (progressPercentage >= STARTED_THRESHOLD) return true
+        return position > 0L || progressPercent?.let { it > 0f } == true
+    }
+
     private fun completionThreshold(): Float =
         if (source == SOURCE_SIMKL_PLAYBACK) SIMKL_COMPLETED_THRESHOLD else COMPLETED_THRESHOLD
 
@@ -87,14 +97,16 @@ data class WatchProgress(
         // Position is the most precise resume indicator. Prefer it over
         // progressPercent even when saved duration is 0 (e.g. progress was
         // saved while paused and getEffectiveDuration returned 0).
-        if (position > 0) {
-            return position.coerceIn(0L, actualDuration)
+        // A position at or past the real end belongs to another file or a bad save (A8 Y1-5, ysosrs
+        // 64f9908df): it falls through to the percent, else the start.
+        if (position > 0 && position < actualDuration) {
+            return position
         }
         progressPercent?.let { explicitPercent ->
             val fraction = (explicitPercent / 100f).coerceIn(0f, 1f)
             return (actualDuration * fraction).toLong()
         }
-        return position.coerceAtLeast(0L)
+        return 0L
     }
 }
 

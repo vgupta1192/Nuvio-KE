@@ -19,10 +19,13 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * A source fetch that failed for a reason worth showing on the Sources route; [message] is
- * user-facing. [httpCode] is the status of a non-2xx answer, else null.
+ * A source fetch that failed for a reason worth showing on the Sources route; [message] is a
+ * [SourceReason] key (shown through [shownSourceReason]) or "HTTP <code>". [httpCode] is the status
+ * of a non-2xx answer, else null.
  */
-open class SourceFetchException(message: String, val httpCode: Int? = null) : IOException(message)
+open class SourceFetchException(message: String, val httpCode: Int? = null) : IOException(message) {
+    constructor(reason: SourceReason) : this(reason.key)
+}
 
 /**
  * Downloads a Live TV source over the `@Download` client (Spec 34 D10: no body cap there, so this
@@ -65,7 +68,7 @@ class SourceFetcher internal constructor(
         val request = try {
             Request.Builder().url(url).get().build()
         } catch (e: IllegalArgumentException) {
-            throw SourceFetchException("Not a web address")
+            throw SourceFetchException(SourceReason.NOT_WEB_ADDRESS)
         }
         val call = client.newCall(request).apply { timeout().timeout(CALL_TIMEOUT_MINUTES, TimeUnit.MINUTES) }
         withCertificateRefusalAsReason {
@@ -94,7 +97,7 @@ class SourceFetcher internal constructor(
         val request = try {
             Request.Builder().url(url).head().build()
         } catch (e: IllegalArgumentException) {
-            throw SourceFetchException("Not a web address")
+            throw SourceFetchException(SourceReason.NOT_WEB_ADDRESS)
         }
         val call = client.newCall(request).apply { timeout().timeout(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
         withCertificateRefusalAsReason {
@@ -116,8 +119,8 @@ class SourceFetcher internal constructor(
     }
 
     internal companion object {
-        // Spec 68 D11 Q7: English like this class's other fixed reasons.
-        const val CERTIFICATE_REFUSED = "Certificate not trusted"
+        // Spec 68 D11 Q7.
+        val CERTIFICATE_REFUSED = SourceReason.CERTIFICATE_REFUSED.key
 
         /** Cap on an inflated manifest or undetected body (the pack's TSVs). */
         const val MAX_TEXT_BYTES = 32L * 1024 * 1024
@@ -226,5 +229,5 @@ internal class CappedInputStream(input: InputStream, private val max: Long) : Fi
 
     override fun markSupported(): Boolean = false
 
-    private fun tooLarge() = SourceFetchException("Larger than ${max / (1024 * 1024)} MiB")
+    private fun tooLarge() = SourceFetchException(SourceReason.LARGER_THAN_MIB.key(max / (1024 * 1024)))
 }

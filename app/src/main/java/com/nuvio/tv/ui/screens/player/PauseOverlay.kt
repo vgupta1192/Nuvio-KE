@@ -63,8 +63,12 @@ import com.nuvio.tv.ui.components.marquee.MarqueeMetaRow
 import com.nuvio.tv.ui.components.marquee.MarqueeScrims
 import com.nuvio.tv.ui.components.marquee.titleMetaParts
 import com.nuvio.tv.ui.screens.detail.DetailKeyHint
+import com.nuvio.tv.ui.screens.detail.castRoleLabel
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
+import com.nuvio.tv.ui.util.dpadEndKey
+import com.nuvio.tv.ui.util.dpadStartKey
 import com.nuvio.tv.ui.util.isSelectKey
 import com.nuvio.tv.ui.util.localizeEpisodeTitle
 
@@ -86,7 +90,8 @@ private val WORD_SEPARATOR = Regex("\\s+")
  * [castFocusRequest] asks that chip for focus once it is composed, then [onCastFocusRequestHandled].
  *
  * [networkChipText] (Spec 33 D7, stage t-pause; null = no chip) is the Network chip under the cast row on
- * the film the network test ran on; OK on it calls [onNetworkChipClick].
+ * the film the network test ran on; OK on it calls [onNetworkChipClick]. [pickedLogo] is the viewer's pick (Spec 224),
+ * drawn instead of [logo].
  */
 @Composable
 internal fun PauseOverlay(
@@ -114,6 +119,7 @@ internal fun PauseOverlay(
     onNetworkChipFocusChanged: (focused: Boolean) -> Unit,
     onNetworkChipClick: () -> Unit,
     modifier: Modifier = Modifier,
+    pickedLogo: String? = null,
     clock: @Composable () -> Unit
 ) {
     val tokens = NuvioTheme.marquee.playerPanel
@@ -147,6 +153,7 @@ internal fun PauseOverlay(
                 PauseDetails(
                     title = title,
                     logo = logo,
+                    pickedLogo = pickedLogo,
                     episodeTitle = episodeTitle,
                     season = season,
                     episode = episode,
@@ -179,6 +186,7 @@ internal fun PauseOverlay(
 private fun PauseDetails(
     title: String,
     logo: String?,
+    pickedLogo: String?,
     episodeTitle: String?,
     season: Int?,
     episode: Int?,
@@ -221,13 +229,14 @@ private fun PauseDetails(
             logo = logo,
             logoHeight = marquee.home.heroLogoMaxHeight,
             logoMaxWidth = marquee.home.heroLogoMaxWidth,
+            pickedLogo = pickedLogo,
             textStyle = NuvioTheme.textStyles.heroTitle,
             modifier = lineWidth
         )
         if (episodeName != null) {
             Text(
                 text = episodeName,
-                style = NuvioTheme.textStyles.pauseEpisodeName,
+                style = NuvioTheme.textStyles.pauseEpisodeName.forContent(),
                 color = NuvioPrimitives.white,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -238,7 +247,7 @@ private fun PauseDetails(
         if (!description.isNullOrBlank()) {
             Text(
                 text = description,
-                style = NuvioTheme.textStyles.bodyHome,
+                style = NuvioTheme.textStyles.bodyHome.forContent(),
                 color = marquee.onImageBody,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
@@ -376,7 +385,7 @@ private fun PauseCastChip(member: MetaCastMember, onClick: () -> Unit, modifier:
         Spacer(modifier = Modifier.width(tokens.castChipGap))
         Text(
             text = member.name,
-            style = NuvioTheme.textStyles.cardLabel,
+            style = NuvioTheme.textStyles.cardLabel.forContent(),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.widthIn(max = tokens.castChipNameMaxWidth)
@@ -410,7 +419,7 @@ private fun PauseCastDetail(member: MetaCastMember, accent: () -> Color, modifie
             MarqueeEyebrow(text = stringResource(R.string.pause_cast_label), accent = accent)
             Text(
                 text = member.name,
-                style = NuvioTheme.textStyles.castName,
+                style = NuvioTheme.textStyles.castName.forContent(),
                 color = NuvioPrimitives.white,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
@@ -418,7 +427,7 @@ private fun PauseCastDetail(member: MetaCastMember, accent: () -> Color, modifie
             val character = member.character?.takeIf { it.isNotBlank() }
             if (character != null) {
                 Text(
-                    text = stringResource(R.string.pause_as_character, character),
+                    text = stringResource(R.string.pause_as_character, castRoleLabel(character) ?: character),
                     style = NuvioTheme.textStyles.castRole,
                     color = marquee.onImage2,
                     maxLines = 2,
@@ -546,8 +555,8 @@ internal fun pauseOverlayKeyAction(
 ): PauseKeyAction {
     if (!isKeyDown) return PauseKeyAction.CONSUME
     val isOk = isSelectKey(keyCode)
-    val towardStart = if (isRtl) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
-    val towardEnd = if (isRtl) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+    val towardStart = dpadStartKey(isRtl)
+    val towardEnd = dpadEndKey(isRtl)
     return when {
         keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ->
             PauseKeyAction.RESUME

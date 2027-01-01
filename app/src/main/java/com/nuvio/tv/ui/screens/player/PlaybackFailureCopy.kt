@@ -10,6 +10,7 @@ import com.nuvio.tv.core.stream.FailureCause
 import com.nuvio.tv.core.player.FailoverNotice
 import com.nuvio.tv.core.player.TriedSource
 import com.nuvio.tv.core.stream.FailureMark
+import com.nuvio.tv.core.util.UiStrings
 import com.nuvio.tv.ui.components.formatStreamSizeLabel
 import com.nuvio.tv.ui.components.sources.SourceFailureMarks
 import java.util.Locale
@@ -37,26 +38,6 @@ data class FailureCopy(
     val also: String? = null
 )
 
-/** String lookup, so the copy is pinned by plain unit tests (the app passes [contextFailureStrings]). */
-interface FailureStrings {
-    fun get(id: Int, vararg args: Any): String
-
-    /** The [count] form of the plurals resource [id], formatted with [args]. */
-    fun plural(id: Int, count: Int, vararg args: Any): String
-}
-
-/**
- * The app's lookup. No arguments = the raw string ([Context.getString] with an empty vararg runs
- * String.format and throws on a template such as "%1$s GB").
- */
-internal fun contextFailureStrings(context: android.content.Context) = object : FailureStrings {
-    override fun get(id: Int, vararg args: Any): String =
-        if (args.isEmpty()) context.getString(id) else context.getString(id, *args)
-
-    override fun plural(id: Int, count: Int, vararg args: Any): String =
-        context.resources.getQuantityString(id, count, *args)
-}
-
 /**
  * Spec 75 S4: the approved copy (spec § Plan table, mockup drawn copy) for a [PlaybackFailure]:
  * title = the cause in plain words, body = what to do, Details = the server/player line, the
@@ -68,6 +49,19 @@ internal fun contextFailureStrings(context: android.content.Context) = object : 
 internal object PlaybackFailureCopy {
 
     private const val MIB = 1024L * 1024L
+
+    /** The player's Usenet refusals (PlayerRuntimeControllerUsenet.usenetFailureMessage): the box's title as written. */
+    private val USENET_MESSAGES = listOf(
+        R.string.player_usenet_error_not_found,
+        R.string.player_usenet_error_disabled,
+        R.string.player_usenet_error_setup,
+        R.string.player_usenet_error_private_network,
+        R.string.player_usenet_error_engine_missing,
+        R.string.player_usenet_error_engine_failed,
+        R.string.player_usenet_error_provider,
+        R.string.player_usenet_error_unplayable,
+        R.string.player_usenet_error_busy,
+    )
     private const val MEDIA_TYPE_MAX = 60
     private const val MEDIA_TYPE_PUNCTUATION = "/+-._!#$&^"
 
@@ -77,7 +71,7 @@ internal object PlaybackFailureCopy {
      */
     fun of(
         failure: PlaybackFailure,
-        s: FailureStrings,
+        s: UiStrings,
         tried: List<TriedSource> = emptyList(),
         hideNames: Boolean = false
     ): FailureCopy {
@@ -86,7 +80,9 @@ internal object PlaybackFailureCopy {
             ?.takeUnless { hideNames }
             ?: s.get(R.string.failure_service_fallback)
         val pickAnother = s.get(R.string.failure_body_pick_another)
-        val (title, body) = when (failure.cause) {
+        // Spec 163 U3c (D28): a Usenet release that did not open says why in its own approved words.
+        val usenet = failure.message.takeIf { message -> USENET_MESSAGES.any { s.get(it) == message } }
+        val (title, body) = if (usenet != null) usenet to pickAnother else when (failure.cause) {
             FailureCause.LINK_EXPIRED -> s.get(R.string.failure_title_link_expired) to s.get(
                 if (tried.isEmpty()) R.string.failure_body_link_expired else R.string.failure_body_link_expired_tried,
                 service
@@ -158,24 +154,24 @@ internal object PlaybackFailureCopy {
     }
 
     /** Spec 75 S5 (stage 8): "Link expired, trying next source (2/3)". */
-    fun failoverLine(notice: FailoverNotice, s: FailureStrings): String =
+    fun failoverLine(notice: FailoverNotice, s: UiStrings): String =
         s.get(R.string.failure_failover_trying, SourceFailureMarks.reason(notice.mark, s), notice.attempt, notice.max)
 
     /** The failover toast: "Link expired, playing the next source". */
-    fun failoverToast(mark: FailureMark, s: FailureStrings): String =
+    fun failoverToast(mark: FailureMark, s: UiStrings): String =
         s.get(R.string.failure_failover_toast, SourceFailureMarks.reason(mark, s))
 
     /**
      * "2 expired links, 1 web page, 1 too slow": one count per reason, the most frequent first
      * (a tie keeps the order the sources failed in).
      */
-    fun countsByReason(tried: List<TriedSource>, s: FailureStrings): String =
+    fun countsByReason(tried: List<TriedSource>, s: UiStrings): String =
         tried.groupBy { countRes(it.mark.cause) }.entries
             .sortedByDescending { it.value.size }
             .joinToString(", ") { (res, sources) -> s.plural(res, sources.size, sources.size) }
 
     /** One earlier source in Details: its mark in bold, then addon and file, as the other lines. */
-    private fun triedLine(source: TriedSource, s: FailureStrings, hideNames: Boolean): List<DetailSpan> = listOfNotNull(
+    private fun triedLine(source: TriedSource, s: UiStrings, hideNames: Boolean): List<DetailSpan> = listOfNotNull(
         bold(SourceFailureMarks.reason(source.mark, s)),
         source.addon?.takeIf { it.isNotBlank() && !hideNames }?.let { muted("\u00b7 $it") },
         source.fileName?.takeIf { it.isNotBlank() }?.let { muted("\u00b7 $it") }
@@ -209,7 +205,7 @@ internal object PlaybackFailureCopy {
     }
 
     /** D4: the server/player line always, then the probe, measured speed, host and file when known. */
-    fun details(failure: PlaybackFailure, s: FailureStrings, hideNames: Boolean = false): List<List<DetailSpan>> {
+    fun details(failure: PlaybackFailure, s: UiStrings, hideNames: Boolean = false): List<List<DetailSpan>> {
         val f = failure.facts
         return listOfNotNull(
             playerLine(failure, s),
@@ -226,7 +222,7 @@ internal object PlaybackFailureCopy {
         )
     }
 
-    private fun playerLine(failure: PlaybackFailure, s: FailureStrings): List<DetailSpan> {
+    private fun playerLine(failure: PlaybackFailure, s: UiStrings): List<DetailSpan> {
         val f = failure.facts
         val code = f.httpCode
         if (code != null) {
@@ -254,7 +250,7 @@ internal object PlaybackFailureCopy {
         return listOf(player, bold(f.engineMessage?.takeIf { it.isNotBlank() } ?: failure.message))
     }
 
-    private fun probeLine(probe: ServerResponseFinding, s: FailureStrings): List<DetailSpan> {
+    private fun probeLine(probe: ServerResponseFinding, s: UiStrings): List<DetailSpan> {
         val answer = listOfNotNull(
             probe.status.toString(),
             probe.contentType?.let(::mediaType)?.takeIf { it.isNotEmpty() }
@@ -267,7 +263,7 @@ internal object PlaybackFailureCopy {
         return listOfNotNull(plain(s.get(R.string.failure_detail_probe)), bold(answer), note?.let { muted("\u00b7 $it") })
     }
 
-    private fun measuredLine(f: FailureFacts, s: FailureStrings): List<DetailSpan>? {
+    private fun measuredLine(f: FailureFacts, s: UiStrings): List<DetailSpan>? {
         // Spec 92 O1: 0.0 = no bytes moved (an all-503 chain, a silent server): no line. The same > 0.0 cut as
         // slowOrNoData, so a TOO_SLOW body always has its line; a trickle under 0.1 shows "0.0" in both.
         val measured = f.measuredMbps?.takeIf { it > 0.0 } ?: return null
@@ -289,7 +285,7 @@ internal object PlaybackFailureCopy {
         return spans
     }
 
-    private fun fileLine(f: FailureFacts, s: FailureStrings): List<DetailSpan>? {
+    private fun fileLine(f: FailureFacts, s: UiStrings): List<DetailSpan>? {
         val sizeText = f.fileSizeBytes?.let { size(it, s) }
         val name = f.fileName?.takeIf { it.isNotBlank() }
         val label = plain(s.get(R.string.failure_detail_file))
@@ -300,7 +296,7 @@ internal object PlaybackFailureCopy {
         }
     }
 
-    private fun tinyFileTitle(f: FailureFacts, s: FailureStrings): String {
+    private fun tinyFileTitle(f: FailureFacts, s: UiStrings): String {
         val got = f.probe?.sizeBytes ?: return s.get(R.string.failure_title_tiny_file_plain)
         // The listing's size: what the player opened is the tiny reply itself.
         val expected = f.listedSizeBytes?.takeIf { it > got }
@@ -322,7 +318,7 @@ internal object PlaybackFailureCopy {
     }
 
     /** A shown duration: "1.4 s" under a minute, else whole minutes ("40 min"). */
-    fun duration(ms: Long, s: FailureStrings): String =
+    fun duration(ms: Long, s: UiStrings): String =
         if (ms < 60_000L) {
             s.get(R.string.failure_time_seconds, oneDecimal(ms / 1000.0))
         } else {
@@ -330,7 +326,7 @@ internal object PlaybackFailureCopy {
         }
 
     /** "2 KB" under 1 MiB (rounded up, never "0"), else the Sources rows' "6.1 GB" / "512 MB". */
-    fun size(bytes: Long, s: FailureStrings): String =
+    fun size(bytes: Long, s: UiStrings): String =
         if (bytes < MIB) {
             s.get(R.string.unit_size_kb, ceil(bytes / 1024.0).toLong().coerceAtLeast(1L).toString())
         } else {

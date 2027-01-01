@@ -15,12 +15,17 @@ import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.domain.repository.LibraryRepository
 import com.nuvio.tv.ui.screens.home.HeroBackdropState
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import com.nuvio.tv.R
@@ -142,11 +147,9 @@ class LibraryViewModel @Inject constructor(
     val uiState: StateFlow<LibraryUiState> = _uiState.asStateFlow()
 
     // Focus restore on return from Details (the screen leaves composition; this ViewModel stays
-    // on the back stack): the shelf, its focused card and every shelf's scroll, as Search does.
-    var savedFocusRowKey: String? = null
-    var savedFocusItemIndex: Int = 0
+    // on the back stack): the card left (null once restored) and every shelf's scroll, as Search does.
+    internal var savedCard: LibrarySavedCard? = null
     var savedRowScrollPositions: Map<String, Int> = emptyMap()
-    var hasSavedFocus: Boolean = false
 
     init {
         posterOptions.bind(viewModelScope)
@@ -182,6 +185,8 @@ class LibraryViewModel @Inject constructor(
                 .combine(continueWatchingSettings.dismissedNextUpKeys.distinctUntilChanged()) { history, dismissed ->
                     history to libraryHiddenNextUp(dismissed, history)
                 }
+                // Walks every progress and watched mark on each save, also while something plays over Library.
+                .flowOn(Dispatchers.Default)
                 .collect { (history, hidden) ->
                     val byId = history.associate { it.id to it.watchedAt }
                     _uiState.update {
@@ -211,12 +216,16 @@ class LibraryViewModel @Inject constructor(
 
     fun prefetchMetaOnFocus(id: String, type: String) = metaPrefetcher.prefetchOnFocus(id, type)
 
-    /** Before leaving for Details: Back restores [rowKey], its card [itemIndex] and the shelves' scroll. */
-    fun saveFocus(rowKey: String, itemIndex: Int, rowScrollPositions: Map<String, Int>) {
-        savedFocusRowKey = rowKey
-        savedFocusItemIndex = itemIndex
+    /** Spec 170 F1: the title's real landscape backdrop from its cached meta (no network), or null. */
+    fun cachedHeroBackdrop(id: String, type: String): String? = metaPrefetcher.cachedLandscapeBackdrop(id, type)
+
+    /** The same, fetching the meta when it is not cached. */
+    suspend fun heroBackdrop(id: String, type: String): String? = metaPrefetcher.landscapeBackdrop(id, type)
+
+    /** Before leaving for Details: Back restores [card] and the shelves' scroll. */
+    internal fun saveFocus(card: LibrarySavedCard, rowScrollPositions: Map<String, Int>) {
+        savedCard = card
         savedRowScrollPositions = rowScrollPositions
-        hasSavedFocus = true
     }
 
     /**
@@ -251,7 +260,7 @@ class LibraryViewModel @Inject constructor(
      */
     fun removeFromHistory(contentId: String) {
         // The row's type lets a film's removal reach the connected trackers (Spec 104); a series' never does. Read
-        // before hiding the row: on Main.immediate the History pipeline drops it from uiState inside the update below.
+        // before hiding the row: the History pipeline may drop it from uiState as soon as the update below is made.
         val contentType = _uiState.value.history.firstOrNull { it.id == contentId }?.type
         removingFromHistory.update { it + contentId }
         viewModelScope.launch {
@@ -271,7 +280,19 @@ class LibraryViewModel @Inject constructor(
         if (key == _uiState.value.activeTypeKey) return
         // A See all grid belongs to its tab's shelf; filters carry over.
         _uiState.update { current -> current.copy(selectedTypeKey = key, seeAllShelfKey = null).withDerived() }
-        viewModelScope.launch {
+        persistTypeTab(key)
+    }
+
+    private var persistTabJob: Job? = null
+
+    /**
+     * Saves the tab once focus has rested on it: the key shares its store with every library title, so each write
+     * rewrites them all (Spec 218 L11-06). Leaving Library inside [TAB_PERSIST_DELAY_MS] loses that last choice only.
+     */
+    private fun persistTypeTab(key: String) {
+        persistTabJob?.cancel()
+        persistTabJob = viewModelScope.launch {
+            delay(TAB_PERSIST_DELAY_MS)
             libraryPreferences.setLastSelectedType(key)
         }
     }
@@ -307,7 +328,7 @@ class LibraryViewModel @Inject constructor(
                 selectedTypeKey = if (leavesHistory) LibraryTypeTab.ALL_KEY else current.selectedTypeKey
             ).withDerived()
         }
-        if (leavesHistory) viewModelScope.launch { libraryPreferences.setLastSelectedType(LibraryTypeTab.ALL_KEY) }
+        if (leavesHistory) persistTypeTab(LibraryTypeTab.ALL_KEY)
     }
 
     /** A shelf's See all tile (stage 4): the grid lists that shelf. */
@@ -323,7 +344,8 @@ class LibraryViewModel @Inject constructor(
                 libraryRepository.isSyncing,
                 libraryRepository.libraryItems,
                 authManager.authState,
-                libraryPreferences.lastSelectedType
+                // Read once: it only seeds the first tab, and our own write of it must not derive everything again.
+                libraryPreferences.lastSelectedType.take(1)
             ) { isSyncing, items, authState, persistedTypeKey ->
                 DataBundle(
                     isSyncing = isSyncing,
@@ -430,6 +452,9 @@ class LibraryViewModel @Inject constructor(
         )
     }
 }
+
+/** Focus rests this long on a tab before it is saved. */
+internal const val TAB_PERSIST_DELAY_MS = 1_000L
 
 /** The Recently added shelf's cut-off ("12 this month"): local midnight on the 1st. */
 private fun startOfThisMonthMs(): Long {

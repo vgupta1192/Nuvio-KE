@@ -3,7 +3,7 @@ package com.nuvio.tv.ui.screens.home
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-/** Home's row order with collections and MDBList rows as free rows (Spec 105 S5b1). */
+/** Home's row order with collections and tracker list rows as free rows (Spec 105 S5b1, Spec 166 W3e). */
 class HomeCatalogOrderTest {
 
     private val defaultOrder = listOf("a_movie_top", "a_series_top", "b_movie_new")
@@ -14,8 +14,28 @@ class HomeCatalogOrderTest {
         mdbList: List<String> = emptyList(),
         disabled: Set<String> = emptySet(),
         follow: Boolean = false,
-        collections: List<String> = emptyList()
-    ) = resolveHomeCatalogOrder(defaultOrder, collections, mdbList, saved, disabled, follow, owners)
+        collections: List<String> = emptyList(),
+        weTrakr: List<String> = emptyList()
+    ) = resolveHomeCatalogOrder(defaultOrder, collections, mdbList, saved, disabled, follow, owners, weTrakr)
+
+    @Test
+    fun `each tracker's arriving keys get their own first ten, WeTrakr's ahead as admitted last`() {
+        val mdbList = (1..11).map { "mdblist_$it" }
+        val weTrakr = (1..11).map { "wetrakr_$it" }
+        assertEquals(
+            weTrakr.take(10) + mdbList.take(10) + defaultOrder,
+            order(saved = defaultOrder, mdbList = mdbList, weTrakr = weTrakr)
+        )
+    }
+
+    @Test
+    fun `a saved WeTrakr key keeps its slot and a hidden one is left out`() {
+        val saved = listOf("a_movie_top", "wetrakr_7", "wetrakr_8", "a_series_top", "b_movie_new")
+        assertEquals(
+            listOf("a_movie_top", "wetrakr_7", "a_series_top", "b_movie_new"),
+            order(saved = saved, weTrakr = listOf("wetrakr_7", "wetrakr_8"), disabled = setOf("wetrakr_8"))
+        )
+    }
 
     @Test
     fun `MDBList keys not saved yet come first in both modes`() {

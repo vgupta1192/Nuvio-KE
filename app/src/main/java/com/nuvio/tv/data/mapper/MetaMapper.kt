@@ -10,6 +10,7 @@ import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.MetaLink
 import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.domain.model.Video
+import kotlinx.serialization.json.JsonPrimitive
 
 fun MetaDto.toDomain(episodeLabel: String = "Episode"): Meta {
     val directorMembers = mapPeople(appExtras?.directors, roleFallback = "Director", forceRole = true)
@@ -83,7 +84,7 @@ fun VideoDto.toDomainOrNull(episodeLabel: String = "Episode"): Video? {
         episode = episode ?: number,
         overview = overview ?: description,
         runtime = parseRuntimeMinutes(runtime),
-        rating = rating?.trim()?.toDoubleOrNull()?.takeIf { it > 0.0 },
+        rating = (rating as? JsonPrimitive)?.content?.trim()?.toDoubleOrNull()?.takeIf { it > 0.0 },
         available = available
     )
 }

@@ -66,7 +66,7 @@ class TorrServerApi @Inject constructor(
                 }
                 val json = JSONObject(response.body.string())
                 val hash = json.optString("hash", "")
-                Log.d(TAG, "Torrent added: $hash")
+                Log.d(TAG, "Torrent added")
                 hash.ifEmpty { null }
             }
         } catch (e: Exception) {
@@ -132,7 +132,7 @@ class TorrServerApi @Inject constructor(
 
         try {
             client.newCall(request).execute().close()
-            Log.d(TAG, "Torrent dropped: $hash")
+            Log.d(TAG, "Torrent dropped")
         } catch (e: Exception) {
             Log.w(TAG, "dropTorrent error", e)
         }

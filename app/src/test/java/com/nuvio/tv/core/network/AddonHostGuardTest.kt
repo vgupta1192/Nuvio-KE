@@ -109,16 +109,22 @@ class AddonHostGuardInterceptorTest {
 
     private companion object {
         const val KEY = "addon.example:443"
+        const val RATE_LIMITED_TEXT = "slow down"
+        const val FAILING_TEXT = "failing"
     }
 
     private var now = 1_000_000L
     private val guard = AddonHostGuard(nowMs = { now }, wallNowMs = { now })
     private var online = true
     private var onlineReadThrows = false
-    private val interceptor = AddonHostGuardInterceptor(guard, deviceOnline = {
-        if (onlineReadThrows) throw SecurityException("no access")
-        online
-    })
+    private val interceptor = AddonHostGuardInterceptor(
+        guard,
+        deviceOnline = {
+            if (onlineReadThrows) throw SecurityException("no access")
+            online
+        },
+        skippedMessage = { rateLimited -> if (rateLimited) RATE_LIMITED_TEXT else FAILING_TEXT }
+    )
     private val request = Request.Builder().url("https://addon.example/key/stream/movie/tt1.json").build()
     private var canceled = false
     private var callTimeout = okio.Timeout().timeout(30, java.util.concurrent.TimeUnit.SECONDS)
@@ -156,7 +162,7 @@ class AddonHostGuardInterceptorTest {
         val (c, seen) = chain { response(it, 504, fromNetwork = false) }
         val out = interceptor.intercept(c)
         assertEquals(503, out.code)
-        assertEquals(AddonHostGuardInterceptor.SKIPPED_BREAKER_OPEN, out.message)
+        assertEquals(FAILING_TEXT, out.message)
         assertTrue(seen.single().cacheControl.onlyIfCached)
     }
 
@@ -237,7 +243,7 @@ class AddonHostGuardInterceptorTest {
         val (c, _) = chain { response(it, 504, fromNetwork = false) }
         val out = interceptor.intercept(c)
         assertEquals(429, out.code)
-        assertEquals(AddonHostGuardInterceptor.SKIPPED_RATE_LIMITED, out.message)
+        assertEquals(RATE_LIMITED_TEXT, out.message)
     }
 
     @Test

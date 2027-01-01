@@ -50,6 +50,8 @@ object DeviceAssessmentApplier {
         SETUP_AGAIN("setup_again"),
         NETWORK_TEST("network_test"),
         DEVICE_ASSESSMENT("device_assessment"),
+        // No longer written (the Settings Shield preset card went in Spec 150); kept so an undo
+        // snapshot it left still decodes, shows its label and undoes.
         SHIELD_PRESET("shield_preset");
 
         companion object {
@@ -145,12 +147,9 @@ object DeviceAssessmentApplier {
         // the settled state back and confirm the native footprint - target
         // buffer plus parallel overhead - fits the safe budget; clamp the
         // target down to the largest fitting step if not. Reading BACK rather
-        // than trusting the plan is deliberate: enabling performance mode
-        // presets target = safeLimitMb minus its own 4c/16 overhead (largest
-        // 25 MB step), and the plan only
-        // rewrites a field when its recommendation differs from the PRE-apply
-        // value, so a recommendation equal to the pre-preset value can leave
-        // the preset's over-budget target in place. The MIN_BUFFER_MB floor is
+        // than trusting the plan is deliberate: a plan may leave the target or
+        // the parallel fields null, and the setters coerce, so only the stored
+        // result says what will run. The MIN_BUFFER_MB floor is
         // preserved: on a device where overhead alone already exceeds safe (the
         // engine's deliberate constrained-device fallback) the clamp settles on
         // MIN_BUFFER_MB and does not fight it. No-op on the normal path, where

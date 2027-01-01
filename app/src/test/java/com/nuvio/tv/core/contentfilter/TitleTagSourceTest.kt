@@ -62,6 +62,29 @@ class TitleTagSourceTest {
     }
 
     @Test
+    fun `the IMDb id comes top-level for a movie and under appended external_ids for a series`() = runTest {
+        val api = mockk<TmdbApi>()
+        // As TMDB sends them (checked live 2026-11-30): the appended block carries no id, a series has imdb_id only there.
+        val movie = json.decodeFromString(
+            TmdbTagDetailsResponse.serializer(),
+            """{"id":603,"imdb_id":"tt0133093","keywords":{"keywords":[]}}"""
+        )
+        val tv = json.decodeFromString(
+            TmdbTagDetailsResponse.serializer(),
+            """{"id":1399,"keywords":{"results":[]},"external_ids":{"imdb_id":"tt0944947","tvdb_id":121361}}"""
+        )
+        val blank = json.decodeFromString(TmdbTagDetailsResponse.serializer(), """{"id":7,"imdb_id":" "}""")
+        coEvery { api.getMovieTags(603, "k", any()) } returns Response.success(movie)
+        // Exact: the series call must append external_ids, or a series row's TMDB id is never confirmed.
+        coEvery { api.getTvTags(1399, "k", "keywords,external_ids") } returns Response.success(tv)
+        coEvery { api.getMovieTags(7, "k", any()) } returns Response.success(blank)
+        val source = TmdbTitleTagSource(api)
+        assertEquals("tt0133093", (source.tags(TitleKind.MOVIE, 603, "k") as Fetch.Ok).value.imdbId)
+        assertEquals("tt0944947", (source.tags(TitleKind.TV, 1399, "k") as Fetch.Ok).value.imdbId)
+        assertEquals(null, (source.tags(TitleKind.MOVIE, 7, "k") as Fetch.Ok).value.imdbId)
+    }
+
+    @Test
     fun `an empty 200 is ok only where allowed (the key probe)`() {
         assertEquals(Fetch.Ok(Unit), classify(Response.success<Unit>(null), allowEmptyBody = true))
         assertEquals(Fetch.Failed(io = false), classify(Response.success<Unit>(null), allowEmptyBody = false))

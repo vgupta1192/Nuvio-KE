@@ -26,6 +26,15 @@ class AuthRefreshResponsePolicyTest {
     }
 
     @Test
+    fun `a refused app key on the refresh grant is retried, never read as the session ending`() {
+        assertTrue(refreshResponse(statusCode = 401, body = "{\"message\":\"Invalid API key\"}"))
+        assertTrue(refreshResponse(statusCode = 401, body = "No API key found in request"))
+        assertTrue(refreshResponse(statusCode = 403, body = "Invalid API key"))
+        assertFalse(refreshResponse(statusCode = 401, body = "refresh_token_not_found"))
+        assertFalse(refreshResponse(statusCode = 400, body = "Invalid API key"))
+    }
+
+    @Test
     fun `does not apply auth policy to other requests`() {
         assertFalse(
             shouldRetryAuthRefreshResponse(
@@ -60,12 +69,14 @@ class AuthRefreshResponsePolicyTest {
     private fun refreshResponse(
         statusCode: Int,
         server: String? = null,
-        cloudflareRay: String? = null
+        cloudflareRay: String? = null,
+        body: String? = null
     ): Boolean = shouldRetryAuthRefreshResponse(
         statusCode = statusCode,
         path = "/auth/v1/token",
         grantType = "refresh_token",
         server = server,
-        cloudflareRay = cloudflareRay
+        cloudflareRay = cloudflareRay,
+        responseBody = body
     )
 }

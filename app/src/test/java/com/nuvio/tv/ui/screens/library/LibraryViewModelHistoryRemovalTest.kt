@@ -10,6 +10,7 @@ import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -21,8 +22,7 @@ import org.junit.Test
 
 /**
  * Spec 104 S2 (red team c902f7db): History › Remove passes the row's type, so a film's removal reaches the trackers.
- * Main is unconfined, as Main.immediate is on device: the History pipeline drops the row inside the hide, so the type
- * must be read before it.
+ * That the type is read before the row is hidden is not covered: the History pipeline runs off Main.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class LibraryViewModelHistoryRemovalTest {
@@ -67,6 +67,8 @@ class LibraryViewModelHistoryRemovalTest {
             posterOptions = mockk(relaxed = true)
         )
 
+        // Built off Main.
+        viewModel.uiState.first { it.historyLoaded }
         viewModel.removeFromHistory("tt0133093")
 
         coVerify(exactly = 1) { repository.removeFromHistory("tt0133093", null, null, "movie") }

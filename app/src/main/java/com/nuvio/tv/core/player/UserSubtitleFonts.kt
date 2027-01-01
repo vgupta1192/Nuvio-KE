@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.annotation.VisibleForTesting
 import com.nuvio.tv.data.local.UserSubtitleFontStore
 import com.nuvio.tv.data.local.loadUserSubtitleTypeface
+import com.nuvio.tv.data.local.subtitleFontFile
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -13,8 +14,8 @@ import java.io.IOException
 private const val TAG = "UserSubtitleFonts"
 
 /**
- * Spec 132 S5, ExoPlayer text subtitles and the Settings preview: the chosen user font
- * ([fontId], per profile) over Spec 135's pick. Loaded once per file (cached by path, size and
+ * Spec 132 S5, ExoPlayer text subtitles and the Settings preview: the chosen user or built-in
+ * (Spec 172 S1) font ([fontId], per profile) over Spec 135's pick. Loaded once per file (cached by path, size and
  * modified time, a failed load too); bold is Android's synthetic bold of it. Letters the font lacks
  * come from the system fallback, as for any typeface from a file. Null (Spec 135's pick applies)
  * for no choice, a file that is gone, or one Android can't load. Main thread.
@@ -23,7 +24,7 @@ internal object UserSubtitleTypefaces {
     private val cache = UserFontCache(::loadUserSubtitleTypeface)
 
     fun forStyle(context: Context, fontId: String?, isBold: Boolean): Typeface? {
-        val base = cache.get(fontId?.let { UserSubtitleFontStore.fileOf(context.filesDir, it) }) ?: return null
+        val base = cache.get(subtitleFontFile(context, fontId)) ?: return null
         return if (isBold) Typeface.create(base, Typeface.BOLD) else base
     }
 }

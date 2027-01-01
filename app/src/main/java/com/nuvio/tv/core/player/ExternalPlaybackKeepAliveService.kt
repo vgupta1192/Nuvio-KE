@@ -11,6 +11,8 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.nuvio.tv.R
+import com.nuvio.tv.core.util.appDirectionParagraph
+import com.nuvio.tv.core.util.appLanguageContext
 
 /**
  * Foreground service that prevents the system from killing Nuvio while an
@@ -105,7 +107,9 @@ class ExternalPlaybackKeepAliveService : Service() {
                 getString(R.string.app_name),
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = getString(R.string.external_playback_channel_description)
+                // A service's own context keeps the system language (Spec 192 D9); re-creating the channel
+                // updates the description, so it follows a language change on the next start.
+                description = appLanguageContext().getString(R.string.external_playback_channel_description)
                 setShowBadge(false)
                 setSound(null, null)
             }
@@ -117,8 +121,11 @@ class ExternalPlaybackKeepAliveService : Service() {
     private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText(getString(R.string.external_playback_notification_text))
-            .setSmallIcon(R.drawable.ic_launcher)
+            // The app language (D9), RLM-led in an RTL one: the shade lays it out first-strong (D12).
+            .setContentText(
+                appDirectionParagraph(appLanguageContext().getString(R.string.external_playback_notification_text))
+            )
+            .setSmallIcon(R.drawable.app_logo_mark)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .setSilent(true)

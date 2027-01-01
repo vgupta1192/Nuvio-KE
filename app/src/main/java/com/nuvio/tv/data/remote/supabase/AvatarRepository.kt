@@ -3,6 +3,7 @@ package com.nuvio.tv.data.remote.supabase
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import com.nuvio.tv.core.logging.forLog
 import com.nuvio.tv.data.local.MemberCatalogStorage
 import com.nuvio.tv.core.auth.AuthManager
 import com.nuvio.tv.domain.model.AuthState
@@ -98,7 +99,8 @@ class AvatarRepository @Inject constructor(
     /**
      * Loads the standard catalog, plus the supporter catalog when signed in, into [catalog]
      * (supporter avatars unlock locally, Spec 31 S6; a failed supporter fetch adds nothing). Signed
-     * out it never asks for supporter avatars, so no anonymous answer is cached over the account's.
+     * out, or signed in without a live session yet, it never asks for supporter avatars, so no anonymous answer is
+     * cached over the account's.
      * A failed load keeps the last published catalog. Loads are serialised, so concurrent callers
      * at cold start share one fetch (the second hits the in-memory cache).
      */
@@ -109,7 +111,7 @@ class AvatarRepository @Inject constructor(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                Log.w(MemberAvatarTag, "Unable to load avatar catalog", error)
+                Log.w(MemberAvatarTag, "Unable to load avatar catalog", error.forLog())
             }
         }
     }
@@ -120,6 +122,8 @@ class AvatarRepository @Inject constructor(
         val standardCatalog = getStandardAvatarCatalog()
         if (hadStandardCache) refreshStandardCatalogInBackground()
         if (authManager.authState.value !is AuthState.FullAccount) return standardCatalog
+        // No live session (saved login still retrying, Spec 162 S6 F2): the ask would be anonymous; show what is cached.
+        if (!authManager.hasLiveSession()) return standardCatalog + cachedMemberCatalog.orEmpty()
         val hadMemberCache = cachedMemberCatalog != null
         val memberCatalog = getMemberAvatarCatalog()
         if (hadMemberCache) refreshMemberCatalogInBackground()
@@ -155,7 +159,7 @@ class AvatarRepository @Inject constructor(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            Log.w(MemberAvatarTag, "Unable to load supporter avatar catalog", error)
+            Log.w(MemberAvatarTag, "Unable to load supporter avatar catalog", error.forLog())
             return emptyList()
         }
         memberMetadata = remote
@@ -170,7 +174,7 @@ class AvatarRepository @Inject constructor(
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
-                        Log.w(MemberAvatarTag, "Unable to load supporter avatar ${item.id}", error)
+                        Log.w(MemberAvatarTag, "Unable to load supporter avatar ${item.id}", error.forLog())
                         null
                     }
                 }
@@ -194,7 +198,7 @@ class AvatarRepository @Inject constructor(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                Log.w(MemberAvatarTag, "Unable to refresh avatar catalog", error)
+                Log.w(MemberAvatarTag, "Unable to refresh avatar catalog", error.forLog())
             }
         }
     }
@@ -208,7 +212,7 @@ class AvatarRepository @Inject constructor(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                Log.w(MemberAvatarTag, "Unable to refresh supporter avatars", error)
+                Log.w(MemberAvatarTag, "Unable to refresh supporter avatars", error.forLog())
             }
         }
     }

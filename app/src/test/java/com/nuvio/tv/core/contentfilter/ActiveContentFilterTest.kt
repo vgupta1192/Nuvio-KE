@@ -5,6 +5,7 @@ import com.nuvio.tv.data.local.ProfileContentFilterStore
 import com.nuvio.tv.data.local.ProfileDataStore
 import com.nuvio.tv.domain.contentfilter.ContentFilterSettings
 import com.nuvio.tv.domain.contentfilter.FilterSubject
+import com.nuvio.tv.domain.contentfilter.HiddenTitle
 import com.nuvio.tv.domain.contentfilter.OwnPack
 import com.nuvio.tv.domain.contentfilter.OwnTag
 import com.nuvio.tv.domain.contentfilter.TitleTags
@@ -81,6 +82,34 @@ class ActiveContentFilterTest {
         assertEquals(listOf(ContentFilterSettings.MY_WORDS_ID), ids(filter))
         assertEquals(ContentFilterSettings.MY_WORDS_ID, filter!!.firstHit(FilterSubject(name = "Dragon Ball Z")))
         assertEquals(0, packFileReads)
+    }
+
+    @Test
+    fun `hidden titles apply alone, first, and hide on any of their ids (Spec 167 C)`() = runTest {
+        val southPark = HiddenTitle(listOf("tv:tt0121955", "tv:tmdb:2190"), "South Park", 1997)
+        stored.value = ContentFilterRead.Stored(ContentFilterSettings(hiddenTitles = listOf(southPark)))
+        val alone = active().filter()!!
+        assertEquals(listOf(ContentFilterSettings.HIDDEN_TITLES_ID), ids(alone))
+        assertEquals(0, packFileReads)
+        assertTrue(alone.matchesTitleKeys)
+        assertEquals(ContentFilterSettings.HIDDEN_TITLES_ID, alone.firstHit(FilterSubject(name = "Any name", titleKeys = setOf("tv:tmdb:2190"))))
+        assertNull("ids only, never the name", alone.firstHit(FilterSubject(name = "South Park", titleKeys = setOf("tv:tt1"))))
+        assertNull("another kind is another title", alone.firstHit(FilterSubject(name = "x", titleKeys = setOf("movie:tt0121955"))))
+
+        stored.value = ContentFilterRead.Stored(
+            ContentFilterSettings(enabledPacks = setOf("adult_animation"), myWords = listOf("south"), hiddenTitles = listOf(southPark))
+        )
+        val all = active().filter()!!
+        assertEquals(
+            listOf(ContentFilterSettings.HIDDEN_TITLES_ID, "adult_animation", ContentFilterSettings.MY_WORDS_ID),
+            all.hits(FilterSubject(name = "South Park", tags = TitleTags(setOf(16), setOf(161919), listOf("adult animation"), "en", adult = false), titleKeys = setOf("tv:tt0121955")))
+        )
+    }
+
+    @Test
+    fun `no hidden titles, no title keys to work out`() = runTest {
+        stored.value = ContentFilterRead.Stored(ContentFilterSettings(myWords = listOf("wwe")))
+        assertFalse(active().filter()!!.matchesTitleKeys)
     }
 
     @Test

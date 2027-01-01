@@ -4,13 +4,20 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import com.nuvio.tv.MainDispatcherRule
 import com.nuvio.tv.core.player.ScreensaverController
+import com.nuvio.tv.core.player.SleepTimer
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.data.local.ProfileDataStoreFactory
 import com.nuvio.tv.data.local.TestPreferencesDataStore
+import com.nuvio.tv.domain.model.UserProfile
 import com.nuvio.tv.livetv.data.ChannelRepository
 import com.nuvio.tv.livetv.data.GuideRepository
 import com.nuvio.tv.livetv.data.HiddenChannelStore
+import com.nuvio.tv.livetv.data.LiveChannelChoice
+import com.nuvio.tv.livetv.data.LiveReminder
+import com.nuvio.tv.livetv.data.LiveReminderId
+import com.nuvio.tv.livetv.data.LiveAspectStore
 import com.nuvio.tv.livetv.data.LiveTvUserStore
+import com.nuvio.tv.livetv.data.ProfileLiveChannelsStore
 import com.nuvio.tv.livetv.model.Channel
 import com.nuvio.tv.livetv.model.EpgRef
 import com.nuvio.tv.livetv.model.LiveStream
@@ -83,17 +90,25 @@ class LiveTvViewModelTest {
         every { it.unloads } returns unloads
         coEvery { it.loadChannels() } just runs
         coEvery { it.loadGuides() } coAnswers { guidesGate.await() }
-        coEvery { it.refreshStale() } just runs
+        coEvery { it.refreshStale(any()) } just runs
         coEvery { it.packSummary() } returns null
     }
     private val prefs = TestPreferencesDataStore()
     private val factory = mockk<ProfileDataStoreFactory>().also {
         every { it.get(any(), any()) } returns prefs as DataStore<Preferences>
     }
-    private val profiles = mockk<ProfileManager>().also { every { it.activeProfileId } returns MutableStateFlow(1) }
+    // Null = the stored id still loads. The primary (1) never has a channel limit.
+    private val storedProfileId = MutableStateFlow<Int?>(1)
+    private val profiles = mockk<ProfileManager>().also {
+        every { it.activeProfileId } returns MutableStateFlow(1)
+        every { it.storedActiveProfileId } returns storedProfileId
+    }
+    private val channelsStore = ProfileLiveChannelsStore(factory)
     private val userStore = LiveTvUserStore(factory, profiles)
     private val tuneState = MutableStateFlow<LiveTuneState>(LiveTuneState.Idle)
     private val player = mockk<LivePlayer>(relaxed = true).also { every { it.state } returns tuneState }
+    private val link = LiveReminderLink()
+    private val screensaver = ScreensaverController(mockk(relaxed = true)) { 0L }
     private val channels by lazy { ChannelRepository(tmp.root, { 0L }, io) }
 
     private fun ch(key: String, groups: List<String> = emptyList()) =
@@ -118,10 +133,15 @@ class LiveTvViewModelTest {
             guides,
             IptvMetadataRepository(tmp.root, SourceFetcher(OkHttpClient(), io), { 0L }, io, "http://127.0.0.1:1/"),
             HiddenChannelStore(tmp.root, io),
-            StreamHealthStore(tmp.root, io),
+            StreamHealthStore(tmp.root, io, backgroundScope),
             userStore,
-            mockk<ScreensaverController>(relaxed = true),
+            screensaver,
             player,
+            profiles,
+            channelsStore,
+            link,
+            LiveAspectStore(tmp.root, io),
+            SleepTimer(backgroundScope) { 0L },
             mainDispatcherRule.dispatcher
         )
         if (subscribe) {
@@ -186,7 +206,7 @@ class LiveTvViewModelTest {
     fun `first open goes to Favorites when one is listed, focus on the last-watched channel`() =
         runTest(mainDispatcherRule.dispatcher) {
             seedChannels()
-            userStore.toggleFavorite("a2")
+            userStore.toggleFavorite("a2", null)
             userStore.recordWatched("a3", 1)
             val vm = viewModel()
             val ui = vm.uiState.value
@@ -263,7 +283,7 @@ class LiveTvViewModelTest {
             screen = launch { vm.uiState.collect {} }
             runCurrent()
             coVerify(exactly = 2) { manager.loadChannels() }
-            coVerify(exactly = 1) { manager.refreshStale() } // first read only
+            coVerify(exactly = 2) { manager.refreshStale(any()) } // once per time the screen showed
             assertFalse(vm.uiState.value.loading)
             assertEquals(listOf("a1", "a3"), vm.uiState.value.rows.map { it.channel.key })
             // The preview comes back on the focused channel once the rows are read again.
@@ -282,13 +302,66 @@ class LiveTvViewModelTest {
             runCurrent()
             // The movie that unloaded is on screen: nothing is read until Live TV shows again.
             coVerify(exactly = 1) { manager.loadChannels() }
-            coVerify(exactly = 0) { manager.refreshStale() }
+            coVerify(exactly = 0) { manager.refreshStale(any()) }
             guidesGate.complete(Unit)
             vm.resumePreview()
             runCurrent()
             coVerify(exactly = 2) { manager.loadChannels() }
-            coVerify(exactly = 1) { manager.refreshStale() }
+            coVerify(exactly = 1) { manager.refreshStale(any()) }
             assertFalse(vm.uiState.value.loading)
+        }
+
+    @Test
+    fun `each return to the screen refreshes what is stale, one pass at a time and never while away`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            seedChannels()
+            var gate = CompletableDeferred(Unit)
+            var goesOn: (() -> Boolean)? = null
+            coEvery { manager.refreshStale(any()) } coAnswers {
+                goesOn = firstArg()
+                gate.await()
+            }
+            val vm = viewModel()
+            vm.resumePreview()
+            runCurrent()
+            coVerify(exactly = 1) { manager.refreshStale(any()) }
+
+            // Sources and back (Spec 220 L13-01).
+            gate = CompletableDeferred()
+            vm.stopPreview()
+            vm.resumePreview()
+            runCurrent()
+            coVerify(exactly = 2) { manager.refreshStale(any()) }
+
+            // A running pass stops before its next source once the screen leaves.
+            assertTrue(goesOn!!())
+            vm.stopPreview()
+            assertFalse(goesOn!!())
+            vm.resumePreview()
+
+            // Twice more while that pass runs: one more pass after it, for what was added meanwhile.
+            repeat(2) {
+                vm.stopPreview()
+                runCurrent()
+                vm.resumePreview()
+                runCurrent()
+            }
+            coVerify(exactly = 2) { manager.refreshStale(any()) }
+            gate.complete(Unit)
+            runCurrent()
+            coVerify(exactly = 3) { manager.refreshStale(any()) }
+
+            // Back and gone again during a pass: nothing starts once it ends.
+            gate = CompletableDeferred()
+            vm.stopPreview()
+            vm.resumePreview()
+            runCurrent()
+            vm.stopPreview()
+            vm.resumePreview()
+            vm.stopPreview()
+            gate.complete(Unit)
+            runCurrent()
+            coVerify(exactly = 4) { manager.refreshStale(any()) }
         }
 
     @Test
@@ -424,7 +497,7 @@ class LiveTvViewModelTest {
     @Test
     fun `a lost channel is never tuned by focus, OK or zapping`() = runTest(mainDispatcherRule.dispatcher) {
         seedChannels()
-        listOf("a1", "a2", "a3").forEach { userStore.toggleFavorite(it) }
+        listOf("a1", "a2", "a3").forEach { userStore.toggleFavorite(it, null) }
         val vm = viewModel()
         val lost = vm.uiState.value.rows.single { it.lost }.channel
         vm.onRowFocused(lost)
@@ -439,11 +512,122 @@ class LiveTvViewModelTest {
         verify(exactly = 1) { player.tune(match { it.key == "a1" }) }
     }
 
+    /** Four listed channels in All; the player's state follows each tune, as the real one's does. */
+    private suspend fun zapLineup(): List<Channel> {
+        val list = listOf(ch("z1"), ch("z2"), ch("z3"), ch("z4"))
+        channels.replaceSource("a", list)
+        every { player.tune(any()) } answers { tuneState.value = LiveTuneState.Tuning(firstArg(), 0, 0) }
+        return list
+    }
+
+    @Test
+    fun `a full-screen zap run tunes its first press at once and the channel it stops on after the rest`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            val z1 = zapLineup().first()
+            val vm = viewModel()
+            tuneState.value = LiveTuneState.Playing(z1)
+
+            assertEquals("z2", vm.zap(+1, atRest = true))
+            verify(exactly = 1) { player.tune(match { it.key == "z2" }) }
+            advanceTimeBy(300)
+            // Within the rest: the banner moves on from z2, nothing tunes.
+            assertEquals("z3", vm.zap(+1, atRest = true))
+            assertEquals("z3", vm.focusedKey.value)
+            advanceTimeBy(300)
+            assertEquals("z4", vm.zap(+1, atRest = true))
+            advanceTimeBy(599)
+            runCurrent()
+            verify(exactly = 0) { player.tune(match { it.key == "z3" || it.key == "z4" }) }
+            advanceTimeBy(2)
+            runCurrent()
+            verify(exactly = 1) { player.tune(match { it.key == "z4" }) }
+            verify(exactly = 0) { player.tune(match { it.key == "z3" }) }
+            // Skipped channels never become the last channel.
+            assertEquals("z2", vm.previousKey.value)
+
+            // A press after the rest starts a new run: at once, from the tuned channel.
+            advanceTimeBy(1_000)
+            assertEquals("z1", vm.zap(+1, atRest = true))
+            verify(exactly = 1) { player.tune(match { it.key == "z1" }) }
+            advanceTimeBy(1_000)
+            runCurrent()
+            verify(exactly = 3) { player.tune(any()) }
+            assertEquals("z1", (tuneState.value as LiveTuneState.Tuning).channel.key)
+        }
+
+    @Test
+    fun `a zap run ends without its tune when another tune or the screen leaving takes over`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            val (z1, _, z3) = zapLineup()
+            val vm = viewModel()
+            tuneState.value = LiveTuneState.Playing(z1)
+
+            vm.zap(+1, atRest = true) // z2 at once
+            vm.zap(+1, atRest = true) // banner z3
+            assertTrue(vm.tuneNow(z1)) // OK on a row, Back's last channel...: the run's pending z3 is dropped
+            advanceTimeBy(1_000)
+            runCurrent()
+            verify(exactly = 0) { player.tune(match { it.key == "z3" }) }
+
+            vm.zap(+1, atRest = true) // z2 at once (from z1)
+            vm.zap(+1, atRest = true) // banner z3
+            vm.stopPreview()
+            advanceTimeBy(1_000)
+            runCurrent()
+            verify(exactly = 0) { player.tune(match { it.key == z3.key }) }
+
+            // Outside full screen (list CH ±, Next channel) every zap tunes at once.
+            tuneState.value = LiveTuneState.Playing(z1)
+            vm.zap(+1)
+            vm.zap(+1)
+            verify(exactly = 1) { player.tune(match { it.key == "z3" }) }
+        }
+
+    @Test
+    fun `a focus preview is no zap run, a run back to its first channel retunes nothing, retry and settle end a run`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            val (z1, _, z3) = zapLineup()
+            val vm = viewModel()
+            tuneState.value = LiveTuneState.Playing(z1)
+
+            // A pending focus preview (list) is not a run: the press tunes at once, from the playing z1.
+            vm.onRowFocused(z3)
+            assertEquals("z2", vm.zap(+1, atRest = true))
+            verify(exactly = 1) { player.tune(match { it.key == "z2" }) }
+
+            // Down then Up within the rest: back on z2, already tuned, so the rest tunes nothing.
+            vm.zap(+1, atRest = true)
+            assertEquals("z2", vm.zap(-1, atRest = true))
+            advanceTimeBy(1_000)
+            runCurrent()
+            verify(exactly = 1) { player.tune(any()) }
+
+            // Retry mid-run: the banner goes back to the playing channel and the run's channel never tunes.
+            vm.zap(+1, atRest = true) // z3 at once
+            assertEquals("z4", vm.zap(+1, atRest = true))
+            vm.retry()
+            assertEquals("z3", vm.focusedKey.value)
+            advanceTimeBy(1_000)
+            runCurrent()
+            verify(exactly = 0) { player.tune(match { it.key == "z4" }) }
+
+            // OK or Back mid-run settles it: the banner's channel tunes at once; outside a run settling does nothing.
+            vm.zap(+1, atRest = true) // z4 at once
+            assertEquals("z1", vm.zap(+1, atRest = true))
+            vm.settleZap()
+            verify(exactly = 1) { player.tune(match { it.key == "z1" }) }
+            vm.settleZap()
+            advanceTimeBy(1_000)
+            runCurrent()
+            verify(exactly = 1) { player.tune(match { it.key == "z1" }) }
+            verify(exactly = 4) { player.tune(any()) } // z2, z3, z4, z1
+        }
+
     @Test
     fun `Back to a lost last channel and a return to a focused lost channel tune nothing`() =
         runTest(mainDispatcherRule.dispatcher) {
             seedChannels()
-            listOf("a1", "a2", "a3").forEach { userStore.toggleFavorite(it) }
+            listOf("a1", "a2", "a3").forEach { userStore.toggleFavorite(it, null) }
             val vm = viewModel()
             val lost = vm.uiState.value.rows.single { it.lost }.channel
             // Tuned the lost channel's key before it went lost: now it is the last channel.
@@ -519,10 +703,116 @@ class LiveTvViewModelTest {
             assertEquals(null, vm.schedule.value)
         }
 
+    /** [programmes] as the guide of [a1], in the same place as a refresh would leave them. */
+    private suspend fun guideOfA1(vararg programmes: EpgProgramme) = guides.put(
+        "g",
+        EpgSnapshot(
+            channels = mapOf("One.us" to EpgChannel("One.us", listOf("One"), null)),
+            programmes = mapOf("One.us" to programmes.toList()),
+            windowStartMs = programmes.first().startMs, windowEndMs = programmes.last().stopMs, complete = true
+        )
+    )
+
+    @Test
+    fun `OK on a later programme sets its reminder and removes it, and the reminder follows the guide while Live TV shows`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            channels.replaceSource("a", listOf(a1.copy(tvgId = "One.us", channelNumber = "6"), a3))
+            sources.value = sources.value + LiveSource("g", SourceKind.XMLTV, "Kids guide", "https://example.org/g.xml", 0L)
+            val now = System.currentTimeMillis()
+            val airing = EpgProgramme(now - 600_000, now + 600_000, "Morning Toons")
+            val later = EpgProgramme(now + 600_000, now + 1_200_000, "Story Time")
+            guideOfA1(airing, later)
+            val vm = viewModel()
+            vm.resumePreview()
+            runCurrent()
+
+            assertFalse(vm.toggleReminder("a1", airing)) // started
+            assertFalse(vm.toggleReminder("gone", later))
+            assertTrue(vm.toggleReminder("a1", later))
+            runCurrent()
+            assertEquals(setOf(LiveReminderId("a1", later.startMs)), vm.reminderIds.value)
+            val set = userStore.remindersFor(1).first().single()
+            // No iptv-org data here: a channel with a tvg-id has no category a limit may go by.
+            assertEquals(LiveReminder("a1", "a", later.startMs, later.stopMs, "Story Time", "a1", "6"), set)
+
+            val moved = later.copy(startMs = later.startMs + 1, stopMs = later.stopMs + 60_000)
+            guideOfA1(airing, moved)
+            runCurrent()
+            assertEquals(listOf(set.copy(startMs = moved.startMs, stopMs = moved.stopMs)), userStore.remindersFor(1).first())
+            // D9: a programme the guide drops keeps its reminder where it was.
+            guideOfA1(airing, moved.copy(title = "Story Time Special"))
+            runCurrent()
+            assertEquals(setOf(LiveReminderId("a1", moved.startMs)), vm.reminderIds.value)
+
+            assertFalse(vm.toggleReminder("a1", moved)) // removed
+            runCurrent()
+            assertTrue(vm.reminderIds.value.isEmpty())
+        }
+
+    @Test
+    fun `a reminder's Watch opens its channel instead of the focused row, through the tune gate, and only for its profile`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            seedChannels()
+            val vm = viewModel()
+            vm.onRowFocused(a1)
+            fun arrive(ask: LiveReminderLink.Ask): Boolean {
+                link.ask(ask)
+                vm.resumePreview()
+                return vm.openAsked()
+            }
+            assertTrue(arrive(LiveReminderLink.Ask(1, "a3")))
+            verify(exactly = 0) { player.tune(match { it.key == "a1" }) }
+            verify(exactly = 1) { player.tune(match { it.key == "a3" }) }
+            assertEquals("a3", vm.focusedKey.value)
+            assertNull(link.asked.value)
+
+            // Lost, unknown or another profile's: nothing opens, the focused row plays.
+            assertFalse(arrive(LiveReminderLink.Ask(1, "a2")))
+            assertFalse(arrive(LiveReminderLink.Ask(1, "gone")))
+            assertFalse(arrive(LiveReminderLink.Ask(2, "a1")))
+            verify(exactly = 0) { player.tune(match { it.key != "a3" }) }
+            verify(exactly = 4) { player.tune(match { it.key == "a3" }) }
+
+            // Left before it could open: the next visit does not open it.
+            link.ask(LiveReminderLink.Ask(1, "a1"))
+            vm.stopPreview()
+            assertNull(link.asked.value)
+        }
+
+    @Test
+    fun `a film closing after its channel started does not mark the channel as not playing`() = runTest(mainDispatcherRule.dispatcher) {
+        viewModel()
+        runCurrent()
+        screensaver.setPlaybackActive(true) // the film
+        runCurrent()
+        tuneState.value = LiveTuneState.Tuning(a1, 1, 1)
+        runCurrent()
+        screensaver.setPlaybackActive(false) // PlayerViewModel.onCleared, once its screen has faded out
+        runCurrent()
+        assertTrue(screensaver.playbackActive.value)
+        tuneState.value = LiveTuneState.Idle
+        runCurrent()
+        assertFalse(screensaver.playbackActive.value)
+        screensaver.setPlaybackActive(true) // a film again: an idle Live TV leaves it alone
+        runCurrent()
+        assertTrue(screensaver.playbackActive.value)
+    }
+
+    @Test
+    fun `the link names the channel tuning or playing, not one that gave up`() = runTest(mainDispatcherRule.dispatcher) {
+        viewModel()
+        tuneState.value = LiveTuneState.Tuning(a1, 1, 1)
+        runCurrent()
+        assertEquals("a1", link.playing)
+        tuneState.value = LiveTuneState.Idle
+        runCurrent()
+        assertNull(link.playing)
+    }
+
     @Test
     fun `a lost channel opens no schedule`() = runTest(mainDispatcherRule.dispatcher) {
         seedChannels()
-        listOf("a1", "a2", "a3").forEach { userStore.toggleFavorite(it) }
+        listOf("a1", "a2", "a3").forEach { userStore.toggleFavorite(it, null) }
         val vm = viewModel()
         backgroundScope.launch { vm.schedule.collect {} }
         val lost = vm.uiState.value.rows.single { it.lost }
@@ -554,6 +844,15 @@ class LiveTvViewModelTest {
             val grid = opened.guide!!
             assertEquals(listOf("Airing"), grid.row(guided.key).map { it.programme.title })
             assertTrue(grid.row(a3.key).isEmpty())
+
+            // Switching between the two grid views keeps the same layout (Spec 179).
+            vm.selectView(LiveTvView.COMPACT)
+            runCurrent()
+            assertEquals(LiveTvView.COMPACT, vm.uiState.value.view)
+            assertSame(grid, vm.uiState.value.guide)
+            vm.selectView(LiveTvView.GUIDE)
+            runCurrent()
+            assertSame(grid, vm.uiState.value.guide)
 
             // A new minute alone lays nothing out again (the ticker reads the real clock, so its value
             // may or may not differ; either way the layout is the same object).
@@ -588,8 +887,12 @@ class LiveTvViewModelTest {
             runCurrent()
             assertEquals("compact", userStore.state.first().lastView)
             // List let the layout go: back in a grid it is made again.
-            assertNotSame(beforeList, vm.uiState.value.guide)
-            assertEquals(beforeList, vm.uiState.value.guide)
+            val again = vm.uiState.value.guide!!
+            assertNotSame(beforeList, again)
+            // GuideRows compare by identity (Spec 179 P217: laid out as read): the same layout, row by row.
+            assertEquals(beforeList.bounds, again.bounds)
+            assertEquals(beforeList.row(guided.key), again.row(guided.key))
+            assertEquals(beforeList.guideId(guided.key), again.guideId(guided.key))
         }
 
     @Test
@@ -683,7 +986,9 @@ class LiveTvViewModelTest {
             val matched = backgroundScope.launch { vm.awaitGuideMatch() }
             runCurrent()
             assertTrue(matched.isActive)
-            coVerify(exactly = 0) { manager.refreshStale() }
+            vm.resumePreview()
+            runCurrent()
+            coVerify(exactly = 0) { manager.refreshStale(any()) }
 
             guidesGate.complete(Unit)
             runCurrent()
@@ -698,7 +1003,7 @@ class LiveTvViewModelTest {
             assertTrue(matched.isCompleted)
             assertFalse(vm.guidePanel(guided.key)!!.loading)
             // The refresh waits for the guide read (it decides staleness from what is read).
-            coVerify(exactly = 1) { manager.refreshStale() }
+            coVerify(exactly = 1) { manager.refreshStale(any()) }
         }
 
     @Test
@@ -1005,10 +1310,10 @@ class LiveTvViewModelTest {
     fun `with Preview on focus off a cold open on Favorites plays the first favorite, not the unlisted last-watched`() =
         runTest(mainDispatcherRule.dispatcher) {
             seedChannels()
-            userStore.toggleFavorite("a1")
-            userStore.toggleFavorite("a3")
+            userStore.toggleFavorite("a1", null)
+            userStore.toggleFavorite("a3", null)
             userStore.recordWatched("a1", 1)
-            userStore.toggleFavorite("a1") // a1 last watched, no longer a favorite: Favorites opens on a3
+            userStore.toggleFavorite("a1", null) // a1 last watched, no longer a favorite: Favorites opens on a3
             userStore.setPreviewOnFocus(false)
             coldOpen(previewOn = false, focused = "a1", expected = "a3")
         }
@@ -1131,5 +1436,178 @@ class LiveTvViewModelTest {
         assertTrue(ui.search!!.pending)
         assertTrue(ui.search!!.hits.isEmpty())
         assertEquals(0, ui.search!!.total) // no count while the stores are read again
+    }
+
+    // Spec 220 D10: channels per child.
+
+    private suspend fun limitTo(vararg keys: String) =
+        channelsStore.write(2, LiveChannelChoice(limited = true, channels = keys.toSet()))
+
+    private fun tuneFake() {
+        every { player.tune(any()) } answers { tuneState.value = LiveTuneState.Playing(firstArg()) }
+        every { player.stop() } answers { tuneState.value = LiveTuneState.Idle }
+    }
+
+    @Test
+    fun `a limited profile lists, searches and tunes its channels only`() = runTest(mainDispatcherRule.dispatcher) {
+        storedProfileId.value = 2
+        seedChannels()
+        limitTo("a1")
+        userStore.toggleFavorite("a3", null)
+        userStore.recordWatched("a3", 1)
+        val vm = viewModel()
+        vm.selectFilter(LiveTvFilter.ALL)
+        runCurrent()
+        val ui = vm.uiState.value
+        assertTrue(ui.limited)
+        assertEquals(listOf("a1"), ui.rows.map { it.channel.key })
+        assertEquals(mapOf(LiveTvFilter.Favorites to 0, LiveTvFilter.Recents to 0), ui.counts)
+        assertEquals("1", vm.number("a1"))
+        assertNull(vm.channel("a3"))
+        vm.openSearch()
+        vm.setSearchQuery("a3")
+        runCurrent()
+        assertTrue(vm.uiState.value.search!!.hits.isEmpty())
+
+        // A stale row (OK, Right, a rest) is refused; so is changing Live TV for the whole home.
+        assertFalse(vm.tuneNow(a3))
+        assertNull(vm.openSchedule(a3))
+        vm.onRowFocused(a3)
+        advanceTimeBy(700)
+        verify(exactly = 0) { player.tune(any()) }
+        assertTrue(vm.tuneNow(a1))
+        verify(exactly = 1) { player.tune(match { it.key == "a1" }) }
+        vm.hideChannel("a1")
+        vm.chooseGuide("a1", null)
+        vm.addPack()
+        vm.addBroadcasters()
+        runCurrent()
+        assertNotNull(vm.channel("a1"))
+        assertTrue(channels.overrides.value.isEmpty())
+        coVerify(exactly = 0) { manager.addPack() }
+        coVerify(exactly = 0) { manager.addBroadcasters() }
+    }
+
+    @Test
+    fun `a limited profile with nothing to show says so, and one with a lost favorite keeps its list (stage A5)`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            storedProfileId.value = 2
+            seedChannels()
+            limitTo()
+            val vm = viewModel()
+            runCurrent()
+            assertTrue(vm.uiState.value.nothingAllowed)
+            limitTo("a1")
+            runCurrent()
+            assertFalse(vm.uiState.value.nothingAllowed)
+            channels.replaceSource("a", listOf(a3)) // a1 lost: listed in Favorites and Recents only
+            runCurrent()
+            assertTrue(vm.uiState.value.nothingAllowed)
+            userStore.toggleFavorite("a1", null)
+            runCurrent()
+            assertFalse(vm.uiState.value.nothingAllowed)
+        }
+
+    @Test
+    fun `nothing shows or tunes until the profile and its limit are read`() = runTest(mainDispatcherRule.dispatcher) {
+        storedProfileId.value = null
+        seedChannels()
+        val vm = viewModel()
+        assertTrue(vm.uiState.value.loading)
+        assertFalse(vm.tuneNow(a1))
+        vm.hideChannel("a1")
+        storedProfileId.value = 1
+        runCurrent()
+        assertEquals(listOf("a1", "a3"), vm.uiState.value.rows.map { it.channel.key })
+        assertFalse(vm.uiState.value.limited)
+        assertTrue(vm.tuneNow(a1))
+    }
+
+    @Test
+    fun `a playing channel that leaves the limited lineup stops and says so, a lost one plays on`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            storedProfileId.value = 2
+            seedChannels()
+            limitTo("a1", "a3")
+            tuneFake()
+            val vm = viewModel()
+            val taken = mutableListOf<String>()
+            backgroundScope.launch { vm.channelTaken.collect { taken += it } }
+            vm.resumePreview()
+            assertTrue(vm.tuneNow(a1))
+            runCurrent()
+            channels.replaceSource("a", listOf(a3)) // a1 lost: still held
+            runCurrent()
+            assertEquals("a1", tuneState.value.channel?.key)
+            assertTrue(taken.isEmpty())
+
+            tuneState.value = LiveTuneState.Tuning(a1, 1, 2) // any state but idle
+            limitTo("a3")
+            runCurrent()
+            assertEquals(LiveTuneState.Idle, tuneState.value)
+            assertEquals(listOf("a1"), taken)
+            // Retry and the next stream of a channel taken away are refused too.
+            tuneState.value = LiveTuneState.Playing(a1)
+            vm.retry()
+            vm.nextStream()
+            verify(exactly = 0) { player.retry() }
+            verify(exactly = 0) { player.nextStream() }
+        }
+
+    @Test
+    fun `a limit set while the screen is away refuses the lineup held from before`() = runTest(mainDispatcherRule.dispatcher) {
+        storedProfileId.value = 2
+        seedChannels()
+        val vm = viewModel(subscribe = false)
+        vm.resumePreview()
+        val screen = launch { vm.uiState.collect {} }
+        runCurrent()
+        vm.stopPreview()
+        screen.cancel()
+        advanceTimeBy(6_000)
+        limitTo("a3")
+        runCurrent()
+        assertFalse(vm.tuneNow(a1))
+        assertNull(vm.channel("a1"))
+        verify(exactly = 0) { player.tune(any()) }
+    }
+
+    @Test
+    fun `another active profile stops the player and is never served`() = runTest(mainDispatcherRule.dispatcher) {
+        seedChannels()
+        tuneFake()
+        val vm = viewModel()
+        vm.resumePreview()
+        assertTrue(vm.tuneNow(a1))
+        runCurrent()
+        storedProfileId.value = 2
+        runCurrent()
+        assertEquals(LiveTuneState.Idle, tuneState.value)
+        assertTrue(vm.uiState.value.loading)
+        assertFalse(vm.tuneNow(a1))
+        vm.stopPreview()
+        vm.resumePreview()
+        assertEquals(LiveTuneState.Idle, tuneState.value)
+        // Back under the profile it opened for, it serves again.
+        storedProfileId.value = 1
+        runCurrent()
+        assertTrue(vm.tuneNow(a1))
+    }
+
+    @Test
+    fun `the Sources route waits for the limit and refuses a limited profile`() = runTest(mainDispatcherRule.dispatcher) {
+        storedProfileId.value = null
+        limitTo("a1")
+        every { profiles.profiles } returns MutableStateFlow(listOf(UserProfile(id = 2, name = "Zayn", avatarColorHex = "#E8743B")))
+        val access = LiveTvAccessViewModel(profiles, channelsStore)
+        runCurrent()
+        assertNull(access.sourcesAllowed.value)
+        storedProfileId.value = 2
+        runCurrent()
+        assertEquals(false, access.sourcesAllowed.value)
+        assertEquals("Zayn", access.profileName.value)
+        storedProfileId.value = 1
+        runCurrent()
+        assertEquals(true, access.sourcesAllowed.value)
     }
 }

@@ -46,7 +46,8 @@ class AddonConfigServerTest {
                     type = "collection",
                     isDisabled = true
                 )
-            )
+            ),
+            disabledCollectionKeys = listOf("collection_saved")
         )
         val proposedChange = PendingAddonChange(
             proposedUrls = listOf("https://other.example"),
@@ -66,7 +67,9 @@ class AddonConfigServerTest {
         assertEquals(listOf("catalog_a", "collection_saved"), sanitized.proposedCatalogOrderKeys)
         assertEquals(listOf("collection_saved"), sanitized.proposedDisabledCatalogKeys)
         assertEquals("[{\"id\":\"new\"}]", sanitized.proposedCollectionsJson)
-        assertEquals(listOf("collection_new"), sanitized.proposedDisabledCollectionKeys)
+        // Hiding a collection is saved with the catalogs, which this profile cannot change (Spec 201 L10-07).
+        assertEquals(currentState.disabledCollectionKeys, sanitized.proposedDisabledCollectionKeys)
+        assertEquals(currentState, sanitized.served)
     }
 
     @Test
@@ -377,6 +380,36 @@ class AddonConfigServerTest {
             val page = server.serve(FakeGetSession(uri))
             assertEquals(NanoHTTPD.Response.Status.OK, page.status)
             assertNoAbsoluteSameOriginPath(page.bodyText())
+        }
+    }
+
+    @Test
+    fun `a save carries what the page showed when it loaded, and an absent hidden list stays absent`() {
+        var addons = listOf(AddonInfo(url = "https://a.example", name = "A", description = null))
+        var proposed: PendingAddonChange? = null
+        val server = AddonConfigServer(
+            token = TOKEN,
+            context = context,
+            webConfigMode = AddonWebConfigMode.FULL,
+            currentPageStateProvider = { PageState(addons = addons, catalogs = emptyList()) },
+            onChangeProposed = { proposed = it }
+        )
+        server.serve(FakeGetSession("/a/$TOKEN/api/state"))
+        // Its manifest loads after the page did.
+        addons = addons + AddonInfo(url = "https://late.example", name = "Late", description = null)
+
+        server.serve(FakePostSession("""{"urls":["https://a.example"]}""", uri = "/a/$TOKEN/api/addons"))
+
+        assertEquals(listOf("https://a.example"), proposed?.served?.addons?.map { it.url })
+        assertEquals(null, proposed?.proposedDisabledCatalogKeys)
+    }
+
+    @Test
+    fun `only the phone page's own routes answer`() {
+        val server = tokenServer()
+
+        for (path in listOf("api/addons", "api/collections")) {
+            assertEquals(NanoHTTPD.Response.Status.NOT_FOUND, server.serve(FakeGetSession("/a/$TOKEN/$path")).status)
         }
     }
 

@@ -37,6 +37,7 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PlayCircleOutline
 import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,6 +60,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -71,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Icon
@@ -534,30 +537,34 @@ private fun ReportPartView(part: ReportPart, file: ReportFile, onBack: () -> Uni
                 Text(text = meta, style = NuvioTheme.textStyles.caption, color = marquee.onImage2)
             }
             if (part != ReportPart.SETTINGS) RemovedKey()
-            if (part == ReportPart.SETTINGS) {
-                // B3: player, video and audio, then buffer and network and the network test.
-                val split = lines.indexOfFirst { it.startsWith("# buffer") }.takeIf { it > 0 } ?: lines.size
-                Row(
-                    modifier = Modifier.weight(1f).verticalScroll(columnsState),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    listOf(lines.subList(0, split), lines.subList(split, lines.size)).forEach { column ->
-                        Column(modifier = Modifier.weight(1f).logBox().onSizeChanged { boxWidth = it.width }) {
-                            column.forEach { ReportTextLine(it, pan) }
+            // Log and settings lines are machine text: left to right in every language, so a line starts at the left
+            // and Right pans to its end (Spec 192 D13, sheet RP1).
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                if (part == ReportPart.SETTINGS) {
+                    // B3: player, video and audio, then buffer and network and the network test.
+                    val split = lines.indexOfFirst { it.startsWith("# buffer") }.takeIf { it > 0 } ?: lines.size
+                    Row(
+                        modifier = Modifier.weight(1f).verticalScroll(columnsState),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        listOf(lines.subList(0, split), lines.subList(split, lines.size)).forEach { column ->
+                            Column(modifier = Modifier.weight(1f).logBox().onSizeChanged { boxWidth = it.width }) {
+                                column.forEach { ReportTextLine(it, pan) }
+                            }
                         }
                     }
-                }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    userScrollEnabled = false,
-                    modifier = Modifier.weight(1f).fillMaxWidth().logBox().onSizeChanged { boxWidth = it.width }
-                ) {
-                    items(lines) { ReportTextLine(it, pan) }
-                }
-                // The log opens at its newest lines (B2: newest at the bottom).
-                if (part == ReportPart.LOG) {
-                    LaunchedEffect(lines.size) { if (lines.isNotEmpty()) listState.scrollToItem(lines.size - 1) }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        userScrollEnabled = false,
+                        modifier = Modifier.weight(1f).fillMaxWidth().logBox().onSizeChanged { boxWidth = it.width }
+                    ) {
+                        items(lines) { ReportTextLine(it, pan) }
+                    }
+                    // The log opens at its newest lines (B2: newest at the bottom).
+                    if (part == ReportPart.LOG) {
+                        LaunchedEffect(lines.size) { if (lines.isNotEmpty()) listState.scrollToItem(lines.size - 1) }
+                    }
                 }
             }
             Row(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.End) {

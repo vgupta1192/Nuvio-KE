@@ -2,6 +2,7 @@ package com.nuvio.tv.core.server
 
 import android.content.Context
 import com.nuvio.tv.R
+import com.nuvio.tv.core.util.withAppLocale
 
 object AddonWebPage {
 
@@ -69,7 +70,7 @@ ${tabButtons}
     <div class="add-section">
       <label>${context.getString(R.string.web_add_addon_url)}</label>
       <div class="add-row">
-        <input type="url" id="addonUrl" placeholder="${context.getString(R.string.web_placeholder_url)}" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <input type="url" dir="ltr" id="addonUrl" placeholder="${context.getString(R.string.web_placeholder_url)}" autocomplete="off" autocapitalize="off" spellcheck="false">
         <button class="btn" id="addBtn" onclick="addAddon()">${context.getString(R.string.web_btn_add)}</button>
       </div>
       <div class="add-error" id="addError"></div>
@@ -111,16 +112,22 @@ ${tabButtons}
         } else {
             ""
         }
+        // Hiding a collection is a catalog setting: a profile that shares the primary's cannot save it (Spec 201 L10-07).
+        val collectionVisibilityHtml = if (allowCatalogManagement) {
+            """      <div class="add-section" style="display:flex;gap:0.5rem">
+        <button class="btn" onclick="enableAllCollections()" style="flex:1">${context.getString(R.string.web_btn_show_all)}</button>
+        <button class="btn" onclick="disableAllCollections()" style="flex:1">${context.getString(R.string.web_btn_hide_all)}</button>
+      </div>
+"""
+        } else {
+            ""
+        }
         val collectionsTabHtml = if (allowCollectionManagement) {
             """
   <div class="tab-content${if (defaultTab == "collections") " active" else ""}" id="tab-collections">
     <div class="section-block">
       <div class="section-label">${context.getString(R.string.web_tab_collections)}</div>
-      <div class="add-section" style="display:flex;gap:0.5rem">
-        <button class="btn" onclick="enableAllCollections()" style="flex:1">${context.getString(R.string.web_btn_show_all)}</button>
-        <button class="btn" onclick="disableAllCollections()" style="flex:1">${context.getString(R.string.web_btn_hide_all)}</button>
-      </div>
-      <div class="add-section" style="display:flex;gap:0.5rem">
+$collectionVisibilityHtml      <div class="add-section" style="display:flex;gap:0.5rem">
         <button class="btn" onclick="addCollection()" style="flex:1">${context.getString(R.string.web_btn_new_collection)}</button>
         <button class="btn" onclick="exportCollections()" style="flex:1">${context.getString(R.string.web_btn_export)}</button>
         <button class="btn" onclick="showImportModal()" style="flex:1">${context.getString(R.string.web_btn_import)}</button>
@@ -135,7 +142,7 @@ ${tabButtons}
         }
         return """
 <!DOCTYPE html>
-<html lang="en">
+<html ${context.htmlLangDir()}>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
@@ -143,6 +150,7 @@ ${tabButtons}
 <title>${context.getString(R.string.app_name)} - $pageTitle</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
 <style>
+${RTL_INPUT_CSS}
   * {
     margin: 0;
     padding: 0;
@@ -220,7 +228,7 @@ ${tabButtons}
     font-size: 0.8rem;
     margin-top: 0.75rem;
     display: none;
-    padding-left: 1.25rem;
+    padding-inline-start: 1.25rem;
   }
   .btn {
     display: inline-flex;
@@ -389,7 +397,7 @@ ${tabButtons}
     background: #fff;
     padding: 0.15rem 0.4rem;
     border-radius: 100px;
-    margin-left: 0.5rem;
+    margin-inline-start: 0.5rem;
     vertical-align: middle;
   }
   .empty-state {
@@ -433,7 +441,7 @@ ${tabButtons}
     border: 1px solid rgba(207, 102, 121, 0.35);
     padding: 0.12rem 0.45rem;
     border-radius: 100px;
-    margin-left: 0.5rem;
+    margin-inline-start: 0.5rem;
     vertical-align: middle;
   }
   .badge-collection {
@@ -446,7 +454,7 @@ ${tabButtons}
     border: 1px solid rgba(130, 170, 255, 0.35);
     padding: 0.12rem 0.45rem;
     border-radius: 100px;
-    margin-left: 0.5rem;
+    margin-inline-start: 0.5rem;
     vertical-align: middle;
   }
   .status-overlay {
@@ -647,6 +655,9 @@ ${tabButtons}
     flex-shrink: 0;
   }
   .collapse-arrow.open { transform: rotate(90deg); }
+  /* RTL: the arrow points toward the content it opens, the left (Spec 192 D13, sheet P2). */
+  [dir=rtl] .collapse-arrow { transform: rotate(180deg); }
+  [dir=rtl] .collapse-arrow.open { transform: rotate(90deg); }
 
   /* ── Collection settings section ── */
   .col-settings {
@@ -708,7 +719,7 @@ ${tabButtons}
   .toggle-thumb {
     position: absolute;
     top: 2px;
-    left: 2px;
+    inset-inline-start: 2px;
     width: 18px;
     height: 18px;
     background: #000;
@@ -717,6 +728,8 @@ ${tabButtons}
     box-shadow: 0 1px 3px rgba(0,0,0,0.4);
   }
   .toggle-switch input:checked ~ .toggle-thumb { transform: translateX(18px); background: #000; }
+  /* Transforms are physical: an On switch's knob sits at the left end in RTL, as Android draws it. */
+  [dir=rtl] .toggle-switch input:checked ~ .toggle-thumb { transform: translateX(-18px); }
   .toggle-switch:not(:has(input:checked)) .toggle-thumb { background: rgba(255,255,255,0.6); }
   .toggle-label {
     font-size: 0.8rem;
@@ -836,7 +849,7 @@ ${tabButtons}
     transition: all 0.2s;
     -webkit-tap-highlight-color: transparent;
   }
-  .cover-mode-btn + .cover-mode-btn { border-left: 1px solid rgba(255,255,255,0.06); }
+  .cover-mode-btn + .cover-mode-btn { border-inline-start: 1px solid rgba(255,255,255,0.06); }
   .cover-mode-btn.active {
     background: rgba(255,255,255,0.1);
     color: #fff;
@@ -983,7 +996,7 @@ ${tabButtons}
     background: rgba(255,255,255,0.035);
     color: rgba(255,255,255,0.82);
     font-family: inherit;
-    text-align: left;
+    text-align: start;
   }
   .tmdb-preset-card span:first-child {
     min-width: 0;
@@ -1089,7 +1102,7 @@ ${tabButtons}
         <button class="btn import-tab-btn" onclick="switchImportTab('url')">${context.getString(R.string.web_import_tab_url)}</button>
 	      </div>
 	      <div id="import-tab-paste" class="import-tab active">
-	        <textarea id="importJsonInput" placeholder="${context.getString(R.string.web_import_paste_placeholder)}" style="width:100%;min-height:120px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);border-radius:8px;padding:0.75rem;color:#fff;font-family:monospace;font-size:0.8rem;resize:vertical"></textarea>
+	        <textarea id="importJsonInput" dir="ltr" placeholder="${context.getString(R.string.web_import_paste_placeholder)}" style="width:100%;min-height:120px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);border-radius:8px;padding:0.75rem;color:#fff;font-family:monospace;font-size:0.8rem;resize:vertical"></textarea>
 	      </div>
 	      <div id="import-tab-file" class="import-tab">
 	        <label style="display:block;text-align:center;padding:2rem;border:2px dashed rgba(255,255,255,0.15);border-radius:12px;cursor:pointer;color:rgba(255,255,255,0.4);font-size:0.85rem;transition:border-color 0.2s" id="fileDropLabel">
@@ -1099,7 +1112,7 @@ ${tabButtons}
 	        </label>
 	      </div>
 	      <div id="import-tab-url" class="import-tab">
-	        <input type="url" id="importUrlInput" placeholder="${context.getString(R.string.collections_import_url_placeholder)}" style="width:100%;background:transparent;border:1px solid rgba(255,255,255,0.12);border-radius:100px;padding:0.875rem 1.25rem;color:#fff;font-family:inherit;font-size:0.9rem">
+	        <input type="url" dir="ltr" id="importUrlInput" placeholder="${context.getString(R.string.collections_import_url_placeholder)}" style="width:100%;background:transparent;border:1px solid rgba(255,255,255,0.12);border-radius:100px;padding:0.875rem 1.25rem;color:#fff;font-family:inherit;font-size:0.9rem">
       </div>
       <div id="importError" style="color:rgba(207,102,121,0.9);font-size:0.8rem;margin-top:0.5rem;display:none"></div>
 	      <div id="importSuccess" style="color:rgba(130,200,130,0.9);font-size:0.8rem;margin-top:0.5rem;display:none"></div>
@@ -1132,6 +1145,7 @@ var disabledCollectionKeys = [];
 var originalDisabledCollectionKeys = [];
 var availableCatalogs = [];
 var followAddonsOrder = false;
+var originalFollowAddonsOrder = false;
 // True addon-catalog manifest order from the server (HomeCatalogOrdering) — the
 // follow-addons toggle needs it even when the served list is a saved order.
 var manifestAddonKeys = [];
@@ -1276,10 +1290,8 @@ var i18n = {
   sendToBottom: '${jsString(R.string.web_order_send_to_bottom)}',
   moveUp: '${jsString(R.string.cd_move_up)}',
   moveDown: '${jsString(R.string.cd_move_down)}',
-  issueSingular: '${jsString(R.string.web_issue_singular)}',
-  issuePlural: '${jsString(R.string.web_issue_plural)}',
-  sourceSingular: '${jsString(R.string.web_source_singular)}',
-  sourcePlural: '${jsString(R.string.web_source_plural)}',
+  issueCount: ${context.jsPluralForms(R.plurals.web_issue_count)},
+  sourceCount: ${context.jsPluralForms(R.plurals.web_source_count)},
   noSourcesAdded: '${jsString(R.string.web_no_sources_added)}',
   selectFileFirst: '${jsString(R.string.web_import_select_file_first)}',
   enterUrl: '${jsString(R.string.web_import_enter_url)}',
@@ -1312,6 +1324,15 @@ var allowCollectionManagement = ${allowCollectionManagement.toString().lowercase
 var availableTabs = $availableTabsJs;
 var successStatusMessage = '${successStatusMessage.jsEscaped()}';
 var activeTab = '$defaultTab';
+var pageLanguage = '${context.jsLanguageTag().jsEscaped()}';
+
+// A count in the page language: forms from jsPluralForms, chosen as the TV's resources would.
+function plural(forms, n) {
+  var category;
+  try { category = new Intl.PluralRules(pageLanguage).select(n); } catch (e) { category = n === 1 ? 'one' : 'other'; }
+  // ru/pl/uk integers never reach 'other', so the fallback path may find no such form.
+  return (forms[category] || forms.other || forms[Object.keys(forms)[0]]).replace('%d', n);
+}
 
 function switchTab(tab) {
   if (availableTabs.indexOf(tab) < 0) return;
@@ -1603,14 +1624,16 @@ async function loadState() {
     followAddonsOrder = state.followAddonsOrder || false;
     manifestAddonKeys = state.manifestAddonOrderKeys || [];
     originalAddons = JSON.parse(JSON.stringify(addons));
-    originalCatalogs = JSON.parse(JSON.stringify(catalogs));
     originalCollections = JSON.parse(JSON.stringify(collections));
     originalDisabledCollectionKeys = disabledCollectionKeys.slice();
+    originalFollowAddonsOrder = followAddonsOrder;
     availableCatalogs = catalogs.map(function(c) {
       return { key: c.key, addonName: c.addonName, catalogName: c.catalogName, type: c.type,
-        addonId: c.key.split('_')[0] || '', catalogId: c.key.split('_').slice(2).join('_') || '' };
+        addonId: c.addonId, catalogId: c.catalogId };
     });
     buildUnifiedCatalogList();
+    // After the line above: a rejected save goes back to rows that still know they are collections.
+    originalCatalogs = JSON.parse(JSON.stringify(catalogs));
     setConnectionLost(false);
     renderAddons();
     renderCatalogs();
@@ -1657,7 +1680,7 @@ function renderAddons() {
           (addon.isNew ? '<span class="badge-new">${jsString(R.string.web_badge_new)}</span>' : '') +
         '</div>' +
         (addon.description ? '<div class="addon-desc">' + escapeHtml(addon.description) + '</div>' : '') +
-        '<div class="addon-url">' + escapeHtml(addon.url) + '</div>' +
+        '<div class="addon-url" dir="ltr">' + escapeHtml(addon.url) + '</div>' +
       '</div>' +
       '<div class="addon-actions">' +
         '<button class="btn btn-remove" onclick="removeAddon(' + i + ')">${jsString(R.string.web_btn_remove)}</button>' +
@@ -2078,6 +2101,7 @@ function showRejectedStatus() {
     catalogs = JSON.parse(JSON.stringify(originalCatalogs));
     collections = JSON.parse(JSON.stringify(originalCollections));
     disabledCollectionKeys = originalDisabledCollectionKeys.slice();
+    followAddonsOrder = originalFollowAddonsOrder;
     renderAddons();
     renderCatalogs();
     renderCollections();
@@ -2364,16 +2388,9 @@ function updateFolderHideTitle(ci, fi, checked) {
   collections[ci].folders[fi].hideTitle = checked;
 }
 
-function addCatalogSource(ci, fi) {
-  var sel = document.getElementById('src-sel-' + ci + '-' + fi);
-  if (!sel || !sel.value) return;
-  addCatalogSourceByVal(ci, fi, sel.value);
-}
-
-function addCatalogSourceByVal(ci, fi, val) {
-  var parts = val.split('::');
-  if (parts.length < 3) return;
-  var src = { addonId: parts[0], type: parts[1], catalogId: parts[2] };
+function addCatalogSourceByKey(ci, fi, key) {
+  var src = availableCatalogs.find(function(c) { return c.key === key; });
+  if (!src) return;
   var folder = collections[ci].folders[fi];
   var existing = getFolderSources(folder);
   var dup = existing.some(function(s) { return s.addonId === src.addonId && s.type === src.type && s.catalogId === src.catalogId; });
@@ -2652,7 +2669,7 @@ function tmdbBuilderHtml(ci, fi, folder) {
   html += '<div class="tmdb-source-grid" style="margin-top:0.65rem">';
   if (needsId) {
     html += '<label class="tmdb-helper">' + escapeHtml(idLabel) + '</label>' +
-      '<input id="tmdb-id-' + ci + '-' + fi + '" class="tmdb-source-wide" type="text" inputmode="numeric" placeholder="' + escapeAttr(idPlaceholder) + '" onblur="autoFillTmdbSource(' + ci + ',' + fi + ')">' +
+      '<input id="tmdb-id-' + ci + '-' + fi + '" dir="auto" class="tmdb-source-wide" type="text" inputmode="numeric" placeholder="' + escapeAttr(idPlaceholder) + '" onblur="autoFillTmdbSource(' + ci + ',' + fi + ')">' +
       '<div class="tmdb-helper">' + escapeHtml(idHelper) + '</div>';
   }
   html += '<label class="tmdb-helper">' + escapeHtml(i18n.tmdbDisplayTitle) + '</label>' +
@@ -2678,20 +2695,20 @@ function tmdbBuilderHtml(ci, fi, folder) {
   '</select>';
   if (mode === 'DISCOVER') {
     html += tmdbQuickChipsHtml(ci, fi) +
-      '<input id="tmdb-genres-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbGenres) + '">' +
-      '<input id="tmdb-release-gte-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbDateFrom) + '">' +
-      '<input id="tmdb-release-lte-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbDateTo) + '">' +
-      '<input id="tmdb-vote-gte-' + ci + '-' + fi + '" type="number" step="0.1" min="0" max="10" placeholder="' + escapeAttr(i18n.tmdbRatingMin) + '">' +
-      '<input id="tmdb-vote-lte-' + ci + '-' + fi + '" type="number" step="0.1" min="0" max="10" placeholder="' + escapeAttr(i18n.tmdbRatingMax) + '">' +
-      '<input id="tmdb-vote-count-gte-' + ci + '-' + fi + '" type="number" min="0" inputmode="numeric" placeholder="' + escapeAttr(i18n.tmdbVotesMin) + '">' +
-      '<input id="tmdb-language-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbLanguage) + '">' +
-      '<input id="tmdb-country-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbCountry) + '">' +
-      '<input id="tmdb-keywords-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbKeywords) + '">' +
-      '<input id="tmdb-companies-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbCompanies) + '">' +
-      '<input id="tmdb-networks-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbNetworks) + '">' +
-      '<input id="tmdb-year-' + ci + '-' + fi + '" type="number" min="1900" max="2100" inputmode="numeric" placeholder="' + escapeAttr(i18n.tmdbYear) + '">' +
-      '<input id="tmdb-watch-providers-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbWatchProviders) + '">' +
-      '<input id="tmdb-watch-region-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbWatchRegion) + '">';
+      '<input dir="ltr" id="tmdb-genres-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbGenres) + '">' +
+      '<input dir="ltr" id="tmdb-release-gte-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbDateFrom) + '">' +
+      '<input dir="ltr" id="tmdb-release-lte-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbDateTo) + '">' +
+      '<input dir="ltr" id="tmdb-vote-gte-' + ci + '-' + fi + '" type="number" step="0.1" min="0" max="10" placeholder="' + escapeAttr(i18n.tmdbRatingMin) + '">' +
+      '<input dir="ltr" id="tmdb-vote-lte-' + ci + '-' + fi + '" type="number" step="0.1" min="0" max="10" placeholder="' + escapeAttr(i18n.tmdbRatingMax) + '">' +
+      '<input dir="ltr" id="tmdb-vote-count-gte-' + ci + '-' + fi + '" type="number" min="0" inputmode="numeric" placeholder="' + escapeAttr(i18n.tmdbVotesMin) + '">' +
+      '<input dir="ltr" id="tmdb-language-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbLanguage) + '">' +
+      '<input dir="ltr" id="tmdb-country-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbCountry) + '">' +
+      '<input dir="ltr" id="tmdb-keywords-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbKeywords) + '">' +
+      '<input dir="ltr" id="tmdb-companies-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbCompanies) + '">' +
+      '<input dir="ltr" id="tmdb-networks-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbNetworks) + '">' +
+      '<input dir="ltr" id="tmdb-year-' + ci + '-' + fi + '" type="number" min="1900" max="2100" inputmode="numeric" placeholder="' + escapeAttr(i18n.tmdbYear) + '">' +
+      '<input dir="ltr" id="tmdb-watch-providers-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbWatchProviders) + '">' +
+      '<input dir="ltr" id="tmdb-watch-region-' + ci + '-' + fi + '" placeholder="' + escapeAttr(i18n.tmdbWatchRegion) + '">';
   }
   html += '<button class="btn tmdb-source-wide" onclick="addTmdbSource(' + ci + ',' + fi + ')" style="padding:0.6rem;font-size:0.8rem">' + i18n.addTmdb + '</button>' +
     '</div>' +
@@ -2702,24 +2719,24 @@ function tmdbBuilderHtml(ci, fi, folder) {
 function tmdbQuickChipsHtml(ci, fi) {
   return tmdbGenreChipGroupHtml(ci, fi) +
   tmdbChipGroupHtml(i18n.tmdbQuickLanguages, [
-    ['English', 'tmdb-language', 'en'],
-    ['Korean', 'tmdb-language', 'ko'],
-    ['Japanese', 'tmdb-language', 'ja'],
-    ['Hindi', 'tmdb-language', 'hi'],
-    ['Spanish', 'tmdb-language', 'es']
+    ['${jsString(R.string.collections_editor_language_english)}', 'tmdb-language', 'en'],
+    ['${jsString(R.string.collections_editor_language_korean)}', 'tmdb-language', 'ko'],
+    ['${jsString(R.string.collections_editor_language_japanese)}', 'tmdb-language', 'ja'],
+    ['${jsString(R.string.collections_editor_language_hindi)}', 'tmdb-language', 'hi'],
+    ['${jsString(R.string.collections_editor_language_spanish)}', 'tmdb-language', 'es']
   ], ci, fi) +
   tmdbChipGroupHtml(i18n.tmdbQuickCountries, [
-    ['United States', 'tmdb-country', 'US'],
-    ['Korea', 'tmdb-country', 'KR'],
-    ['Japan', 'tmdb-country', 'JP'],
-    ['India', 'tmdb-country', 'IN'],
-    ['United Kingdom', 'tmdb-country', 'GB']
+    ['${jsString(R.string.collections_editor_country_us)}', 'tmdb-country', 'US'],
+    ['${jsString(R.string.collections_editor_country_korea)}', 'tmdb-country', 'KR'],
+    ['${jsString(R.string.collections_editor_country_japan)}', 'tmdb-country', 'JP'],
+    ['${jsString(R.string.collections_editor_country_india)}', 'tmdb-country', 'IN'],
+    ['${jsString(R.string.collections_editor_country_uk)}', 'tmdb-country', 'GB']
   ], ci, fi) +
   tmdbChipGroupHtml(i18n.tmdbQuickKeywords, [
-    ['Superhero', 'tmdb-keywords', '9715'],
-    ['Based on Novel', 'tmdb-keywords', '818'],
-    ['Time Travel', 'tmdb-keywords', '4379'],
-    ['Space', 'tmdb-keywords', '9882']
+    ['${jsString(R.string.collections_editor_keyword_superhero)}', 'tmdb-keywords', '9715'],
+    ['${jsString(R.string.collections_editor_keyword_based_on_novel)}', 'tmdb-keywords', '818'],
+    ['${jsString(R.string.collections_editor_keyword_time_travel)}', 'tmdb-keywords', '4379'],
+    ['${jsString(R.string.collections_editor_keyword_space)}', 'tmdb-keywords', '9882']
   ], ci, fi) +
   tmdbChipGroupHtml(i18n.tmdbQuickCompanies, [
     ['Marvel', 'tmdb-companies', '420'],
@@ -2745,20 +2762,21 @@ function tmdbQuickChipsHtml(ci, fi) {
   tmdbChipGroupHtml(i18n.tmdbQuickWatchRegions, [
     ['US', 'tmdb-watch-region', 'US'],
     ['UK', 'tmdb-watch-region', 'GB'],
-    ['Canada', 'tmdb-watch-region', 'CA'],
-    ['Australia', 'tmdb-watch-region', 'AU'],
-    ['Germany', 'tmdb-watch-region', 'DE']
+    ['${jsString(R.string.collections_editor_country_canada)}', 'tmdb-watch-region', 'CA'],
+    ['${jsString(R.string.collections_editor_country_australia)}', 'tmdb-watch-region', 'AU'],
+    ['${jsString(R.string.collections_editor_country_germany)}', 'tmdb-watch-region', 'DE']
   ], ci, fi);
 }
 
 function tmdbGenreChipGroupHtml(ci, fi) {
+  // Movie and TV labels in the app language: the TV editor's genre chips (Spec 192 T4c).
   var chips = [
-    ['Action', 'Drama', '28', '18'],
-    ['Adventure', 'Comedy', '12', '35'],
-    ['Animation', 'Animation', '16', '16'],
-    ['Comedy', 'Crime', '35', '80'],
-    ['Horror', 'Sci-Fi', '27', '10765'],
-    ['Sci-Fi', 'Reality', '878', '10764']
+    ['${jsString(R.string.collections_editor_tmdb_genre_action)}', '${jsString(R.string.collections_editor_tmdb_genre_drama)}', '28', '18'],
+    ['${jsString(R.string.collections_editor_tmdb_genre_adventure)}', '${jsString(R.string.collections_editor_tmdb_genre_comedy)}', '12', '35'],
+    ['${jsString(R.string.collections_editor_tmdb_genre_animation)}', '${jsString(R.string.collections_editor_tmdb_genre_animation)}', '16', '16'],
+    ['${jsString(R.string.collections_editor_tmdb_genre_comedy)}', '${jsString(R.string.collections_editor_tmdb_genre_crime)}', '35', '80'],
+    ['${jsString(R.string.collections_editor_tmdb_genre_horror)}', '${jsString(R.string.collections_editor_tmdb_genre_scifi)}', '27', '10765'],
+    ['${jsString(R.string.collections_editor_tmdb_genre_scifi)}', '${jsString(R.string.collections_editor_tmdb_genre_reality)}', '878', '10764']
   ];
   var html = '<div class="tmdb-helper">' + escapeHtml(i18n.tmdbQuickGenres) + '</div><div class="tmdb-mode-picker tmdb-source-wide">';
   chips.forEach(function(chip) {
@@ -2847,7 +2865,7 @@ function renderCollections() {
         '<span class="collapse-arrow' + (isExpanded ? ' open' : '') + '">&#9654;</span>' +
         '<input class="collection-title-input" value="' + escapeAttr(col.title) + '" onchange="updateCollectionTitle(' + ci + ',this.value);updateSaveButtonState()" onclick="event.stopPropagation()" placeholder="' + escapeAttr(i18n.collectionNamePlaceholder) + '">' +
         (disabled ? '<span class="badge-collection-disabled">' + i18n.hidden + '</span>' : '') +
-        (errors.length > 0 ? '<span style="font-size:0.6rem;font-weight:700;color:rgba(255,180,60,0.9);background:rgba(255,180,60,0.12);padding:0.2rem 0.5rem;border-radius:100px;flex-shrink:0">' + errors.length + ' ' + (errors.length > 1 ? i18n.issuePlural : i18n.issueSingular) + '</span>' : '') +
+        (errors.length > 0 ? '<span style="font-size:0.6rem;font-weight:700;color:rgba(255,180,60,0.9);background:rgba(255,180,60,0.12);padding:0.2rem 0.5rem;border-radius:100px;flex-shrink:0">' + plural(i18n.issueCount, errors.length) + '</span>' : '') +
         '<div class="col-actions" onclick="event.stopPropagation()">' +
           '<button class="btn-order" onclick="moveCollection(' + ci + ',-1)"' + (ci === 0 ? ' disabled' : '') + '>' +
             '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 15l-6-6-6 6"/></svg>' +
@@ -2855,9 +2873,10 @@ function renderCollections() {
           '<button class="btn-order" onclick="moveCollection(' + ci + ',1)"' + (ci === collections.length - 1 ? ' disabled' : '') + '>' +
             '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M6 9l6 6 6-6"/></svg>' +
           '</button>' +
+          (allowCatalogManagement ?
           '<button class="btn-icon" onclick="toggleCollection(' + ci + ')" title="' + escapeAttr(disabled ? i18n.show : i18n.hide) + '">' +
             '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="' + (disabled ? 'M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z M12 9a3 3 0 100 6 3 3 0 000-6z' : 'M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19M1 1l22 22') + '"/></svg>' +
-          '</button>' +
+          '</button>' : '') +
           '<button class="btn-icon danger" onclick="removeCollection(' + ci + ')" title="' + escapeAttr(i18n.remove) + '">' +
             '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 6L6 18M6 6l12 12"/></svg>' +
           '</button>' +
@@ -2877,7 +2896,7 @@ function renderCollections() {
         '<div class="col-setting-row">' +
           '<span class="col-meta-label">' + i18n.backdrop + '</span>' +
           '<img id="col-backdrop-preview-' + ci + '" src="' + escapeAttr(col.backdropImageUrl || '') + '" style="' + (col.backdropImageUrl ? '' : 'display:none') + '" onerror="this.style.display=\'none\'">' +
-          '<input type="url" placeholder="' + escapeAttr(i18n.backdropPlaceholder) + '" value="' + escapeAttr(col.backdropImageUrl || '') + '" oninput="updateCollectionBackdrop(' + ci + ',this.value)">' +
+          '<input type="url" dir="ltr" placeholder="' + escapeAttr(i18n.backdropPlaceholder) + '" value="' + escapeAttr(col.backdropImageUrl || '') + '" oninput="updateCollectionBackdrop(' + ci + ',this.value)">' +
         '</div>' +
         '<div class="col-setting-row">' +
           '<span class="toggle-label">' + i18n.pinAbove + '</span>' +
@@ -2953,9 +2972,7 @@ function renderCollections() {
       var existingSources = getFolderSources(folder).filter(isAddonSource);
       var sourceListHtml = '';
       availableCatalogs.filter(function(c) { return c.type !== 'collection'; }).forEach(function(c) {
-        var val = c.key.split('_')[0] + '::' + c.type + '::' + c.key.split('_').slice(2).join('_');
-        var parts = val.split('::');
-        var alreadyAdded = existingSources.some(function(s) { return s.addonId === parts[0] && s.type === parts[1] && s.catalogId === parts[2]; });
+        var alreadyAdded = existingSources.some(function(s) { return s.addonId === c.addonId && s.type === c.type && s.catalogId === c.catalogId; });
         var label = c.catalogName + ' - ' + localizedCatalogType(c.type) + ' (' + c.addonName + ')';
         if (alreadyAdded) {
           sourceListHtml += '<div class="source-item" data-label="' + escapeAttr(label) + '" style="padding:0.4rem 0.75rem;opacity:0.4">' +
@@ -2963,7 +2980,7 @@ function renderCollections() {
             '<span style="font-size:0.7rem;color:rgba(130,200,130,0.85);flex-shrink:0">' + escapeHtml(i18n.added) + '</span>' +
           '</div>';
         } else {
-          sourceListHtml += '<div class="source-item" data-label="' + escapeAttr(label) + '" style="cursor:pointer;padding:0.4rem 0.75rem" onclick="addCatalogSourceByVal(' + ci + ',' + fi + ',' + escapeAttr(JSON.stringify(val)) + ')">' +
+          sourceListHtml += '<div class="source-item" data-label="' + escapeAttr(label) + '" style="cursor:pointer;padding:0.4rem 0.75rem" onclick="addCatalogSourceByKey(' + ci + ',' + fi + ',' + escapeAttr(JSON.stringify(c.key)) + ')">' +
             '<span class="source-label" style="color:rgba(255,255,255,0.45)">' + escapeHtml(label) + '</span>' +
             '<span style="font-size:0.7rem;color:rgba(255,255,255,0.2);flex-shrink:0">' + escapeHtml(i18n.add) + '</span>' +
           '</div>';
@@ -2979,7 +2996,7 @@ function renderCollections() {
           '<div class="folder-header collapse-header" onclick="toggleFolderExpand(' + ci + ',' + fi + ')">' +
             '<span class="collapse-arrow' + (isFolderExpanded ? ' open' : '') + '">&#9654;</span>' +
             '<input class="folder-title-input" value="' + escapeAttr(folder.title) + '" onchange="updateFolderTitle(' + ci + ',' + fi + ',this.value)" onclick="event.stopPropagation()" placeholder="' + escapeAttr(i18n.folderPlaceholder) + '">' +
-            (!isFolderExpanded ? '<span style="font-size:0.7rem;color:rgba(255,255,255,0.3);background:rgba(255,255,255,0.06);padding:0.15rem 0.5rem;border-radius:100px;flex-shrink:0">' + srcCount + ' ' + (srcCount !== 1 ? i18n.sourcePlural : i18n.sourceSingular) + '</span>' : '') +
+            (!isFolderExpanded ? '<span style="font-size:0.7rem;color:rgba(255,255,255,0.3);background:rgba(255,255,255,0.06);padding:0.15rem 0.5rem;border-radius:100px;flex-shrink:0">' + plural(i18n.sourceCount, srcCount) + '</span>' : '') +
             '<div class="col-actions" onclick="event.stopPropagation()">' +
               '<button class="btn-order" onclick="moveFolder(' + ci + ',' + fi + ',-1)"' + (fi === 0 ? ' disabled' : '') + ' style="width:22px;height:22px">' +
                 '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 15l-6-6-6 6"/></svg>' +
@@ -3017,10 +3034,10 @@ function renderCollections() {
               (coverMode === 'image' ?
               '<div class="folder-setting-item">' +
                 '<img id="cover-preview-' + ci + '-' + fi + '" src="' + escapeAttr(folder.coverImageUrl || '') + '" style="' + (folder.coverImageUrl ? '' : 'display:none') + '" onerror="this.style.display=\'none\'">' +
-                '<input type="url" placeholder="' + escapeAttr(i18n.coverImagePlaceholder) + '" value="' + escapeAttr(folder.coverImageUrl || '') + '" oninput="updateFolderCoverImage(' + ci + ',' + fi + ',this.value)">' +
+                '<input type="url" dir="ltr" placeholder="' + escapeAttr(i18n.coverImagePlaceholder) + '" value="' + escapeAttr(folder.coverImageUrl || '') + '" oninput="updateFolderCoverImage(' + ci + ',' + fi + ',this.value)">' +
               '</div>' : '') +
               '<div class="folder-setting-item">' +
-                '<input type="url" placeholder="' + escapeAttr(i18n.focusGifPlaceholder) + '" value="' + escapeAttr(folder.focusGifUrl || '') + '" oninput="updateFolderFocusGifUrl(' + ci + ',' + fi + ',this.value)">' +
+                '<input type="url" dir="ltr" placeholder="' + escapeAttr(i18n.focusGifPlaceholder) + '" value="' + escapeAttr(folder.focusGifUrl || '') + '" oninput="updateFolderFocusGifUrl(' + ci + ',' + fi + ',this.value)">' +
               '</div>' +
               '<div class="folder-setting-item">' +
                 '<span class="toggle-label">' + i18n.playGif + '</span>' +
@@ -3053,16 +3070,16 @@ function renderCollections() {
               '<div class="folder-setting-item">' +
                 '<span class="folder-setting-label">' + i18n.heroBackdrop + '</span>' +
                 '<img id="hero-backdrop-preview-' + ci + '-' + fi + '" src="' + escapeAttr(folder.heroBackdropUrl || '') + '" style="' + (folder.heroBackdropUrl ? '' : 'display:none') + '" onerror="this.style.display=\'none\'">' +
-                '<input type="url" placeholder="' + escapeAttr(i18n.heroBackdropPlaceholder) + '" value="' + escapeAttr(folder.heroBackdropUrl || '') + '" oninput="updateFolderHeroBackdropUrl(' + ci + ',' + fi + ',this.value)">' +
+                '<input type="url" dir="ltr" placeholder="' + escapeAttr(i18n.heroBackdropPlaceholder) + '" value="' + escapeAttr(folder.heroBackdropUrl || '') + '" oninput="updateFolderHeroBackdropUrl(' + ci + ',' + fi + ',this.value)">' +
               '</div>' +
               '<div class="folder-setting-item">' +
                 '<span class="folder-setting-label">' + i18n.heroVideo + '</span>' +
-                '<input type="url" placeholder="' + escapeAttr(i18n.heroVideoPlaceholder) + '" value="' + escapeAttr(folder.heroVideoUrl || '') + '" oninput="updateFolderHeroVideoUrl(' + ci + ',' + fi + ',this.value)">' +
+                '<input type="url" dir="ltr" placeholder="' + escapeAttr(i18n.heroVideoPlaceholder) + '" value="' + escapeAttr(folder.heroVideoUrl || '') + '" oninput="updateFolderHeroVideoUrl(' + ci + ',' + fi + ',this.value)">' +
               '</div>' +
               '<div class="folder-setting-item">' +
                 '<span class="folder-setting-label">' + i18n.titleLogo + '</span>' +
                 '<img id="title-logo-preview-' + ci + '-' + fi + '" src="' + escapeAttr(folder.titleLogoUrl || '') + '" style="' + (folder.titleLogoUrl ? '' : 'display:none;') + 'width:52px;height:32px;object-fit:contain" onerror="this.style.display=\'none\'">' +
-                '<input type="url" placeholder="' + escapeAttr(i18n.titleLogoPlaceholder) + '" value="' + escapeAttr(folder.titleLogoUrl || '') + '" oninput="updateFolderTitleLogoUrl(' + ci + ',' + fi + ',this.value)">' +
+                '<input type="url" dir="ltr" placeholder="' + escapeAttr(i18n.titleLogoPlaceholder) + '" value="' + escapeAttr(folder.titleLogoUrl || '') + '" oninput="updateFolderTitleLogoUrl(' + ci + ',' + fi + ',this.value)">' +
               '</div>' : '') +
             '</div>' +
             '<div class="folder-settings-group">' +

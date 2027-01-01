@@ -88,15 +88,6 @@ class CollectionsDataStoreMutationTest {
     }
 
     @Test
-    fun `updating an empty store writes an empty array`() = runTest {
-        val store = harness()
-
-        store.updateCollection(collection("a"))
-
-        assertEquals("[]", store.exportCurrentProfileJson())
-    }
-
-    @Test
     fun `empty upsert and unknown move on an empty store write nothing`() = runTest {
         val store = harness()
 

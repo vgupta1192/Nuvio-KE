@@ -58,6 +58,10 @@ internal class DolbyVisionMatroskaTransformer(
     // (diagnostics only, writable by any other stream).
     private var rpuMetadata: DoviBridge.RpuStaticMetadata? = null
 
+    // The base layer's own HDR10 static SEI was seen: it covers the frames after it, so nothing is
+    // injected from there on (Spec 215 L1-02).
+    private var baseCarriesHdr10Sei = false
+
     // nt27: log the strip-path injection outcome once per stream (inject vs skip)
     // so on-device testing can tell "injected" from "skipped as already-present".
     private var injectOutcomeLogged = false
@@ -409,9 +413,10 @@ internal class DolbyVisionMatroskaTransformer(
      * Task 1: inject the source RPU's HDR10 static-metadata SEI (MDCV always,
      * CLLI when known) into [data] on the strip path, so a non-DV HDR10 sink
      * tone-maps against the master. Only for DV profile 8 (other profiles are
-     * skipped and logged), only when the base layer does not already carry HDR10
-     * static SEI, and only once this stream's RPU metadata has been read. Returns null (caller keeps [data]) when nothing is
-     * injected; otherwise returns the enlarged bytes and updates
+     * skipped and logged), only on keyframes (it holds until the next one, as a
+     * base layer's own does), only while the base layer has shown no HDR10 static
+     * SEI, and only once this stream's RPU metadata has been read. Returns null
+     * (caller keeps [data]) when nothing is injected; otherwise returns the enlarged bytes and updates
      * [lastTransformedLength]. [len] is the valid length of [data], which may be
      * an oversized scratch buffer.
      */
@@ -426,21 +431,39 @@ internal class DolbyVisionMatroskaTransformer(
             logInjectOutcomeOnce("skipped: profile $profile not DV8 (P8.1)")
             return null
         }
+        if (baseCarriesHdr10Sei) return null
+        if (Hdr10SeiInjector.hasHdr10StaticSei(data, len, nalLengthFieldLength = nalLengthFieldLength)) {
+            baseCarriesHdr10Sei = true
+            logInjectOutcomeOnce("skipped: base already carries HDR10 SEI")
+            return null
+        }
+        if (!isKeyframe(data, len, nalLengthFieldLength)) return null
         val nals = cachedHdr10SeiNals ?: run {
             val meta = rpuMetadata ?: return null
             val built = Hdr10SeiInjector.buildSeiNals(meta)
-            if (built.isEmpty()) return null   // don't cache empty; retry next sample
+            if (built.isEmpty()) return null   // don't cache empty; retry next keyframe
             cachedHdr10SeiNals = built
             built
-        }
-        if (Hdr10SeiInjector.hasHdr10StaticSei(data, len, nalLengthFieldLength = nalLengthFieldLength)) {
-            logInjectOutcomeOnce("skipped: base already carries HDR10 SEI")
-            return null
         }
         val injected = Hdr10SeiInjector.injectLengthDelimited(data, len, nalLengthFieldLength, nals)
         logInjectOutcomeOnce("injected MDCV+CLLI (+${injected.size - len} bytes, ${nals.size} NAL(s))")
         lastTransformedLength = injected.size
         return injected
+    }
+
+    /** Whether the sample's first slice is an IRAP picture (NAL types 16..23). */
+    private fun isKeyframe(data: ByteArray, len: Int, nalLengthFieldLength: Int): Boolean {
+        if (nalLengthFieldLength !in 1..4) return false
+        var pos = 0
+        while (pos + nalLengthFieldLength <= len) {
+            val nalSize = readLengthField(data, pos, nalLengthFieldLength)
+            val nalStart = pos + nalLengthFieldLength
+            if (nalSize <= 0 || nalSize > len - nalStart) return false
+            val nalType = nalUnitTypeAt(data, nalStart)
+            if (nalType <= NAL_TYPE_VCL_MAX) return nalType in NAL_TYPE_IRAP
+            pos = nalStart + nalSize
+        }
+        return false
     }
 
     private fun logInjectOutcomeOnce(msg: String) {
@@ -564,6 +587,8 @@ internal class DolbyVisionMatroskaTransformer(
     }
 
     private companion object {
+        const val NAL_TYPE_VCL_MAX = 31
+        val NAL_TYPE_IRAP = 16..23
         const val NAL_TYPE_UNSPEC62 = 62
         // DV7 F3: unspec63 is the Dolby single-track carriage wrapper for the
         // P7 enhancement layer (EL rides at nuh_layer_id 0 inside type-63

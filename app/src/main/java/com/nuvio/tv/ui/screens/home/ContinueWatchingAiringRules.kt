@@ -2,10 +2,13 @@ package com.nuvio.tv.ui.screens.home
 
 import com.nuvio.tv.core.util.isEpisodeReleaseAired
 import com.nuvio.tv.core.util.parseEpisodeReleaseInstant
+import com.nuvio.tv.core.util.parseEpisodeReleaseLocalDate
 import com.nuvio.tv.data.local.CachedNextUpItem
 import com.nuvio.tv.data.local.toNextUpInfo
 import com.nuvio.tv.domain.model.NextUpInfo
 import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
 
 /**
  * Pure Continue Watching rules for currently-airing / fully-watched series and
@@ -109,11 +112,58 @@ internal fun nextUpReleaseState(
 }
 
 /**
+ * Evaluates whether a calendar premiere has aired. Date-only premieres stay unaired throughout
+ * their local air day (`date.isBefore(today)`), matching `resolvePremiereAir`, while timed
+ * premieres flip at their exact instant.
+ */
+private fun isPremiereReleaseAired(
+    released: String?,
+    releaseTimestamp: Long?,
+    fallbackHasAired: Boolean,
+    nowMs: Long,
+    zoneId: ZoneId
+): Boolean {
+    val timedInstant = parseTimedEpisodeReleaseInstant(released, zoneId)
+    if (timedInstant != null) {
+        return nowMs >= (releaseTimestamp ?: timedInstant.toEpochMilli())
+    }
+    parseEpisodeReleaseLocalDate(released, zoneId)?.let { airDate ->
+        return airDate.isBefore(Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate())
+    }
+    return releaseTimestamp?.let { nowMs >= it } ?: fallbackHasAired
+}
+
+/**
  * A cached next-up row with hasAired and the release flags recomputed from its persisted
  * release timestamp, so a row written before its episode aired still gets the right badge.
  * Used by the pipeline and by the cold-start restore.
  */
-internal fun CachedNextUpItem.toFreshNextUpInfo(nowMs: Long = System.currentTimeMillis()): NextUpInfo {
+internal fun CachedNextUpItem.toFreshNextUpInfo(
+    nowMs: Long = System.currentTimeMillis(),
+    zoneId: ZoneId = ZoneId.systemDefault()
+): NextUpInfo {
+    // Spec 175 D8: once a premiere airs it becomes an ordinary Next Up card with no badge.
+    if (isPremiere) {
+        val freshHasAired = isPremiereReleaseAired(
+            released = released,
+            releaseTimestamp = releaseTimestamp,
+            fallbackHasAired = hasAired,
+            nowMs = nowMs,
+            zoneId = zoneId
+        )
+        val freshSortTimestamp = if (freshHasAired) {
+            releaseTimestamp ?: sortTimestamp
+        } else {
+            releaseTimestamp?.let { -it } ?: sortTimestamp
+        }
+        return toNextUpInfo(
+            hasAired = freshHasAired,
+            isReleaseAlert = false,
+            isNewSeasonRelease = false,
+            isPremiere = !freshHasAired,
+            sortTimestamp = freshSortTimestamp
+        )
+    }
     val freshHasAired = releaseTimestamp?.let { nowMs >= it } ?: hasAired
     val state = nextUpReleaseState(
         hasAired = freshHasAired,
@@ -127,6 +177,7 @@ internal fun CachedNextUpItem.toFreshNextUpInfo(nowMs: Long = System.currentTime
         hasAired = freshHasAired,
         isReleaseAlert = state.isReleaseAlert,
         isNewSeasonRelease = state.isNewSeasonRelease,
+        isPremiere = false,
         sortTimestamp = state.sortTimestamp
     )
 }
@@ -137,8 +188,34 @@ internal fun CachedNextUpItem.toFreshNextUpInfo(nowMs: Long = System.currentTime
  * unaired does not stay stuck in "upcoming" after the air date. Returns this when unchanged.
  */
 internal fun NextUpInfo.withRefreshedAiring(clock: Clock = Clock.systemDefaultZone()): NextUpInfo {
-    val freshHasAired = isEpisodeReleaseAired(released, clock) ?: hasAired
-    if (freshHasAired == hasAired) return this
+    val freshHasAired = if (isPremiere) {
+        isPremiereReleaseAired(
+            released = released,
+            releaseTimestamp = releaseTimestamp,
+            fallbackHasAired = hasAired,
+            nowMs = clock.millis(),
+            zoneId = clock.zone
+        )
+    } else {
+        isEpisodeReleaseAired(released, clock) ?: hasAired
+    }
+    val freshIsPremiere = isPremiere && !freshHasAired
+    if (freshHasAired == hasAired && freshIsPremiere == isPremiere) return this
+    if (isPremiere) {
+        val freshSortTimestamp = if (freshHasAired) {
+            releaseTimestamp ?: parseEpisodeReleaseInstant(released, clock.zone)?.toEpochMilli() ?: sortTimestamp
+        } else {
+            releaseTimestamp?.let { -it } ?: sortTimestamp
+        }
+        return copy(
+            hasAired = freshHasAired,
+            isPremiere = freshIsPremiere,
+            airDateLabel = if (freshHasAired) null else airDateLabel,
+            sortTimestamp = freshSortTimestamp,
+            isReleaseAlert = false,
+            isNewSeasonRelease = false
+        )
+    }
     val state = nextUpReleaseState(
         hasAired = freshHasAired,
         releaseTimestamp = parseEpisodeReleaseInstant(released, clock.zone)?.toEpochMilli(),
@@ -149,6 +226,7 @@ internal fun NextUpInfo.withRefreshedAiring(clock: Clock = Clock.systemDefaultZo
     )
     return copy(
         hasAired = freshHasAired,
+        isPremiere = false,
         airDateLabel = if (freshHasAired) null else airDateLabel,
         sortTimestamp = state.sortTimestamp,
         releaseTimestamp = state.releaseTimestamp,

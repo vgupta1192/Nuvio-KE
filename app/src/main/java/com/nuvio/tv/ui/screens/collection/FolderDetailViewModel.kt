@@ -8,7 +8,10 @@ import com.nuvio.tv.R
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.tmdb.TmdbApiKeyProvider
 import com.nuvio.tv.core.tmdb.TmdbCollectionSourceResolver
+import com.nuvio.tv.core.tmdb.TmdbService
+import com.nuvio.tv.core.tmdb.metaLookupId
 import com.nuvio.tv.core.tmdb.rowCatalogId
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.core.util.hasNoReleaseInfo
 import com.nuvio.tv.core.util.isUnreleased
 import com.nuvio.tv.data.trailer.TrailerService
@@ -37,6 +40,7 @@ import com.nuvio.tv.domain.repository.WatchProgressRepository
 import com.nuvio.tv.ui.screens.home.HomeRow
 import com.nuvio.tv.ui.screens.home.HomeScreenFocusState
 import com.nuvio.tv.ui.screens.home.savedHomeFocusState
+import com.nuvio.tv.ui.screens.home.ExpiringIds
 import com.nuvio.tv.ui.screens.home.HomeUiState
 import com.nuvio.tv.ui.screens.home.LayoutUiPrefs
 import com.nuvio.tv.ui.screens.home.ModernCarouselRowBuildCache
@@ -131,6 +135,7 @@ class FolderDetailViewModel @Inject constructor(
     private val trailerService: TrailerService,
     private val tmdbCollectionSourceResolver: TmdbCollectionSourceResolver,
     private val tmdbApiKeys: TmdbApiKeyProvider,
+    private val tmdbService: TmdbService,
     val posterOptions: com.nuvio.tv.ui.components.posteroptions.PosterOptionsController
 ) : ViewModel() {
 
@@ -142,8 +147,10 @@ class FolderDetailViewModel @Inject constructor(
 
     private var movieWatchedJob: Job? = null
     private var enrichFocusJob: Job? = null
-    private val enrichedItemIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
-    private val backgroundMetaPrefetchedIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private var settledPrefetchJob: Job? = null
+    // Written on Main, read by the lookups on IO: whose copy enrichedPreviews holds when two titles share an id.
+    @Volatile private var focusedItem: MetaPreview? = null
+    private val enrichedTitleKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val _enrichingItemId = MutableStateFlow<String?>(null)
     val enrichingItemId: StateFlow<String?> = _enrichingItemId.asStateFlow()
     private val _enrichedPreviews = MutableStateFlow<Map<String, MetaPreview>>(emptyMap())
@@ -152,7 +159,7 @@ class FolderDetailViewModel @Inject constructor(
     val trailerPreviewUrls: StateFlow<Map<String, String>> = _trailerPreviewUrls.asStateFlow()
     private val _trailerPreviewAudioUrls = MutableStateFlow<Map<String, String>>(emptyMap())
     val trailerPreviewAudioUrls: StateFlow<Map<String, String>> = _trailerPreviewAudioUrls.asStateFlow()
-    private val trailerPreviewNegativeCache = mutableSetOf<String>()
+    private val trailerPreviewNegativeCache = ExpiringIds(TRAILER_PREVIEW_MISS_TTL_MS)
     private val modernCarouselRowBuildCache = ModernCarouselRowBuildCache()
     // B19: rebuildFollowLayoutState is called from many sites (main and IO). One worker
     // serializes writes to modernCarouselRowBuildCache (plain maps); latest-wins drops
@@ -170,7 +177,7 @@ class FolderDetailViewModel @Inject constructor(
     val failedEnrichmentIds: StateFlow<Set<String>> = _failedEnrichmentIds.asStateFlow()
 
     private val adjacentItemPrefetchJobs = com.nuvio.tv.ui.screens.home.AdjacentPrefetchJobs()
-    private val prefetchedExternalMetaIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val prefetchedExternalMetaKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     // The Rows mode's focus memory (the Tabs band keeps its own, saveable).
     private val _followLayoutFocusState = MutableStateFlow(HomeScreenFocusState())
@@ -258,7 +265,7 @@ class FolderDetailViewModel @Inject constructor(
             val tabs = if (showAll) {
                 listOf(
                     FolderTab(
-                        label = appContext.getString(com.nuvio.tv.R.string.collections_tab_all),
+                        label = appContext.appLanguageContext().getString(com.nuvio.tv.R.string.collections_tab_all),
                         isLoading = true,
                         isAllTab = true
                     )
@@ -389,7 +396,7 @@ class FolderDetailViewModel @Inject constructor(
                     if (tabIndex < tabs.size) {
                         tabs[tabIndex] = tabs[tabIndex].copy(
                             isLoading = false,
-                            error = appContext.getString(R.string.addon_error_not_found)
+                            error = appContext.appLanguageContext().getString(R.string.addon_error_not_found)
                         )
                     }
                     state.copy(tabs = tabs)
@@ -560,11 +567,7 @@ class FolderDetailViewModel @Inject constructor(
     }
 
     fun loadMoreForCatalog(catalogId: String, addonId: String, type: String) {
-        val state = _uiState.value
-        val tabIndex = state.tabs.indexOfFirst { tab ->
-            val row = tab.catalogRow ?: return@indexOfFirst false
-            row.catalogId == catalogId && row.addonId == addonId && row.apiType == type
-        }
+        val tabIndex = _uiState.value.tabs.tabIndexOfFollowLayoutRow(catalogId, addonId, type)
         if (tabIndex >= 0) loadMoreItems(tabIndex)
     }
 
@@ -604,7 +607,7 @@ class FolderDetailViewModel @Inject constructor(
             rebuildFollowLayoutState()
         }
         viewModelScope.launch {
-            tmdbCollectionSourceResolver.resolve(source, page).collect { result ->
+            tmdbCollectionSourceResolver.resolve(source, page, _uiState.value.hideUnreleased).collect { result ->
                 when (result) {
                     is NetworkResult.Success -> {
                         _uiState.update { s ->
@@ -615,11 +618,11 @@ class FolderDetailViewModel @Inject constructor(
                                 treatMissingDateAsUnreleased = true
                             )
                             val row = if (append && currentRow != null) {
-                                val existingIds = currentRow.items.map { "${it.apiType}:${it.id}" }.toHashSet()
-                                val newItems = filteredData.items.filter { "${it.apiType}:${it.id}" !in existingIds }
+                                val existingKeys = currentRow.items.mapTo(HashSet()) { it.titleKey }
                                 filteredData.copy(
-                                    items = currentRow.items + newItems,
-                                    hasMore = filteredData.hasMore && newItems.isNotEmpty(),
+                                    items = currentRow.items + filteredData.items.filter { it.titleKey !in existingKeys },
+                                    // From the page as TMDB sent it: one of unreleased titles only is not the end.
+                                    hasMore = result.data.hasMore && result.data.items.any { it.titleKey !in existingKeys },
                                     isLoading = false
                                 )
                             } else {
@@ -662,8 +665,8 @@ class FolderDetailViewModel @Inject constructor(
 
     private fun buildAddonTabLabels(source: AddonCatalogCollectionSource, catalogName: String?): Pair<String, String> {
         val typeLabel = when (source.type.lowercase()) {
-            "movie" -> appContext.getString(R.string.type_movies)
-            "series" -> appContext.getString(R.string.type_series_plural)
+            "movie" -> appContext.appLanguageContext().getString(R.string.type_movies)
+            "series" -> appContext.appLanguageContext().getString(R.string.type_series_plural)
             else -> source.type.replaceFirstChar { it.uppercase() }
         }
         val baseName = if (!catalogName.isNullOrBlank()) {
@@ -678,13 +681,13 @@ class FolderDetailViewModel @Inject constructor(
 
     private fun buildTmdbTypeLabel(source: TmdbCollectionSource): String {
         return when (source.sourceType.name) {
-            "LIST" -> appContext.getString(R.string.collections_editor_tmdb_default_list)
-            "COLLECTION" -> appContext.getString(R.string.collections_editor_tmdb_movie_collection)
-            "COMPANY" -> appContext.getString(R.string.collections_editor_tmdb_mode_production)
-            "NETWORK" -> appContext.getString(R.string.collections_editor_tmdb_mode_network)
-            "PERSON" -> appContext.getString(R.string.collections_editor_tmdb_person_credits)
-            "DIRECTOR" -> appContext.getString(R.string.collections_editor_tmdb_director_credits)
-            else -> appContext.getString(R.string.collections_editor_tmdb_default_discover)
+            "LIST" -> appContext.appLanguageContext().getString(R.string.collections_editor_tmdb_default_list)
+            "COLLECTION" -> appContext.appLanguageContext().getString(R.string.collections_editor_tmdb_movie_collection)
+            "COMPANY" -> appContext.appLanguageContext().getString(R.string.collections_editor_tmdb_mode_production)
+            "NETWORK" -> appContext.appLanguageContext().getString(R.string.collections_editor_tmdb_mode_network)
+            "PERSON" -> appContext.appLanguageContext().getString(R.string.collections_editor_tmdb_person_credits)
+            "DIRECTOR" -> appContext.appLanguageContext().getString(R.string.collections_editor_tmdb_director_credits)
+            else -> appContext.appLanguageContext().getString(R.string.collections_editor_tmdb_default_discover)
         }
     }
 
@@ -694,38 +697,36 @@ class FolderDetailViewModel @Inject constructor(
     }
 
     fun onItemFocused(item: MetaPreview) {
-        // Clear enriching for previous item immediately.
-        if (_enrichingItemId.value != null && _enrichingItemId.value != item.id) {
-            _enrichingItemId.value = null
-        }
-        if (item.id in enrichedItemIds) {
+        // Clear enriching for the previous title immediately (by title: another one can have the same id).
+        if (focusedItem?.titleKey != item.titleKey) _enrichingItemId.value = null
+        focusedItem = item
+        settledPrefetchJob?.cancel()
+        // The rows read enrichedPreviews by id: drop the entry of another title with this id.
+        _enrichedPreviews.update { if (it.holdsOtherTitle(item)) it - item.id else it }
+        if (item.titleKey in enrichedTitleKeys) {
             // Ensure enrichedPreviews has this item for hero display.
-            if (item.id !in _enrichedPreviews.value) publishEnrichedPreview(item.id)
+            if (item.id !in _enrichedPreviews.value) publishEnrichedPreview(item)
+            settledPrefetchJob = viewModelScope.launch {
+                kotlinx.coroutines.delay(FOCUS_SETTLE_MS)
+                prefetchFullMeta(item)
+            }
             return
         }
 
-
         enrichFocusJob?.cancel()
         enrichFocusJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            kotlinx.coroutines.delay(350)
-
-            // Background-prefetch meta from addons so detail screen opens instantly.
-            if (backgroundMetaPrefetchedIds.add(item.id)) {
-                viewModelScope.launch {
-                    metaRepository.getMetaFromAllAddons(
-                        type = item.apiType,
-                        id = item.id
-                    ).first { it !is com.nuvio.tv.core.network.NetworkResult.Loading }
-                }
-            }
+            kotlinx.coroutines.delay(FOCUS_SETTLE_MS)
+            // A move to an enriched title leaves this job running.
+            if (focusedItem?.titleKey != item.titleKey) return@launch
 
             val externalMetaEnabled = layoutPreferenceDataStore.preferExternalMetaAddonDetail.first()
 
             // Only signal enriching if the external meta source is active and
             // the folder shows rows (Home's hero) — prevents hero from hiding
-            // indefinitely when no enrichment source can provide data.
+            // indefinitely when no enrichment source can provide data. A title that already
+            // has a copy to show (a retry after a failure) keeps showing it meanwhile.
             val viewMode = _uiState.value.viewMode
-            if (externalMetaEnabled && viewMode.displayMode == FolderViewMode.ROWS) {
+            if (externalMetaEnabled && viewMode.displayMode == FolderViewMode.ROWS && item.id !in _enrichedPreviews.value) {
                 _enrichingItemId.value = item.id
             }
 
@@ -734,18 +735,20 @@ class FolderDetailViewModel @Inject constructor(
                 // shows addon data immediately instead of waiting indefinitely.
                 _failedEnrichmentIds.update { it + item.id }
                 if (_enrichingItemId.value == item.id) _enrichingItemId.value = null
+                // Details then asks the title's own addon first; only a title without one goes to all of them. The
+                // rows ask for every title, as Home does.
+                if (viewMode.displayMode == FolderViewMode.ROWS || item.sourceAddonBaseUrl.isNullOrBlank()) prefetchFullMeta(item)
                 return@launch
             }
 
-            // External meta addon enrichment. The item is marked enriched only after the
-            // fetch completes: a focus move cancels this job, and a cancelled item must
-            // stay retryable.
+            // External meta addon enrichment. The item is marked enriched only on a final
+            // answer: a cancelled (focus moved) or failed lookup must stay retryable.
             val metaResult = metaRepository.getMetaFromAllAddons(item.apiType, item.id, item.sourceAddonBaseUrl)
                 .first { it is NetworkResult.Success || it is NetworkResult.Error }
             when {
                 metaResult is NetworkResult.Success -> {
                     val meta = metaResult.data
-                    updateItemInTabs(item.id) { it.mergedWith(meta) }
+                    updateItemInTabs(item) { it.mergedWith(meta) }
                 }
                 metaResult is NetworkResult.Error && metaResult.code == NetworkResult.SOURCE_SUFFICIENT_CODE -> {
                     // Catalog already has the best available meta — no update needed.
@@ -759,11 +762,25 @@ class FolderDetailViewModel @Inject constructor(
             }
 
             if (_enrichingItemId.value == item.id) _enrichingItemId.value = null
+            if (metaResult.isFinalMetaAnswer) enrichedTitleKeys.add(item.titleKey)
             // Emit enriched preview for Modern expanded poster cards.
-            publishEnrichedPreview(item.id)
-            enrichedItemIds.add(item.id)
+            publishEnrichedPreview(item)
             // Sync enriched tabs into followLayoutHomeState for the rows mode.
             rebuildFollowLayoutState()
+            // After the lookup, not beside it: the two name different sources, so the repository would not join them.
+            prefetchFullMeta(item, failedId = item.id.takeUnless { metaResult.isFinalMetaAnswer })
+        }
+    }
+
+    /**
+     * Warms the full-meta cache under the id Details asks for, so it opens instantly. Every settled focus asks: the
+     * repository answers a warm title from its cache. [failedId]: the id whose request just failed, not asked again.
+     */
+    private fun prefetchFullMeta(item: MetaPreview, failedId: String? = null) {
+        viewModelScope.launch {
+            val lookupId = tmdbService.metaLookupId(item.id, item.apiType)
+            if (lookupId == failedId) return@launch
+            metaRepository.getMetaFromAllAddons(type = item.apiType, id = lookupId).first { it !is NetworkResult.Loading }
         }
     }
 
@@ -809,12 +826,12 @@ class FolderDetailViewModel @Inject constructor(
         }
     }
 
-    private fun updateItemInTabs(itemId: String, transform: (MetaPreview) -> MetaPreview) {
+    private fun updateItemInTabs(item: MetaPreview, transform: (MetaPreview) -> MetaPreview) {
         _uiState.update { state ->
             var changed = false
             val updatedTabs = state.tabs.map { tab ->
                 val row = tab.catalogRow ?: return@map tab
-                val idx = row.items.indexOfFirst { it.id == itemId }
+                val idx = row.items.indexOfFirst { it.titleKey == item.titleKey }
                 if (idx < 0) return@map tab
                 val merged = transform(row.items[idx])
                 if (merged == row.items[idx]) return@map tab
@@ -827,12 +844,18 @@ class FolderDetailViewModel @Inject constructor(
         }
     }
 
-    /** Publishes the item's current (possibly enriched) tab copy for the hero / expanded cards. */
-    private fun publishEnrichedPreview(itemId: String) {
+    /**
+     * Publishes the item's current (possibly enriched) tab copy for the hero / expanded cards, unless the
+     * focused title is another one with the same id: a late lookup must not replace its copy.
+     */
+    private fun publishEnrichedPreview(item: MetaPreview) {
         val enrichedItem = _uiState.value.tabs
-            .firstNotNullOfOrNull { tab -> tab.catalogRow?.items?.firstOrNull { it.id == itemId } }
+            .firstNotNullOfOrNull { tab -> tab.catalogRow?.items?.firstOrNull { it.titleKey == item.titleKey } }
             ?: return
-        _enrichedPreviews.update { it + (itemId to enrichedItem) }
+        _enrichedPreviews.update { previews ->
+            val focused = focusedItem
+            if (focused?.id == item.id && focused.titleKey != item.titleKey) previews else previews + (item.id to enrichedItem)
+        }
     }
 
     /**
@@ -866,13 +889,13 @@ class FolderDetailViewModel @Inject constructor(
      * Mirrors HomeViewModel.preloadAdjacentItem behavior.
      */
     fun preloadAdjacentItem(item: MetaPreview) {
-        if (item.id in enrichedItemIds) return
-        if (item.id in prefetchedExternalMetaIds) return
+        if (item.titleKey in enrichedTitleKeys) return
+        if (item.titleKey in prefetchedExternalMetaKeys) return
 
         // Both neighbours of a settled card (upstream-sync T28 P29); a superseded one is evicted.
-        adjacentItemPrefetchJobs.launch(viewModelScope, item.id, kotlinx.coroutines.Dispatchers.IO) {
+        adjacentItemPrefetchJobs.launch(viewModelScope, item.titleKey, kotlinx.coroutines.Dispatchers.IO) {
             kotlinx.coroutines.delay(600)
-            if (item.id in prefetchedExternalMetaIds) return@launch
+            if (item.titleKey in prefetchedExternalMetaKeys) return@launch
 
             val externalMetaEnabled = layoutPreferenceDataStore.preferExternalMetaAddonDetail.first()
 
@@ -880,16 +903,16 @@ class FolderDetailViewModel @Inject constructor(
 
             val result = metaRepository.getMetaFromAllAddons(item.apiType, item.id, item.sourceAddonBaseUrl)
                 .first { it is NetworkResult.Success || it is NetworkResult.Error }
-            // Marked only once the fetch completed: a cancelled prefetch stays retryable.
-            prefetchedExternalMetaIds.add(item.id)
+            // Marked only on a final answer: a cancelled or failed prefetch stays retryable.
+            if (result.isFinalMetaAnswer) prefetchedExternalMetaKeys.add(item.titleKey)
             if (result is NetworkResult.Success) {
-                enrichedItemIds.add(item.id)
+                enrichedTitleKeys.add(item.titleKey)
                 val meta = result.data
-                updateItemInTabs(item.id) { it.mergedWith(meta) }
-                publishEnrichedPreview(item.id)
+                updateItemInTabs(item) { it.mergedWith(meta) }
+                publishEnrichedPreview(item)
             } else if (result is NetworkResult.Error && result.code == NetworkResult.SOURCE_SUFFICIENT_CODE) {
-                enrichedItemIds.add(item.id)
-                publishEnrichedPreview(item.id)
+                enrichedTitleKeys.add(item.titleKey)
+                publishEnrichedPreview(item)
             }
         }
     }
@@ -897,6 +920,10 @@ class FolderDetailViewModel @Inject constructor(
 }
 
 private const val PLACEHOLDER_ITEM_COUNT = 8
+private const val FOCUS_SETTLE_MS = 350L
+
+/** As Home's: a title without a trailer is asked again after this. */
+private const val TRAILER_PREVIEW_MISS_TTL_MS = 5 * 60 * 1000L
 
 // loadFolder prepends the All tab only when it shows (two or more loadable sources).
 private val FolderDetailUiState.hasAllTab: Boolean
@@ -999,10 +1026,10 @@ internal fun FolderDetailUiState.withRebuiltAllTab(): FolderDetailUiState {
     } else {
         val mergedItems = roundRobinMerge(loadedRows.map { it.items })
         val existingItems = currentAllRow?.items.orEmpty()
-        val existingIds = existingItems.mapTo(mutableSetOf()) { it.id }
-        val newItems = mergedItems.filter { it.id !in existingIds }
+        val existingKeys = existingItems.mapTo(HashSet()) { it.titleKey }
+        val newItems = mergedItems.filter { it.titleKey !in existingKeys }
         val mergedRow = loadedRows.first().copy(
-            catalogName = "All",
+            catalogName = allTab.label,
             items = existingItems + newItems,
             hasMore = sourceTabs.any { tab -> tab.catalogRow?.hasMore == true },
             isLoading = false
@@ -1012,6 +1039,19 @@ internal fun FolderDetailUiState.withRebuiltAllTab(): FolderDetailUiState {
     return copy(tabs = listOf(rebuiltAllTab) + sourceTabs)
 }
 
+/** Asking again would change nothing: the meta, or the word that no addon has it or the catalog copy suffices. */
+private val NetworkResult<Meta>.isFinalMetaAnswer: Boolean
+    get() = this is NetworkResult.Success ||
+        (this is NetworkResult.Error && (code == NetworkResult.META_NOT_FOUND_CODE || code == NetworkResult.SOURCE_SUFFICIENT_CODE))
+
+/** This by-id map holds a different title than [item] under [item]'s id. */
+private fun Map<String, MetaPreview>.holdsOtherTitle(item: MetaPreview): Boolean =
+    this[item.id]?.let { it.titleKey != item.titleKey } == true
+
+/** A title's identity in a folder: TMDB numbers films and series separately, so an id alone can name two titles. */
+private val MetaPreview.titleKey: String
+    get() = "$apiType:$id"
+
 private fun roundRobinMerge(lists: List<List<MetaPreview>>): List<MetaPreview> {
     val result = mutableListOf<MetaPreview>()
     val seen = mutableSetOf<String>()
@@ -1019,7 +1059,7 @@ private fun roundRobinMerge(lists: List<List<MetaPreview>>): List<MetaPreview> {
     for (i in 0 until maxSize) {
         for (list in lists) {
             val item = list.getOrNull(i) ?: continue
-            if (seen.add(item.id)) {
+            if (seen.add(item.titleKey)) {
                 result.add(item)
             }
         }
@@ -1071,25 +1111,56 @@ private fun String.toCollectionRawType(): String {
 
 /**
  * The follow layout's rows: each source tab's loaded row, a shimmer placeholder while
- * its first page loads, and nothing for a tab with neither (a failed source).
+ * its first page loads, and nothing for a tab with neither (a failed source). A catalog the
+ * folder holds twice (two genres of it) gets [repeatedCatalogSuffixes] on the later rows' catalogId.
  */
-internal fun followLayoutRows(sourceTabs: List<FolderTab>): List<CatalogRow> =
-    sourceTabs.mapNotNull { tab ->
-        when {
-            tab.catalogRow != null -> tab.catalogRow
-            tab.isLoading -> placeholderRow(tab)
-            else -> null
-        }
+internal fun followLayoutRows(sourceTabs: List<FolderTab>): List<CatalogRow> {
+    val suffixes = sourceTabs.repeatedCatalogSuffixes()
+    return sourceTabs.mapIndexedNotNull { index, tab ->
+        val row = tab.catalogRow ?: if (tab.isLoading) placeholderRow(tab) else null
+        row?.let { if (suffixes[index].isEmpty()) it else it.copy(catalogId = it.catalogId + suffixes[index]) }
     }
+}
+
+/**
+ * What tells apart the rows of one catalog listed by several source tabs (Spec 218 L11-10): "" for the first tab of a
+ * catalog, "#" and the source position for a later one. Home's rows key scroll, focus and paging by the catalog alone.
+ * Read from the sources, so a row keeps its key while others load or fail.
+ */
+private fun List<FolderTab>.repeatedCatalogSuffixes(): List<String> {
+    val seen = HashSet<Pair<String, String>>()
+    return mapIndexed { index, tab -> if (seen.add(tab.rawType to tab.sourceCatalogId())) "" else "#$index" }
+}
+
+/** The tab whose [followLayoutRows] row has this [catalogId], [addonId] and [type]; -1 when none has. */
+internal fun List<FolderTab>.tabIndexOfFollowLayoutRow(catalogId: String, addonId: String, type: String): Int {
+    val firstSource = indexOfFirst { !it.isAllTab }
+    if (firstSource < 0) return -1
+    val sourceTabs = drop(firstSource)
+    val suffixes = sourceTabs.repeatedCatalogSuffixes()
+    val index = sourceTabs.indices.firstOrNull { i ->
+        val row = sourceTabs[i].catalogRow
+        row != null && row.catalogId + suffixes[i] == catalogId && row.addonId == addonId && row.apiType == type
+    }
+    return if (index == null) -1 else firstSource + index
+}
+
+/** The catalogId the tab's source loads its row under. */
+private fun FolderTab.sourceCatalogId(): String = when (val source = source) {
+    is AddonCatalogCollectionSource -> source.catalogId
+    is TmdbCollectionSource -> source.rowCatalogId()
+    // buildSourceTabs builds no Trakt tab.
+    is TraktCollectionSource, null -> label
+}
 
 /** Shimmer row for a loading tab, keyed (stableKey) like the row its source loads. */
 private fun placeholderRow(tab: FolderTab): CatalogRow {
-    val (addonId, catalogId) = when (val source = tab.source) {
-        is AddonCatalogCollectionSource -> source.addonId to source.catalogId
-        is TmdbCollectionSource -> "tmdb" to source.rowCatalogId()
-        // buildSourceTabs builds no Trakt tab.
-        is TraktCollectionSource, null -> "placeholder" to tab.label
+    val addonId = when (val source = tab.source) {
+        is AddonCatalogCollectionSource -> source.addonId
+        is TmdbCollectionSource -> "tmdb"
+        is TraktCollectionSource, null -> "placeholder"
     }
+    val catalogId = tab.sourceCatalogId()
     val apiType = tab.rawType.ifBlank { "movie" }
     val contentType = ContentType.fromString(apiType)
     return CatalogRow(

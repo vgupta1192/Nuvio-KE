@@ -3,9 +3,13 @@ package com.nuvio.tv.core.backup
 import androidx.datastore.core.CorruptionException
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.PreferencesSerializer
+import com.nuvio.tv.data.local.MyPhotoGroup
+import com.nuvio.tv.livetv.data.LiveTvBackup
+import com.nuvio.tv.livetv.data.LiveTvUserStore
 import okio.buffer
 import okio.source
 import java.io.File
+import java.io.IOException
 import kotlin.io.encoding.Base64
 
 /**
@@ -22,16 +26,22 @@ import kotlin.io.encoding.Base64
  * So one never-opened damaged file cannot make every export, and with it every restore's pre-restore
  * copy, fail (Spec 101 S3).
  *
- * [filesDir] is the app's `files/`; [sharedPrefs] returns a SharedPreferences file's values by name.
+ * Live TV's channel keys are written without the stream addresses an old file may hold
+ * ([LiveTvBackup], [LiveTvUserStore.backedUp]).
+ *
+ * [filesDir] is the app's `files/`; [sharedPrefs] returns a SharedPreferences file's values by name;
+ * [deviceSealed] opens the one store this TV seals with its own key (Spec 163 B1b). Without it, that store's
+ * values fail the export as an unknown value type.
  */
 internal class BackupSnapshot(
     private val filesDir: File,
     private val sharedPrefs: (String) -> Map<String, *>,
+    private val deviceSealed: DeviceSealedStore? = null,
 ) {
     /**
      * One entry per catalog store in [groups]: a prefs store for every profile in [profileIds] (per-profile
-     * stores) or once (TV-wide), empty when its file does not exist yet, so a restore sets it as this TV
-     * had it; a text file only when it exists; one entry per My photos file unless [withPhotos] is false. Throws [BackupCheckException]
+     * stores) or once (TV-wide), as an empty store's when its file does not exist yet, so a restore sets it as this TV
+     * had it; a text file only when it exists (one with channel keys only when it parses); one entry per profile photo in My photos unless [withPhotos] is false ([posterPhotos] are the others). Throws [BackupCheckException]
      * (a store too large or unreadable as a backup value) or [BackupTooLargeException] (the memory
      * budget); a file that cannot be read at all throws IOException.
      */
@@ -50,7 +60,9 @@ internal class BackupSnapshot(
                 }
                 StoreKind.DATASTORE -> readDataStore(store, null)?.let { add(BackupEntry.Prefs(store.id, values = it)) }
                 StoreKind.SHARED_PREFS -> add(BackupEntry.Prefs(store.id, values = values(sharedPrefs(store.id), store.id)))
-                StoreKind.TEXT_FILE -> readText(File(filesDir, store.id), store.id)?.let { add(BackupEntry.TextFile(store.id, it)) }
+                StoreKind.TEXT_FILE -> readText(File(filesDir, store.id), store.id)
+                    ?.let { LiveTvBackup.fileText(store.id, it) }
+                    ?.let { add(BackupEntry.TextFile(store.id, it)) }
                 StoreKind.PHOTOS -> if (withPhotos) photos(File(filesDir, store.id)).forEach(::add)
             }
         }
@@ -61,11 +73,11 @@ internal class BackupSnapshot(
     suspend fun values(storeId: String, profile: Int?): Map<String, BackupValue>? =
         readDataStore(checkNotNull(BackupCatalog.store(storeId)) { storeId }, profile)
 
-    /** The store's values (empty when its file does not exist yet); null when damaged beyond its shadow copy. */
+    /** The store's values (those of an empty store when its file does not exist yet); null when damaged beyond its shadow copy. */
     private suspend fun readDataStore(store: CatalogStore, profile: Int?): Map<String, BackupValue>? {
         val file = File(filesDir, store.dataStorePath(profile))
         val prefs = try {
-            readPrefsFile(file, store.id, profile) ?: return emptyMap()
+            readPrefsFile(file, store.id, profile) ?: return values(emptyMap<String, Any>(), store.id)
         } catch (_: CorruptionException) {
             val shadow = File(file.path + ".bak")
             if (store.perProfile) {
@@ -78,7 +90,9 @@ internal class BackupSnapshot(
                 null
             }
         }
-        return prefs?.let { values(it.asMap().mapKeys { (key, _) -> key.name }, store.id) }
+        val raw = prefs?.asMap()?.mapKeys { (key, _) -> key.name } ?: return null
+        val sealed = deviceSealed?.takeIf { it.storeId == store.id }
+        return if (sealed == null || raw.isEmpty()) values(raw, store.id) else sealed.open(raw)
     }
 
     /** Null when [file] does not exist; throws [CorruptionException] when it does not parse. */
@@ -92,12 +106,19 @@ internal class BackupSnapshot(
         return file.source().buffer().use { PreferencesSerializer.readFrom(it) }
     }
 
-    /** Typed values minus the keys never exported ([BackupCatalog.excludedKeys]). */
+    /**
+     * Typed values minus the keys never exported ([BackupCatalog.isExported]). No chosen subtitle font is written as a
+     * blank id, which the player settings read as Default: without it, undoing a restore could not bring Default back.
+     */
     private fun values(raw: Map<String, *>, store: String): Map<String, BackupValue> {
         val values = LinkedHashMap<String, BackupValue>()
         for ((key, value) in raw) {
-            if (key in BackupCatalog.excludedKeys) continue
-            values[key] = BackupValue.of(value) ?: throw BackupCheckException("value type", store = store)
+            if (!BackupCatalog.isExported(key, value)) continue
+            val exported = if (store == LiveTvUserStore.FEATURE) LiveTvUserStore.backedUp(key, value) ?: continue else value
+            values[key] = BackupValue.of(exported) ?: throw BackupCheckException("value type", store = store)
+        }
+        if (store == BackupCatalog.PLAYER_STORE && BackupCatalog.SUBTITLE_FONT_ID !in raw) {
+            values[BackupCatalog.SUBTITLE_FONT_ID] = BackupValue.Str("")
         }
         return values
     }
@@ -111,10 +132,38 @@ internal class BackupSnapshot(
         return file.readText()
     }
 
-    /** The gallery's photos (names it lists) in name order, read one at a time as the caller charges each. */
+    /**
+     * The poster photos that go in (Spec 212 H8): those in [used] (ids) first, each part newest first, read one at a
+     * time and kept when [admit] says it fits. One too large, damaged, not readable or not fitting is counted as left out.
+     */
+    fun posterPhotos(used: Set<String>, admit: (BackupEntry.Photo) -> Boolean): PosterPhotos {
+        val kept = ArrayList<BackupEntry.Photo>()
+        var leftOut = 0
+        val newestFirst = compareByDescending<File> { it.nameWithoutExtension in used }
+            .thenByDescending { it.name.substringAfter('-').substringBefore('-').toLong() }
+        // A literal, not BackupCatalog.MY_PHOTOS: the catalog guard cannot resolve another file's constant.
+        for (file in File(filesDir, "my_photos").photoFiles(MyPhotoGroup.Poster).sortedWith(newestFirst)) {
+            val photo = try {
+                if (file.length() > MyPhotoGroup.Poster.maxBytes) null
+                else file.readBytes().takeIf(BackupChecks::isJpeg)?.let { BackupEntry.Photo(file.name, Base64.encode(it)) }
+            } catch (_: IOException) {
+                // Removed since the folder was listed: nothing was left out.
+                if (!file.exists()) continue
+                null
+            }
+            if (photo != null && admit(photo)) kept += photo else leftOut++
+        }
+        return PosterPhotos(kept, leftOut)
+    }
+
+    class PosterPhotos(val entries: List<BackupEntry.Photo>, val leftOut: Int)
+
+    private fun File.photoFiles(group: MyPhotoGroup): Sequence<File> =
+        listFiles().orEmpty().asSequence().filter { it.isFile && BackupCatalog.photoKind(it.name)?.group == group }
+
+    /** The profile photos in name order, read one at a time as the caller charges each. */
     private fun photos(dir: File): Sequence<BackupEntry.Photo> =
-        dir.listFiles().orEmpty().asSequence()
-            .filter { it.isFile && BackupCatalog.isPhotoName(it.name) }
+        dir.photoFiles(MyPhotoGroup.Profile)
             .sortedBy { it.name }
             .map { file ->
                 if (file.length() > BackupLimits.MAX_PHOTO_BYTES) throw BackupCheckException("photo size", tooLarge = true, store = BackupCatalog.MY_PHOTOS)

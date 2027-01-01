@@ -23,7 +23,9 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
@@ -50,7 +52,8 @@ private val NOTICE_STATUS_TOP = 2.dp
  * [eyebrowStatus] ends the eyebrow ("Starting"); [reserveStatusLines] keeps the block still while
  * progress and the filename arrive (see [MarqueeHandOffStatus]). [headline] and [progressLabel] are
  * the Spec 33 network test hold's (sandbox `u33-welcome-setup` stage t-hold); [notice] and [footer]
- * the Spec 75 failover's (sandbox `spec-75-failure-reasons` stage 8).
+ * the Spec 75 failover's (sandbox `spec-75-failure-reasons` stage 8). [pickedBackdrop] and [pickedLogo] are the viewer's
+ * picks (Spec 224), drawn instead of [backdropUrl] and [logo], which follow if they fail.
  */
 @Composable
 internal fun MarqueeLoadingScreen(
@@ -78,7 +81,9 @@ internal fun MarqueeLoadingScreen(
     progress: Float? = null,
     reserveStatusLines: Boolean = false,
     notice: String? = null,
-    footer: (@Composable () -> Unit)? = null
+    footer: (@Composable () -> Unit)? = null,
+    pickedBackdrop: String? = null,
+    pickedLogo: String? = null
 ) {
     AnimatedVisibility(
         visible = visible,
@@ -92,7 +97,12 @@ internal fun MarqueeLoadingScreen(
                 .fillMaxSize()
                 .background(NuvioPrimitives.black)
         ) {
-            MarqueeBackdropImage(url = backdropUrl, focal = BACKDROP_FOCAL, modifier = Modifier.fillMaxSize())
+            MarqueeBackdropImage(
+                url = backdropUrl,
+                focal = BACKDROP_FOCAL,
+                modifier = Modifier.fillMaxSize(),
+                pickedUrl = pickedBackdrop
+            )
             MarqueeScrims(
                 leftStops = marquee.scrimLeftStops,
                 bottomStops = marquee.scrimBottomStops,
@@ -112,6 +122,7 @@ internal fun MarqueeLoadingScreen(
                 imdb = imdb,
                 tmdb = tmdb,
                 eyebrowStatus = eyebrowStatus,
+                pickedLogo = pickedLogo,
                 modifier = Modifier.align(Alignment.BottomStart)
             ) {
                 MarqueeHandOffStatus(
@@ -265,12 +276,15 @@ private fun HandOffBar(progress: Float?, accent: () -> Color, modifier: Modifier
                 drawRoundRect(color = tokens.handOffBarTrack, cornerRadius = radius)
                 val played = size.width * fill.value
                 if (played <= 0f) return@drawBehind
-                drawFillGlow(width = played, top = 0f, height = size.height, color = accent(), alpha = tokens.handOffGlowAlpha)
-                drawRoundRect(
-                    color = NuvioPrimitives.white,
-                    size = Size(max(played, size.height), size.height),
-                    cornerRadius = radius
-                )
+                // A loading bar, not media progress: it fills from the start edge, the right in RTL (Spec 192 D13).
+                scale(if (layoutDirection == LayoutDirection.Rtl) -1f else 1f, 1f) {
+                    drawFillGlow(width = played, top = 0f, height = size.height, color = accent(), alpha = tokens.handOffGlowAlpha)
+                    drawRoundRect(
+                        color = NuvioPrimitives.white,
+                        size = Size(max(played, size.height), size.height),
+                        cornerRadius = radius
+                    )
+                }
             }
     )
 }

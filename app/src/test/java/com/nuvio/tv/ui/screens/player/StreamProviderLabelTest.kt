@@ -77,6 +77,26 @@ class StreamProviderLabelTest {
         provider("Movie HDR HEVC", "2160p HDR10", host = "host.example")
     )
 
+    // --- File size (Spec 162 S12, A8 Y2-7) ----------------------------------------
+
+    @Test
+    fun packSizeInTerabytes_doesNotMatchTorBox() = assertEquals(
+        "Real-Debrid",
+        provider("[RD\u26a1] AIOStreams 2160p", "Game of Thrones S01-S08\n1.7 TB \u00b7 FraMeSToR")
+    )
+
+    @Test
+    fun packSizeAlone_fallsToHost() = assertEquals(
+        "192.168.0.29",
+        provider("AIOStreams 2160p", "1.7 TB \u00b7 REMUX", host = "192.168.0.29")
+    )
+
+    @Test
+    fun torBoxTagAfterSize_stillMatches() = assertEquals(
+        "TorBox",
+        provider("[TB] 2160p", "1.7 TB", host = "192.168.0.29")
+    )
+
     // --- Fallback ----------------------------------------------------------------
 
     @Test

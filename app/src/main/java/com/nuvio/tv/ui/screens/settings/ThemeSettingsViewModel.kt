@@ -3,6 +3,7 @@ package com.nuvio.tv.ui.screens.settings
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.data.local.EpisodeOptionsStyle
 import com.nuvio.tv.data.local.EpisodeOptionsStylePreference
 import com.nuvio.tv.data.local.ThemeDataStore
@@ -34,11 +35,18 @@ data class ThemeSettingsUiState(
     val screensaverDimPercent: Int,
     /** Device-wide (UiScalePreference): a step not yet written shows here at once. */
     val interfaceScale: Int,
-    val episodeOptionsStyle: EpisodeOptionsStyle
+    val episodeOptionsStyle: EpisodeOptionsStyle,
+    val profileLanguage: ProfileLanguage
 ) {
     val availableThemes: List<AppTheme> get() = selectableAppThemes
     val availableFonts: List<AppFont> get() = AppFont.entries
 }
+
+/**
+ * The active profile's own app language (Spec 222 X3-05), [tag] null = the same as this TV. [offered] is false on a TV
+ * with one profile, unless that profile already has a language (which must stay undoable).
+ */
+data class ProfileLanguage(val tag: String?, val profileName: String, val offered: Boolean)
 
 sealed class ThemeSettingsEvent {
     data class SelectTheme(val theme: AppTheme) : ThemeSettingsEvent()
@@ -55,6 +63,7 @@ sealed class ThemeSettingsEvent {
 @HiltViewModel
 class ThemeSettingsViewModel @Inject constructor(
     private val themeDataStore: ThemeDataStore,
+    profileManager: ProfileManager,
     @param:ApplicationContext private val appContext: Context
 ) : ViewModel() {
 
@@ -81,8 +90,19 @@ class ThemeSettingsViewModel @Inject constructor(
             UiScalePreference.flow(appContext),
             pendingScale,
             EpisodeOptionsStylePreference.flow(appContext)
-        ) { stored, pending, episodeStyle -> DevicePrefs(pending ?: stored, episodeStyle) }
-    ) { look, idle, device ->
+        ) { stored, pending, episodeStyle -> DevicePrefs(pending ?: stored, episodeStyle) },
+        combine(
+            themeDataStore.profileLanguageTag,
+            profileManager.profiles,
+            profileManager.activeProfileId
+        ) { tag, profiles, activeId ->
+            ProfileLanguage(
+                tag = tag,
+                profileName = profiles.firstOrNull { it.id == activeId }?.name.orEmpty(),
+                offered = profiles.size > 1 || tag != null
+            )
+        }
+    ) { look, idle, device, profileLanguage ->
         ThemeSettingsUiState(
             selectedTheme = look.theme,
             selectedFont = look.font,
@@ -92,7 +112,8 @@ class ThemeSettingsViewModel @Inject constructor(
             screensaverTimeoutMinutes = idle.timeoutMinutes,
             screensaverDimPercent = idle.dimPercent,
             interfaceScale = device.interfaceScale,
-            episodeOptionsStyle = device.episodeOptionsStyle
+            episodeOptionsStyle = device.episodeOptionsStyle,
+            profileLanguage = profileLanguage
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
@@ -113,6 +134,14 @@ class ThemeSettingsViewModel @Inject constructor(
             is ThemeSettingsEvent.SelectEpisodeOptionsStyle -> viewModelScope.launch {
                 EpisodeOptionsStylePreference.set(appContext, event.style)
             }
+        }
+    }
+
+    /** [onSaved] runs once the choice is stored: the redraw it may start reads the store again. */
+    fun selectProfileLanguage(tag: String?, onSaved: () -> Unit) {
+        viewModelScope.launch {
+            themeDataStore.setProfileLanguageTag(tag)
+            onSaved()
         }
     }
 

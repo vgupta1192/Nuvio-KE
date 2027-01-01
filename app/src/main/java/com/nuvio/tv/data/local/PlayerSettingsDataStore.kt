@@ -2,6 +2,7 @@ package com.nuvio.tv.data.local
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -25,7 +26,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import javax.inject.Inject
@@ -43,12 +43,9 @@ import com.nuvio.tv.core.stream.StreamLimitMode
 import com.nuvio.tv.core.stream.tvMaxResolution
 import com.nuvio.tv.core.stream.StreamLimitSettings
 
-/**
- * Available subtitle languages
- */
+/** A pickable language; its name comes from [languageCodeToName] in the app's language (Spec 192 T1b.1). */
 data class SubtitleLanguage(
-    val code: String,
-    val name: String
+    val code: String
 )
 
 val SubtitleLanguage.displayName: String
@@ -56,91 +53,92 @@ val SubtitleLanguage.displayName: String
 
 const val SUBTITLE_LANGUAGE_FORCED = "forced"
 
+/** Available subtitle languages. */
 val AVAILABLE_SUBTITLE_LANGUAGES = listOf(
-    SubtitleLanguage("af", "Afrikaans"),
-    SubtitleLanguage("sq", "Albanian"),
-    SubtitleLanguage("am", "Amharic"),
-    SubtitleLanguage("ar", "Arabic"),
-    SubtitleLanguage("hy", "Armenian"),
-    SubtitleLanguage("az", "Azerbaijani"),
-    SubtitleLanguage("eu", "Basque"),
-    SubtitleLanguage("be", "Belarusian"),
-    SubtitleLanguage("bn", "Bengali"),
-    SubtitleLanguage("bs", "Bosnian"),
-    SubtitleLanguage("bg", "Bulgarian"),
-    SubtitleLanguage("my", "Burmese"),
-    SubtitleLanguage("ca", "Catalan"),
-    SubtitleLanguage("zh", "Chinese"),
-    SubtitleLanguage("zh-CN", "Chinese (Simplified)"),
-    SubtitleLanguage("zh-TW", "Chinese (Traditional)"),
-    SubtitleLanguage("hr", "Croatian"),
-    SubtitleLanguage("cs", "Czech"),
-    SubtitleLanguage("da", "Danish"),
-    SubtitleLanguage("nl", "Dutch"),
-    SubtitleLanguage("en", "English"),
-    SubtitleLanguage("et", "Estonian"),
-    SubtitleLanguage("tl", "Filipino"),
-    SubtitleLanguage("fi", "Finnish"),
-    SubtitleLanguage("fr", "French"),
-    SubtitleLanguage("gl", "Galician"),
-    SubtitleLanguage("ka", "Georgian"),
-    SubtitleLanguage("de", "German"),
-    SubtitleLanguage("el", "Greek"),
-    SubtitleLanguage("gu", "Gujarati"),
-    SubtitleLanguage("he", "Hebrew"),
-    SubtitleLanguage("hi", "Hindi"),
-    SubtitleLanguage("hu", "Hungarian"),
-    SubtitleLanguage("is", "Icelandic"),
-    SubtitleLanguage("id", "Indonesian"),
-    SubtitleLanguage("ga", "Irish"),
-    SubtitleLanguage("it", "Italian"),
-    SubtitleLanguage("ja", "Japanese"),
-    SubtitleLanguage("kn", "Kannada"),
-    SubtitleLanguage("kk", "Kazakh"),
-    SubtitleLanguage("km", "Khmer"),
-    SubtitleLanguage("ko", "Korean"),
-    SubtitleLanguage("lo", "Lao"),
-    SubtitleLanguage("lv", "Latvian"),
-    SubtitleLanguage("lt", "Lithuanian"),
-    SubtitleLanguage("mk", "Macedonian"),
-    SubtitleLanguage("ms", "Malay"),
-    SubtitleLanguage("ml", "Malayalam"),
-    SubtitleLanguage("mt", "Maltese"),
-    SubtitleLanguage("mr", "Marathi"),
-    SubtitleLanguage("mn", "Mongolian"),
-    SubtitleLanguage("ne", "Nepali"),
-    SubtitleLanguage("no", "Norwegian"),
-    SubtitleLanguage("pa", "Punjabi"),
-    SubtitleLanguage("fa", "Persian"),
-    SubtitleLanguage("pl", "Polish"),
-    SubtitleLanguage("pt", "Portuguese (Portugal)"),
-    SubtitleLanguage("pt-br", "Portuguese (Brazil)"),
-    SubtitleLanguage("ro", "Romanian"),
-    SubtitleLanguage("ru", "Russian"),
-    SubtitleLanguage("sr", "Serbian"),
-    SubtitleLanguage("si", "Sinhala"),
-    SubtitleLanguage("sk", "Slovak"),
-    SubtitleLanguage("sl", "Slovenian"),
-    SubtitleLanguage("es", "Spanish"),
-    SubtitleLanguage("es-419", "Spanish (Latin America)"),
-    SubtitleLanguage("sw", "Swahili"),
-    SubtitleLanguage("sv", "Swedish"),
-    SubtitleLanguage("ta", "Tamil"),
-    SubtitleLanguage("te", "Telugu"),
-    SubtitleLanguage("th", "Thai"),
-    SubtitleLanguage("tr", "Turkish"),
-    SubtitleLanguage("uk", "Ukrainian"),
-    SubtitleLanguage("ur", "Urdu"),
-    SubtitleLanguage("uz", "Uzbek"),
-    SubtitleLanguage("vi", "Vietnamese"),
-    SubtitleLanguage("cy", "Welsh"),
-    SubtitleLanguage("zu", "Zulu")
+    SubtitleLanguage("af"),
+    SubtitleLanguage("sq"),
+    SubtitleLanguage("am"),
+    SubtitleLanguage("ar"),
+    SubtitleLanguage("hy"),
+    SubtitleLanguage("az"),
+    SubtitleLanguage("eu"),
+    SubtitleLanguage("be"),
+    SubtitleLanguage("bn"),
+    SubtitleLanguage("bs"),
+    SubtitleLanguage("bg"),
+    SubtitleLanguage("my"),
+    SubtitleLanguage("ca"),
+    SubtitleLanguage("zh"),
+    SubtitleLanguage("zh-CN"),
+    SubtitleLanguage("zh-TW"),
+    SubtitleLanguage("hr"),
+    SubtitleLanguage("cs"),
+    SubtitleLanguage("da"),
+    SubtitleLanguage("nl"),
+    SubtitleLanguage("en"),
+    SubtitleLanguage("et"),
+    SubtitleLanguage("tl"),
+    SubtitleLanguage("fi"),
+    SubtitleLanguage("fr"),
+    SubtitleLanguage("gl"),
+    SubtitleLanguage("ka"),
+    SubtitleLanguage("de"),
+    SubtitleLanguage("el"),
+    SubtitleLanguage("gu"),
+    SubtitleLanguage("he"),
+    SubtitleLanguage("hi"),
+    SubtitleLanguage("hu"),
+    SubtitleLanguage("is"),
+    SubtitleLanguage("id"),
+    SubtitleLanguage("ga"),
+    SubtitleLanguage("it"),
+    SubtitleLanguage("ja"),
+    SubtitleLanguage("kn"),
+    SubtitleLanguage("kk"),
+    SubtitleLanguage("km"),
+    SubtitleLanguage("ko"),
+    SubtitleLanguage("lo"),
+    SubtitleLanguage("lv"),
+    SubtitleLanguage("lt"),
+    SubtitleLanguage("mk"),
+    SubtitleLanguage("ms"),
+    SubtitleLanguage("ml"),
+    SubtitleLanguage("mt"),
+    SubtitleLanguage("mr"),
+    SubtitleLanguage("mn"),
+    SubtitleLanguage("ne"),
+    SubtitleLanguage("no"),
+    SubtitleLanguage("pa"),
+    SubtitleLanguage("fa"),
+    SubtitleLanguage("pl"),
+    SubtitleLanguage("pt"),
+    SubtitleLanguage("pt-br"),
+    SubtitleLanguage("ro"),
+    SubtitleLanguage("ru"),
+    SubtitleLanguage("sr"),
+    SubtitleLanguage("si"),
+    SubtitleLanguage("sk"),
+    SubtitleLanguage("sl"),
+    SubtitleLanguage("es"),
+    SubtitleLanguage("es-419"),
+    SubtitleLanguage("sw"),
+    SubtitleLanguage("sv"),
+    SubtitleLanguage("ta"),
+    SubtitleLanguage("te"),
+    SubtitleLanguage("th"),
+    SubtitleLanguage("tr"),
+    SubtitleLanguage("uk"),
+    SubtitleLanguage("ur"),
+    SubtitleLanguage("uz"),
+    SubtitleLanguage("vi"),
+    SubtitleLanguage("cy"),
+    SubtitleLanguage("zu")
 )
 
 val AVAILABLE_TMDB_LANGUAGES = AVAILABLE_SUBTITLE_LANGUAGES + listOf(
-    SubtitleLanguage("en-AU", "English (Australia)"),
-    SubtitleLanguage("en-CA", "English (Canada)"),
-    SubtitleLanguage("en-GB", "English (United Kingdom)"),
+    SubtitleLanguage("en-AU"),
+    SubtitleLanguage("en-CA"),
+    SubtitleLanguage("en-GB"),
 )
 
 /**
@@ -164,6 +162,8 @@ data class SubtitleStyleSettings(
     val fontName: String? = null,
     val textColor: Int = Color.White.toArgb(),
     val backgroundColor: Int = Color.Transparent.toArgb(),
+    /** Spec 213: ExoPlayer only; mpv draws the box sharp. */
+    val boxCorners: SubtitleBoxCorners = SubtitleBoxCorners.SHARP,
     val edgeStyle: SubtitleEdgeStyle = SubtitleEdgeStyle.OUTLINE,
     val outlineColor: Int = Color.Black.toArgb(),
     val outlineWidth: Int = 2, // 1-5
@@ -359,6 +359,11 @@ data class PlayerSettings(
     /** Spec 93 P5: seconds "Rewind on resume" goes back, one of [RESUME_REWIND_VALUES]; 0 = Off. */
     val resumeRewindSeconds: Int = DEFAULT_RESUME_REWIND_SECONDS,
     val osdClockEnabled: Boolean = true,
+    /** Spec 173: the OSD's button layout and whether its title shows the logo (else text). */
+    val osdControlsLayout: OsdControlsLayout = OsdControlsLayout.CENTRED,
+    val osdTitleLogo: Boolean = true,
+    /** Spec 173 D18: first Back from plain playback asks before leaving (Back only, default on). */
+    val confirmExitPlayer: Boolean = true,
     val skipIntroEnabled: Boolean = true,
     val parentalGuideEnabled: Boolean = true,
     val autoSkipSegmentTypes: Set<AutoSkipSegmentType> = emptySet(),
@@ -416,6 +421,8 @@ data class PlayerSettings(
     // Spec 108: AutoSync retimes the selected addon subtitle; on by default (D10), a stored value
     // wins, and it only acts while addonSubtitlesEnabled is on.
     val subtitleAutoSyncEnabled: Boolean = true,
+    // Spec 222 D6: on for everyone; a stored value wins.
+    val subtitlesAfterRewind: Boolean = true,
 
     // Networking
     val bufferEngineEnabled: Boolean = false,
@@ -685,6 +692,9 @@ class PlayerSettingsDataStore @Inject constructor(
     private val pauseOverlayEnabledKey = booleanPreferencesKey("pause_overlay_enabled")
     private val resumeRewindSecondsKey = intPreferencesKey("resume_rewind_seconds")
     private val osdClockEnabledKey = booleanPreferencesKey("osd_clock_enabled")
+    private val osdControlsLayoutKey = stringPreferencesKey("osd_controls_layout")
+    private val osdTitleLogoKey = booleanPreferencesKey("osd_title_logo")
+    private val confirmExitPlayerKey = booleanPreferencesKey("confirm_exit_player")
     private val skipIntroEnabledKey = booleanPreferencesKey("skip_intro_enabled")
     private val parentalGuideEnabledKey = booleanPreferencesKey("parental_guide_enabled")
     private val autoSkipSegmentTypesKey = stringSetPreferencesKey("auto_skip_segment_types")
@@ -731,6 +741,7 @@ class PlayerSettingsDataStore @Inject constructor(
     private val externalPlayerSendSkipSegmentsKey = booleanPreferencesKey("external_player_send_skip_segments")
     private val addonSubtitlesEnabledKey = booleanPreferencesKey("addon_subtitles_enabled")
     private val subtitleAutoSyncEnabledKey = booleanPreferencesKey("subtitle_auto_sync_enabled")
+    private val subtitlesAfterRewindKey = booleanPreferencesKey("subtitles_after_rewind")
 
     // Network Keys
     // Retired 2026-10-06 (VOD disk cache cut; it never activated): vod_cache_enabled,
@@ -772,6 +783,7 @@ class PlayerSettingsDataStore @Inject constructor(
     private val subtitleEdgeStyleKey = stringPreferencesKey("subtitle_edge_style")
     private val subtitleOutlineColorKey = intPreferencesKey("subtitle_outline_color")
     private val subtitleOutlineWidthKey = intPreferencesKey("subtitle_outline_width")
+    private val subtitleBoxCornersKey = stringPreferencesKey("subtitle_box_corners")
     private val subtitleHdrStyleEnabledKey = booleanPreferencesKey("subtitle_hdr_style_enabled")
     private val subtitleHdrTextColorKey = intPreferencesKey("subtitle_hdr_text_color")
     private val subtitleHdrBrightnessPercentKey = intPreferencesKey("subtitle_hdr_brightness_percent")
@@ -815,59 +827,65 @@ class PlayerSettingsDataStore @Inject constructor(
 
     private suspend fun migrateProfile(profileId: Int) {
         // Language normalisation only: the device-key migrations moved to the device store.
-        factory.get(profileId, FEATURE).edit { prefs ->
-                val preferredAudioLanguage = prefs[preferredAudioLanguageKey]
-                if (preferredAudioLanguage != null) {
-                    val normalizedPreferredAudioLanguage = normalizeSelectableLanguageCode(preferredAudioLanguage)
-                    if (normalizedPreferredAudioLanguage != preferredAudioLanguage) {
-                        prefs[preferredAudioLanguageKey] = normalizedPreferredAudioLanguage
-                    }
-                }
+        factory.get(profileId, FEATURE).edit(::normalizeStoredLanguages)
+    }
 
-                val secondaryPreferredAudioLanguage = prefs[secondaryPreferredAudioLanguageKey]
-                if (secondaryPreferredAudioLanguage != null) {
-                    val normalizedSecondaryPreferredAudioLanguage = normalizeSecondaryAudioLanguageCode(secondaryPreferredAudioLanguage)
-                    if (normalizedSecondaryPreferredAudioLanguage != secondaryPreferredAudioLanguage) {
-                        if (normalizedSecondaryPreferredAudioLanguage != null) prefs[secondaryPreferredAudioLanguageKey] = normalizedSecondaryPreferredAudioLanguage
-                        else prefs.remove(secondaryPreferredAudioLanguageKey)
-                    }
-                }
-
-            val preferredSubtitleLanguage = prefs[subtitlePreferredLanguageKey]
-            if (preferredSubtitleLanguage != null) {
-                val normalizedPreferredSubtitleLanguage =
-                    normalizeSelectableLanguageCode(preferredSubtitleLanguage)
-                if (normalizedPreferredSubtitleLanguage != preferredSubtitleLanguage) {
-                    prefs[subtitlePreferredLanguageKey] = normalizedPreferredSubtitleLanguage
-                }
+    /**
+     * An account pull can bring an old-form value ("forced" as a language) after [migrateProfile] ran, so the
+     * forced-subtitle and subtitle-language setters run this first; the old form would override what they write.
+     */
+    private fun normalizeStoredLanguages(prefs: MutablePreferences) {
+        val preferredAudioLanguage = prefs[preferredAudioLanguageKey]
+        if (preferredAudioLanguage != null) {
+            val normalizedPreferredAudioLanguage = normalizeSelectableLanguageCode(preferredAudioLanguage)
+            if (normalizedPreferredAudioLanguage != preferredAudioLanguage) {
+                prefs[preferredAudioLanguageKey] = normalizedPreferredAudioLanguage
             }
+        }
 
-            val secondarySubtitleLanguage = prefs[subtitleSecondaryLanguageKey]
-            if (secondarySubtitleLanguage != null) {
-                val normalizedSecondarySubtitleLanguage =
-                    normalizeSelectableLanguageCode(secondarySubtitleLanguage)
-                if (normalizedSecondarySubtitleLanguage != secondarySubtitleLanguage) {
-                    prefs[subtitleSecondaryLanguageKey] = normalizedSecondarySubtitleLanguage
-                }
+        val secondaryPreferredAudioLanguage = prefs[secondaryPreferredAudioLanguageKey]
+        if (secondaryPreferredAudioLanguage != null) {
+            val normalizedSecondaryPreferredAudioLanguage = normalizeSecondaryAudioLanguageCode(secondaryPreferredAudioLanguage)
+            if (normalizedSecondaryPreferredAudioLanguage != secondaryPreferredAudioLanguage) {
+                if (normalizedSecondaryPreferredAudioLanguage != null) prefs[secondaryPreferredAudioLanguageKey] = normalizedSecondaryPreferredAudioLanguage
+                else prefs.remove(secondaryPreferredAudioLanguageKey)
             }
+        }
 
+        val preferredSubtitleLanguage = prefs[subtitlePreferredLanguageKey]
+        if (preferredSubtitleLanguage != null) {
             val normalizedPreferredSubtitleLanguage =
-                preferredSubtitleLanguage?.let(::normalizeSelectableLanguageCode)
+                normalizeSelectableLanguageCode(preferredSubtitleLanguage)
+            if (normalizedPreferredSubtitleLanguage != preferredSubtitleLanguage) {
+                prefs[subtitlePreferredLanguageKey] = normalizedPreferredSubtitleLanguage
+            }
+        }
+
+        val secondarySubtitleLanguage = prefs[subtitleSecondaryLanguageKey]
+        if (secondarySubtitleLanguage != null) {
             val normalizedSecondarySubtitleLanguage =
-                secondarySubtitleLanguage?.let(::normalizeSelectableLanguageCode)
-            when {
-                normalizedPreferredSubtitleLanguage == SUBTITLE_LANGUAGE_FORCED -> {
-                    prefs[subtitleUseForcedSubtitlesKey] = true
-                    val migratedPreferred = normalizedSecondarySubtitleLanguage
-                        ?.takeUnless { it == SUBTITLE_LANGUAGE_FORCED || it == "none" }
-                        ?: "en"
-                    prefs[subtitlePreferredLanguageKey] = migratedPreferred
-                    prefs.remove(subtitleSecondaryLanguageKey)
-                }
-                normalizedSecondarySubtitleLanguage == SUBTITLE_LANGUAGE_FORCED -> {
-                    prefs[subtitleUseForcedSubtitlesKey] = true
-                    prefs.remove(subtitleSecondaryLanguageKey)
-                }
+                normalizeSelectableLanguageCode(secondarySubtitleLanguage)
+            if (normalizedSecondarySubtitleLanguage != secondarySubtitleLanguage) {
+                prefs[subtitleSecondaryLanguageKey] = normalizedSecondarySubtitleLanguage
+            }
+        }
+
+        val normalizedPreferredSubtitleLanguage =
+            preferredSubtitleLanguage?.let(::normalizeSelectableLanguageCode)
+        val normalizedSecondarySubtitleLanguage =
+            secondarySubtitleLanguage?.let(::normalizeSelectableLanguageCode)
+        when {
+            normalizedPreferredSubtitleLanguage == SUBTITLE_LANGUAGE_FORCED -> {
+                prefs[subtitleUseForcedSubtitlesKey] = true
+                val migratedPreferred = normalizedSecondarySubtitleLanguage
+                    ?.takeUnless { it == SUBTITLE_LANGUAGE_FORCED || it == "none" }
+                    ?: "en"
+                prefs[subtitlePreferredLanguageKey] = migratedPreferred
+                prefs.remove(subtitleSecondaryLanguageKey)
+            }
+            normalizedSecondarySubtitleLanguage == SUBTITLE_LANGUAGE_FORCED -> {
+                prefs[subtitleUseForcedSubtitlesKey] = true
+                prefs.remove(subtitleSecondaryLanguageKey)
             }
         }
     }
@@ -876,7 +894,8 @@ class PlayerSettingsDataStore @Inject constructor(
      * Flow of current player settings
      */
     val playerSettings: Flow<PlayerSettings> = profileManager.activeProfileId.flatMapLatest { pid ->
-        factory.get(pid, FEATURE).data.onStart { migrateProfile(pid) }
+        // Reads normalise languages themselves: a migration edit here would cost every reader a store write pass.
+        factory.get(pid, FEATURE).data
     }.combine(device.data, ::mergeDevicePlayerPreferences).map { prefs ->
             PlayerSettings(
                 internalPlayerEngine = prefs[internalPlayerEngineKey]?.let {
@@ -935,6 +954,11 @@ class PlayerSettingsDataStore @Inject constructor(
                     ?.takeIf { it in PlayerSettings.RESUME_REWIND_VALUES }
                     ?: PlayerSettings.DEFAULT_RESUME_REWIND_SECONDS,
                 osdClockEnabled = prefs[osdClockEnabledKey] ?: true,
+                osdControlsLayout = prefs[osdControlsLayoutKey]
+                    ?.let { runCatching { OsdControlsLayout.valueOf(it) }.getOrNull() }
+                    ?: OsdControlsLayout.CENTRED,
+                osdTitleLogo = prefs[osdTitleLogoKey] ?: true,
+                confirmExitPlayer = prefs[confirmExitPlayerKey] ?: true,
                 skipIntroEnabled = prefs[skipIntroEnabledKey] ?: true,
                 parentalGuideEnabled = prefs[parentalGuideEnabledKey] ?: true,
                 autoSkipSegmentTypes = prefs[autoSkipSegmentTypesKey]
@@ -1005,6 +1029,7 @@ class PlayerSettingsDataStore @Inject constructor(
                 externalPlayerSendSkipSegments = prefs[externalPlayerSendSkipSegmentsKey] ?: false,
                 addonSubtitlesEnabled = prefs[addonSubtitlesEnabledKey] ?: false,
                 subtitleAutoSyncEnabled = prefs[subtitleAutoSyncEnabledKey] ?: true,
+                subtitlesAfterRewind = prefs[subtitlesAfterRewindKey] ?: true,
                 useParallelConnections = prefs[useParallelConnectionsKey] ?: PlayerSettings.DEFAULT_USE_PARALLEL_CONNECTIONS,
                 bufferEngineEnabled = prefs[bufferEngineEnabledKey] ?: false,
                 parallelNetworkEnabled = prefs[parallelNetworkEnabledKey] ?: false,
@@ -1038,7 +1063,11 @@ class PlayerSettingsDataStore @Inject constructor(
                     ),
                     secondaryPreferredLanguage = prefs[subtitleSecondaryLanguageKey]
                         ?.let(::normalizeSelectableLanguageCode)
-                        ?.takeUnless { it == SUBTITLE_LANGUAGE_FORCED },
+                        // An old-form "forced" preferred language took the secondary's place (normalizeStoredLanguages).
+                        ?.takeUnless {
+                            it == SUBTITLE_LANGUAGE_FORCED ||
+                                prefs[subtitlePreferredLanguageKey]?.let(::normalizeSelectableLanguageCode) == SUBTITLE_LANGUAGE_FORCED
+                        },
                     useForcedSubtitles = (prefs[subtitleUseForcedSubtitlesKey] ?: false) ||
                         prefs[subtitlePreferredLanguageKey]?.let(::normalizeSelectableLanguageCode) == SUBTITLE_LANGUAGE_FORCED ||
                         prefs[subtitleSecondaryLanguageKey]?.let(::normalizeSelectableLanguageCode) == SUBTITLE_LANGUAGE_FORCED,
@@ -1051,6 +1080,9 @@ class PlayerSettingsDataStore @Inject constructor(
                     fontName = prefs.subtitleFontId()?.let { prefs[subtitleFontNameKey] },
                     textColor = prefs[subtitleTextColorKey] ?: Color.White.toArgb(),
                     backgroundColor = prefs[subtitleBackgroundColorKey] ?: Color.Transparent.toArgb(),
+                    // No key (before Spec 213) or an unknown name reads as Sharp.
+                    boxCorners = SubtitleBoxCorners.entries.firstOrNull { it.name == prefs[subtitleBoxCornersKey] }
+                        ?: SubtitleBoxCorners.SHARP,
                     edgeStyle = resolveSubtitleEdgeStyle(prefs[subtitleEdgeStyleKey], prefs[subtitleOutlineEnabledKey]),
                     outlineColor = prefs[subtitleOutlineColorKey] ?: Color.Black.toArgb(),
                     outlineWidth = prefs[subtitleOutlineWidthKey] ?: 2,
@@ -1290,6 +1322,24 @@ class PlayerSettingsDataStore @Inject constructor(
         }
     }
 
+    suspend fun setOsdControlsLayout(layout: OsdControlsLayout) {
+        store().edit { prefs ->
+            prefs[osdControlsLayoutKey] = layout.name
+        }
+    }
+
+    suspend fun setOsdTitleLogo(enabled: Boolean) {
+        store().edit { prefs ->
+            prefs[osdTitleLogoKey] = enabled
+        }
+    }
+
+    suspend fun setConfirmExitPlayer(enabled: Boolean) {
+        store().edit { prefs ->
+            prefs[confirmExitPlayerKey] = enabled
+        }
+    }
+
     suspend fun setSkipIntroEnabled(enabled: Boolean) {
         store().edit { prefs ->
             prefs[skipIntroEnabledKey] = enabled
@@ -1480,6 +1530,12 @@ class PlayerSettingsDataStore @Inject constructor(
         }
     }
 
+    suspend fun setSubtitlesAfterRewind(enabled: Boolean) {
+        store().edit { prefs ->
+            prefs[subtitlesAfterRewindKey] = enabled
+        }
+    }
+
     private fun parseMpvHardwareDecodeMode(value: String?): MpvHardwareDecodeMode {
         return when (value) { "HARDWARE_COPY" -> MpvHardwareDecodeMode.HARDWARE_COPY; "HARDWARE_DIRECT" -> MpvHardwareDecodeMode.HARDWARE_DIRECT; "DISABLED" -> MpvHardwareDecodeMode.DISABLED; "LEGACY_DIRECT_COPY" -> MpvHardwareDecodeMode.LEGACY_DIRECT_COPY; else -> MpvHardwareDecodeMode.AUTO_SAFE }
     }
@@ -1538,9 +1594,15 @@ class PlayerSettingsDataStore @Inject constructor(
     suspend fun setInjectHdr10MetadataOnStrip(enabled: Boolean) { device.edit { it[injectHdr10MetadataOnStripKey] = enabled } }
 
     // Subtitle styles
-    suspend fun setSubtitlePreferredLanguage(language: String) { store().edit { it[subtitlePreferredLanguageKey] = normalizeSelectableLanguageCode(language.ifBlank { "en" }) } }
+    suspend fun setSubtitlePreferredLanguage(language: String) {
+        store().edit { prefs ->
+            normalizeStoredLanguages(prefs)
+            prefs[subtitlePreferredLanguageKey] = normalizeSelectableLanguageCode(language.ifBlank { "en" })
+        }
+    }
     suspend fun setSubtitleSecondaryLanguage(language: String?) {
         store().edit { prefs ->
+            normalizeStoredLanguages(prefs)
             val normalizedLanguage = language?.takeIf { it.isNotBlank() }?.let(::normalizeSelectableLanguageCode)
             if (normalizedLanguage != null) prefs[subtitleSecondaryLanguageKey] = normalizedLanguage
             else prefs.remove(subtitleSecondaryLanguageKey)
@@ -1566,11 +1628,26 @@ class PlayerSettingsDataStore @Inject constructor(
     }
     suspend fun setSubtitleTextColor(color: Int) { store().edit { it[subtitleTextColorKey] = color } }
     suspend fun setSubtitleBackgroundColor(color: Int) { store().edit { it[subtitleBackgroundColorKey] = color } }
+    suspend fun setSubtitleBoxCorners(corners: SubtitleBoxCorners) { store().edit { it[subtitleBoxCornersKey] = corners.name } }
     suspend fun setSubtitleEdgeStyle(style: SubtitleEdgeStyle) {
+        store().edit { prefs -> prefs.putSubtitleEdgeStyle(style) }
+    }
+
+    private fun MutablePreferences.putSubtitleEdgeStyle(style: SubtitleEdgeStyle) {
+        this[subtitleEdgeStyleKey] = style.name
+        // Older builds reading a synced profile blob only know the toggle.
+        this[subtitleOutlineEnabledKey] = style == SubtitleEdgeStyle.OUTLINE
+    }
+
+    /** Spec 172 S2: the preset's six fields in one edit, so the style never shows half a preset. */
+    suspend fun setSubtitlePreset(preset: SubtitleStylePreset) {
         store().edit { prefs ->
-            prefs[subtitleEdgeStyleKey] = style.name
-            // Older builds reading a synced profile blob only know the toggle.
-            prefs[subtitleOutlineEnabledKey] = style == SubtitleEdgeStyle.OUTLINE
+            prefs[subtitleSizeKey] = preset.size
+            prefs[subtitleBoldKey] = preset.bold
+            prefs[subtitleTextColorKey] = preset.textColor
+            prefs[subtitleBackgroundColorKey] = preset.backgroundColor
+            prefs.putSubtitleEdgeStyle(preset.edgeStyle)
+            prefs[subtitleOutlineColorKey] = preset.outlineColor
         }
     }
     suspend fun setSubtitleOutlineColor(color: Int) { store().edit { it[subtitleOutlineColorKey] = color } }
@@ -1586,6 +1663,7 @@ class PlayerSettingsDataStore @Inject constructor(
 
     suspend fun setUseForcedSubtitles(enabled: Boolean) {
         store().edit { prefs ->
+            normalizeStoredLanguages(prefs)
             prefs[subtitleUseForcedSubtitlesKey] = enabled
         }
     }
@@ -1837,6 +1915,8 @@ class PlayerSettingsDataStore @Inject constructor(
     suspend fun setNuvioPerformanceModeEnabled(enabled: Boolean) {
         val actualEnabled = enabled && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O
         device.edit { prefs ->
+            // A key written here also belongs in DeviceAssessmentEngine.holdingPresetFields, or applying an
+            // assessment that flips this mode overwrites it (Spec 204 L17-04).
             prefs[nuvioPerformanceModeEnabledKey] = actualEnabled
             if (actualEnabled) {
                 val safeLimitMb = NuvioExoPlayerPerformanceHelper.getSafeNativeMemoryLimitMb(context)

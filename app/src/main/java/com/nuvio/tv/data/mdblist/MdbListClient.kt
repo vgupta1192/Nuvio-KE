@@ -78,7 +78,8 @@ class MdbListClient(
                 dailyLimit = daily,
                 retryAfterSeconds = retryAfter,
                 rateLimitLimit = raw.headers.intHeader("x-ratelimit-limit"),
-                rateLimitResetEpochSeconds = raw.headers.longHeader("x-ratelimit-reset")
+                rateLimitResetEpochSeconds = raw.headers.longHeader("x-ratelimit-reset"),
+                reason = mdbListReason(raw.body, apiKey)
             )
             attempt++
             sleep(retryDelay)

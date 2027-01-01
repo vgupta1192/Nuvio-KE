@@ -1,6 +1,9 @@
 package com.nuvio.tv.data.mapper
 
+import com.nuvio.tv.core.di.NetworkModule
 import com.nuvio.tv.data.remote.dto.SubtitleItemDto
+import com.nuvio.tv.data.remote.dto.SubtitleResponseDto
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -24,6 +27,36 @@ class AddonSubtitlesMapperTest {
 
         assertEquals(listOf("a"), mapped.map { it.id })
         assertEquals("OpenSubtitles", mapped.single().addonName)
+    }
+
+    // Spec 162 S10 (A8 N3-16): the Stremio subtitle label is kept as one-line display text.
+    @Test
+    fun `label is kept one line and blank labels drop`() {
+        val mapped = listOf(
+            SubtitleItemDto(id = "a", url = "https://subs.example/a.srt", lang = "eng", label = JsonPrimitive("  SDH\n· Netflix ")),
+            SubtitleItemDto(id = "b", url = "https://subs.example/b.srt", lang = "eng", label = JsonPrimitive("   ")),
+            SubtitleItemDto(id = "c", url = "https://subs.example/c.srt", lang = "eng")
+        ).toAddonSubtitles(addonName = "Addon", addonLogo = null)
+
+        assertEquals(listOf("SDH · Netflix", null, null), mapped.map { it.label })
+    }
+
+    @Test
+    fun `a non-string label is dropped alone and never fails the response`() {
+        val body = NetworkModule.provideWireJson().decodeFromString(
+            SubtitleResponseDto.serializer(),
+            """{"subtitles":[
+              {"id":"a","url":"https://subs.example/a.srt","lang":"eng","label":5},
+              {"id":"b","url":"https://subs.example/b.srt","lang":"eng","label":{"x":1}},
+              {"id":"c","url":"https://subs.example/c.srt","lang":"eng","label":["x"]},
+              {"id":"d","url":"https://subs.example/d.srt","lang":"eng","label":"Forced"}
+            ]}"""
+        )
+
+        val mapped = body.subtitles.toAddonSubtitles(addonName = "Addon", addonLogo = null)
+
+        assertEquals(listOf("a", "b", "c", "d"), mapped.map { it.id })
+        assertEquals(listOf(null, null, null, "Forced"), mapped.map { it.label })
     }
 
     @Test

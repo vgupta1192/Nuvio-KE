@@ -1,6 +1,7 @@
 package com.nuvio.tv.livetv.data
 
 import com.nuvio.tv.livetv.model.Channel
+import com.nuvio.tv.livetv.parse.EpgSnapshot
 import kotlin.math.roundToLong
 
 /**
@@ -25,6 +26,36 @@ object GuideShift {
 
     /** [ch]'s shift: its own `tvg-shift` (an explicit 0 included), else [headerShiftMs], its playlist's. */
     fun of(ch: Channel, headerShiftMs: Long): Long = parseMs(ch.attrs?.get(ATTR)) ?: headerShiftMs
+
+    /** How much later a "+1" channel airs its main channel's guide (Spec 161 L3). */
+    const val PLUS_ONE_MS = 3_600_000L
+
+    /**
+     * The shift [ch]'s guide channel [epgChannelId] in [guide] is read with: [Channel.guideShiftMs], plus
+     * [PLUS_ONE_MS] when [ch] takes the "+1" hour ([takesPlusOneHour]) and that guide channel is not "+1" (its main
+     * channel's guide, matched or chosen; Spec 161 L3). A guide channel not in [guide] reads as not "+1".
+     */
+    fun forGuide(ch: Channel, guide: EpgSnapshot, epgChannelId: String): Long {
+        if (!takesPlusOneHour(ch)) return ch.guideShiftMs
+        val epg = guide.channels[epgChannelId]
+        val ownGuide = epg != null && ChannelIdentity.isPlusOneGuide(epg.displayNames, epg.id)
+        return if (ownGuide) ch.guideShiftMs else ch.guideShiftMs + PLUS_ONE_MS
+    }
+
+    /**
+     * The most [ch]'s guide can be shifted by, for a guide parse's look-back (Spec 92 W2): [of], plus [PLUS_ONE_MS]
+     * when [ch] takes the "+1" hour ([takesPlusOneHour]): it may read its main channel's guide.
+     */
+    fun lookBackOf(ch: Channel, headerShiftMs: Long): Long =
+        of(ch, headerShiftMs) + if (takesPlusOneHour(ch)) PLUS_ONE_MS else 0L
+
+    /**
+     * A "+1" channel ([ChannelIdentity.isPlusOne]) without a non-zero `tvg-shift` of its own: a playlist that shifts
+     * the channel itself (`tvg-shift="1"` on "Dave +1") already gave it the hour. A header shift (playlist-wide, a
+     * time zone) and an explicit 0 (boilerplate in some playlists) do not count.
+     */
+    private fun takesPlusOneHour(ch: Channel): Boolean =
+        ChannelIdentity.isPlusOne(ch) && (parseMs(ch.attrs?.get(ATTR)) ?: 0L) == 0L
 
     /** The header shift of each source whose `#EXTM3U` attributes carry a non-zero one ([attrs] by source id). */
     fun headerShifts(attrs: Map<String, Map<String, String>?>): Map<String, Long> =

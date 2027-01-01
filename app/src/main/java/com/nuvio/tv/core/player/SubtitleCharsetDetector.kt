@@ -33,6 +33,8 @@ object SubtitleCharsetDetector {
     private val CHARSET_EUC_KR: Charset = safeCharset("EUC-KR")
 
     private const val MAX_SAMPLE_BYTES = 4096
+    private const val MIN_UTF8_SEQUENCES = 10
+    private const val UTF8_SEQUENCES_PER_DAMAGED_BYTE = 50
     private val MARKUP_TAG = Regex("<[^>]*>|\\{[^}]*\\}")
     private val WHITESPACE = Regex("\\s+")
 
@@ -62,7 +64,7 @@ object SubtitleCharsetDetector {
             return String(bytes, offset + 2, length - 2, StandardCharsets.UTF_16BE)
         }
 
-        if (isFastValidUtf8(bytes, offset, length)) {
+        if (isFastValidUtf8(bytes, offset, length) || isDamagedUtf8(bytes, offset, length)) {
             val utf8 = String(bytes, offset, length, StandardCharsets.UTF_8)
             return repairDoubleEncodedUtf8IfNeeded(utf8, languageHint)
         }
@@ -230,7 +232,10 @@ object SubtitleCharsetDetector {
      */
     private fun charsetForLanguage(lang: String): Charset? = when {
         lang == "heb" || lang == "he" || lang == "iw" || lang.startsWith("hebrew") -> CHARSET_WIN1255
-        lang == "ara" || lang == "ar" || lang.startsWith("arabic") -> CHARSET_WIN1256
+        // Persian and Urdu legacy files are cp1256 too (پ چ ژ گ ک at 0x81..0x98, Urdu ٹ ڈ ڑ ں ے ہ ھ; Spec 136 item 6).
+        lang == "ara" || lang == "ar" || lang.startsWith("arabic") ||
+            lang == "fas" || lang == "per" || lang == "fa" || lang.startsWith("persian") ||
+            lang == "urd" || lang == "ur" || lang.startsWith("urdu") -> CHARSET_WIN1256
         lang == "ell" || lang == "el" || lang == "gre" || lang.startsWith("greek") -> CHARSET_WIN1253
         lang == "tur" || lang == "tr" || lang.startsWith("turkish") -> CHARSET_WIN1254
         lang == "rus" || lang == "ru" || lang == "ukr" || lang == "uk" || lang == "bel" || lang == "be" ||
@@ -279,13 +284,65 @@ object SubtitleCharsetDetector {
         return true
     }
 
-    private fun detectUniversalCharset(bytes: ByteArray, offset: Int, length: Int): Charset {
+    /**
+     * UTF-8 with a few damaged bytes: a file cut inside a character, or one Latin-1 line added to it. Decoding it
+     * as a legacy charset would garble every other line; as UTF-8 only the damage reads as U+FFFD. Legacy text
+     * stays far below the bar: GBK, Big5, Shift_JIS and Thai samples had 2 or more bad bytes per valid sequence.
+     */
+    private fun isDamagedUtf8(bytes: ByteArray, offset: Int, length: Int): Boolean {
+        var valid = 0
+        var damaged = 0
+        var i = offset
+        val end = offset + length
+        while (i < end) {
+            val lead = bytes[i].toInt() and 0xFF
+            val trailing = when (lead) {
+                in 0xC2..0xDF -> 1
+                in 0xE0..0xEF -> 2
+                in 0xF0..0xF4 -> 3
+                else -> 0
+            }
+            when {
+                lead <= 0x7F -> i++
+                trailing > 0 && i + trailing < end && (1..trailing).all { (bytes[i + it].toInt() and 0xC0) == 0x80 } -> {
+                    valid++
+                    i += trailing + 1
+                }
+                else -> {
+                    damaged++
+                    i++
+                }
+            }
+        }
+        return valid >= MIN_UTF8_SEQUENCES && valid >= damaged * UTF8_SEQUENCES_PER_DAMAGED_BYTE
+    }
+
+    /** Where hint-less detection settled; Spec 136's corpus matrix records it per row, to say where a failing row died. */
+    internal enum class DetectStage { NO_HIGH_BYTES, CJK, THAI_EARLY, LATIN_GATE, NON_LATIN }
+
+    /** A hint-less decision; [scores] holds each non-Latin model's [SubtitleNgramScorer.highByteScore], best first. */
+    internal class HintlessDetection(
+        val charset: Charset,
+        val stage: DetectStage,
+        val scores: List<Pair<SubtitleNgramScorer.Model, Int>> = emptyList(),
+    )
+
+    /**
+     * Points per thousand the best non-Latin model must lead the runner-up by (Spec 136 D10): 1 rejects ties only.
+     * Margins 1-9 scored the same on both corpus halves; the narrowest right answers are real Persian subtitles.
+     */
+    internal const val NON_LATIN_MARGIN = 1
+
+    private fun detectUniversalCharset(bytes: ByteArray, offset: Int, length: Int): Charset =
+        detectHintless(bytes, offset, length).charset
+
+    internal fun detectHintless(bytes: ByteArray, offset: Int, length: Int): HintlessDetection {
         var startOffset = offset
         val totalEnd = offset + length
         while (startOffset < totalEnd && (bytes[startOffset].toInt() and 0xFF) < 0x80) {
             startOffset++
         }
-        if (startOffset >= totalEnd) return StandardCharsets.UTF_8
+        if (startOffset >= totalEnd) return HintlessDetection(StandardCharsets.UTF_8, DetectStage.NO_HIGH_BYTES)
 
         val sampleOffset = if (startOffset > offset) (startOffset - min(100, startOffset - offset)) else offset
         val sampleLength = min(totalEnd - sampleOffset, MAX_SAMPLE_BYTES)
@@ -313,7 +370,7 @@ object SubtitleCharsetDetector {
         }
         if (consecutiveNonAscii >= 3) nonAsciiInLongRuns += consecutiveNonAscii
 
-        if (nonAscii == 0) return StandardCharsets.UTF_8
+        if (nonAscii == 0) return HintlessDetection(StandardCharsets.UTF_8, DetectStage.NO_HIGH_BYTES)
 
         // Japanese Shift_JIS check (Hiragana in 0x82 0x9F..0xF1)
         var hiraganaCount = 0
@@ -328,7 +385,7 @@ object SubtitleCharsetDetector {
             sjisIdx++
         }
         if (hiraganaCount >= 2 && isCjkClean(bytes, sampleOffset, sampleLength, CHARSET_SHIFT_JIS)) {
-            return CHARSET_SHIFT_JIS
+            return HintlessDetection(CHARSET_SHIFT_JIS, DetectStage.CJK)
         }
 
         // Korean EUC-KR syllables check (Hangul block match)
@@ -336,14 +393,14 @@ object SubtitleCharsetDetector {
         val gbHanziScore = countBlockMatches(bytes, sampleOffset, sampleLength, CHARSET_GB18030, Character.UnicodeBlock.CJK_UNIFIED_IDEOGRAPHS)
 
         if (hangulScore >= 4 && hangulScore >= gbHanziScore && maxConsecutiveNonAscii >= 4) {
-            return CHARSET_EUC_KR
+            return HintlessDetection(CHARSET_EUC_KR, DetectStage.CJK)
         }
 
         // Thai single-byte consonants check (0xA1..0xBF), gated so GBK/Big5 stay Chinese
         if (thaiConsonants * 4 >= nonAscii && thaiConsonants >= 4 &&
             isThaiNotChinese(bytes, sampleOffset, end, nonAscii)
         ) {
-            return CHARSET_WIN874
+            return HintlessDetection(CHARSET_WIN874, DetectStage.THAI_EARLY)
         }
 
         if (gbHanziScore >= 4 && maxConsecutiveNonAscii >= 6) {
@@ -359,73 +416,82 @@ object SubtitleCharsetDetector {
                 i++
             }
             if (big5TrailCount >= 2 && isCjkClean(bytes, sampleOffset, sampleLength, CHARSET_BIG5)) {
-                return CHARSET_BIG5
+                return HintlessDetection(CHARSET_BIG5, DetectStage.CJK)
             }
-            return CHARSET_GB18030
+            return HintlessDetection(CHARSET_GB18030, DetectStage.CJK)
         }
 
         // Latin script: accented letters sit alone or in pairs between ASCII letters ("ções", "příliš"), while
         // Cyrillic, Greek, Hebrew and Arabic words are long high-byte runs. Measured (Spec 134 D5): Latin
         // paragraphs 0-22% of high bytes in runs of 3+, non-Latin 87-91%. Markup letters cannot move this.
         if (nonAsciiInLongRuns * 2 < nonAscii) {
-            return latinCharset(bytes, sampleOffset, end, nonAscii)
+            return HintlessDetection(latinCharset(bytes, sampleOffset, end, nonAscii), DetectStage.LATIN_GATE)
         }
 
-        // Statistical evaluation for non-Latin single-byte alphabets (Hebrew, Arabic, Thai, Cyrillic, Greek)
-        var hebrewLetters = 0
-        var hebrewNeutral = 0
-        var notCp1255 = 0
-        var arabicAlCount = 0
-        var russianVowels = 0
-        var koi8Vowels = 0
-        var cyrillicAo = 0
-        var greekAo = 0
-
-        for (i in sampleOffset until end) {
-            val b = bytes[i].toInt() and 0xFF
-            if (b in 0xE0..0xFA) hebrewLetters++
-            if (b in 0x80..0xBF || b == 0xFD || b == 0xFE) hebrewNeutral++
-            if (b in 0xD9..0xDF || b == 0xFB || b == 0xFC || b == 0xFF) notCp1255++
-            if (b == 0xEE || b == 0xE0 || b == 0xE5 || b == 0xE8 || b == 0xFF || b == 0xFB || b == 0xF3 || b == 0xFD || b == 0xFE) russianVowels++
-            if (b == 0xCF || b == 0xC1 || b == 0xC5 || b == 0xC9 || b == 0xD5 || b == 0xDF) koi8Vowels++
-            if (b == 0xE0 || b == 0xEE) cyrillicAo++
-            if (b == 0xE1 || b == 0xEF) greekAo++
-            if (i < end - 1 && b == 0xC7 && (bytes[i + 1].toInt() and 0xFF) == 0xE1) arabicAlCount++
-        }
-
-        // Hebrew: letters (0xE0..0xFA) are 90%+ of high bytes once punctuation, symbols and LRM/RLM
-        // (0x80..0xBF, 0xFD, 0xFE) are set aside, and no byte cp1255 leaves undefined appears; Greek tonos
-        // (0xDC..0xDF, 0xFC) and Russian ы ь я Щ..Я (0xFB, 0xFC, 0xFF, 0xD9..0xDF) use those (Spec 134 D5).
-        if (hebrewLetters >= 4 && notCp1255 == 0 && hebrewLetters * 10 >= (nonAscii - hebrewNeutral) * 9) {
-            return CHARSET_WIN1255
-        }
-
-        // Thai check (0xA1..0xBF consonants)
+        // Thai cp874 that the early check's Chinese gate held back
         if (thaiConsonants * 4 >= nonAscii && thaiConsonants >= 4) {
-            return CHARSET_WIN874
+            return HintlessDetection(CHARSET_WIN874, DetectStage.NON_LATIN)
         }
 
-        // Arabic check
-        if (arabicAlCount > 0) {
-            return CHARSET_WIN1256
+        // Cyrillic, Greek, Hebrew, Arabic: ICU's trigram models over the high-byte trigrams (Spec 136). A model
+        // whose charset leaves a sample byte undefined is out first: ICU's Hebrew map reads cp1256 Arabic letters
+        // as spaces and outscored Arabic on real subtitles, but ع ف ق (0xD9..0xDF) and ы ь я (0xFB, 0xFC, 0xFF)
+        // are undefined in cp1255 (D9). The best model must then beat the runner-up by NON_LATIN_MARGIN; a tie
+        // or no hit falls back to the Latin rules, as nothing matching did before.
+        val present = BooleanArray(256)
+        for (i in sampleOffset until end) present[bytes[i].toInt() and 0xFF] = true
+        val scores = nonLatinModels(bytes, sampleOffset, end, present)
+            .filter { model -> (0x80..0xFF).none { present[it] && isUndefined(model, it) } }
+            .map { it to SubtitleNgramScorer.highByteScore(it, bytes, sampleOffset, end) }
+            .sortedByDescending { it.second }
+        val (best, bestScore) = scores.firstOrNull() ?: (null to 0)
+        val runnerUp = scores.getOrNull(1)?.second ?: 0
+        val charset = if (best != null && bestScore > 0 && bestScore - runnerUp >= NON_LATIN_MARGIN) {
+            safeCharset(best.charsetName)
+        } else {
+            latinCharset(bytes, sampleOffset, end, nonAscii)
         }
-
-        // Cyrillic check
-        if (koi8Vowels > russianVowels && koi8Vowels >= 3) {
-            return CHARSET_KOI8_R
-        }
-        // cp1251 vs cp1253 by each script's commonest letters, which sit on different bytes: Cyrillic а о
-        // (0xE0, 0xEE; Greek ΰ ξ, rare) vs Greek α ο (0xE1, 0xEF; Cyrillic б п, far rarer than а о). Upstream's
-        // widened vowel sets shared й х щ ъ ы ь with Greek, so short Russian lines read as Greek (Spec 134 D5).
-        if (cyrillicAo >= 2 && cyrillicAo > greekAo) {
-            return CHARSET_WIN1251
-        }
-        if (greekAo >= 2 && greekAo > cyrillicAo) {
-            return CHARSET_WIN1253
-        }
-
-        return latinCharset(bytes, sampleOffset, end, nonAscii)
+        return HintlessDetection(charset, DetectStage.NON_LATIN, scores)
     }
+
+    /**
+     * The models scored for a non-Latin sample ([present]: which byte values it holds). Greek is one of two
+     * (Spec 136 item 4, by where Ά sits): ISO-8859-7 when 0xB6 is used as Ά (followed by a lowercase Greek letter;
+     * cp1253 ¶ is a music marker before a space), 0xA2 is not (ISO-8859-7 ’, cp1253 Ά) and no byte in 0x80..0x9F
+     * appears (cp1253's … ’ “ ” –, ICU's own windows-1253 tell); else windows-1253.
+     */
+    private fun nonLatinModels(bytes: ByteArray, start: Int, end: Int, present: BooleanArray): List<SubtitleNgramScorer.Model> {
+        fun usedAsLetter(b: Int) = (start until end - 1).any {
+            (bytes[it].toInt() and 0xFF) == b && (bytes[it + 1].toInt() and 0xFF) in 0xDC..0xFE
+        }
+        val iso88597 = (0x80..0x9F).none { present[it] } && usedAsLetter(0xB6) && !usedAsLetter(0xA2)
+        val greek = if (iso88597) SubtitleNgramScorer.Model.ISO_8859_7 else SubtitleNgramScorer.Model.WINDOWS_1253
+        return listOf(
+            SubtitleNgramScorer.Model.WINDOWS_1251,
+            SubtitleNgramScorer.Model.KOI8_R,
+            greek,
+            SubtitleNgramScorer.Model.WINDOWS_1255,
+            SubtitleNgramScorer.Model.WINDOWS_1256,
+        )
+    }
+
+    /**
+     * High bytes [model]'s charset leaves undefined: the #UNDEFINED rows of unicode.org's MICSFT/WINDOWS CP1251,
+     * CP1253, CP1255, CP1256 tables and ISO8859/8859-7.TXT (KOI8-R defines all 128). Explicit, not a strict decode
+     * (Spec 136 D9): Android's ICU4C converters decode the windows-125x gaps as C1 controls (and cp1253 0xAA as ª),
+     * which would let Macedonian ѓ љ њ ќ џ (0x83..0x9F) pass as cp1255 on the device but not in JVM tests.
+     */
+    internal fun isUndefined(model: SubtitleNgramScorer.Model, b: Int): Boolean = when (model) {
+        SubtitleNgramScorer.Model.WINDOWS_1251 -> b == 0x98
+        SubtitleNgramScorer.Model.KOI8_R, SubtitleNgramScorer.Model.WINDOWS_1256 -> false
+        SubtitleNgramScorer.Model.WINDOWS_1253 -> b in WINDOWS_125X_GAPS || b == 0x88 || b == 0x98 || b == 0xAA || b == 0xD2 || b == 0xFF
+        SubtitleNgramScorer.Model.ISO_8859_7 -> b == 0xAE || b == 0xD2 || b == 0xFF
+        SubtitleNgramScorer.Model.WINDOWS_1255 ->
+            b in WINDOWS_125X_GAPS || b == 0xCA || b in 0xD9..0xDF || b == 0xFB || b == 0xFC || b == 0xFF
+    }
+
+    /** C1 bytes undefined in both windows-1253 and windows-1255. */
+    private val WINDOWS_125X_GAPS = setOf(0x81, 0x8A, 0x8C, 0x8D, 0x8E, 0x8F, 0x90, 0x9A, 0x9C, 0x9D, 0x9E, 0x9F)
 
     /**
      * Latin-script single-byte charset from bytes that only the target languages use (Spec 134 D5,

@@ -2,6 +2,11 @@ package com.nuvio.tv.core.backup
 
 import android.content.Context
 import com.nuvio.tv.BuildConfig
+import com.nuvio.tv.core.builtinsources.UsenetBackupSeal
+import com.nuvio.tv.core.server.AndroidPhotoCodec
+import com.nuvio.tv.core.server.PhotoBounds
+import com.nuvio.tv.data.local.MyPhotoGroup
+import com.nuvio.tv.data.local.MyPhotoKind
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -72,7 +77,8 @@ sealed interface RestoreStageResult {
 /**
  * Spec 101 S3, R4-R6, R9: turns a confirmed restore into staged files that the startup applier
  * (RestoreApplier, before any store opens) writes after a restart. Order: read and check the backup and
- * open its secrets (a wrong PIN changes nothing); stage the chosen parts; make the pre-restore copy;
+ * open its secrets (a wrong PIN changes nothing); stage the chosen parts (Usenet logins sealed with this TV's
+ * key, [DeviceSealedStore]); make the pre-restore copy;
  * then write the marker. The backup's body is dropped before the copy is exported, so the two never hold
  * their memory budget at once. Anything failing before the marker leaves no staging behind.
  */
@@ -86,10 +92,13 @@ class RestoreStager internal constructor(
     private val clock: Clock,
     private val io: CoroutineDispatcher,
     private val enabled: Boolean,
+    /** Seals restored Usenet logins with this TV's key at staging (Spec 163 B1b): the applier copies ciphertext only. */
+    private val deviceSealed: DeviceSealedStore,
+    private val photoBounds: (ByteArray) -> PhotoBounds? = AndroidPhotoCodec::bounds,
     private val usableSpace: () -> Long = { filesDir.usableSpace },
 ) {
     @Inject
-    constructor(@ApplicationContext context: Context, copies: PreRestoreCopies) : this(
+    constructor(@ApplicationContext context: Context, copies: PreRestoreCopies, usenetSeal: UsenetBackupSeal) : this(
         context.filesDir,
         // Named: the catalog guard reads a capitalised name after `filesDir,` as a store constant.
         sharedPrefs = ContextSharedPrefsFiles(context),
@@ -99,6 +108,7 @@ class RestoreStager internal constructor(
         Clock.System,
         Dispatchers.IO,
         BackupFeatures.RESTORE_ENABLED,
+        deviceSealed = usenetSeal,
     )
 
     private val dirs = RestoreDirs(filesDir)
@@ -133,6 +143,9 @@ class RestoreStager internal constructor(
                     }
                 }
                 RestoreStageResult.Staged(copy)
+            } catch (e: BackupCheckException) {
+                // Opened secrets whose device-sealed values this build never writes (DeviceSealedStore.seal).
+                RestoreStageResult.Refused(BackupReadResult.Invalid(BackupReadResult.Reason.DAMAGED, e.detail))
             } catch (e: Exception) {
                 // I/O, or a content provider refusing the source; anything else is a bug and propagates.
                 if (e !is IOException && e !is SecurityException) throw e
@@ -178,6 +191,8 @@ class RestoreStager internal constructor(
         val toStage = (read.body.entries + secrets).filter { isChosen(it, ticked, request.device, signedOut) }
         // The staged files, then the apply's temp file and the copy beside them: SectionCost is at least
         // each entry's size on disk.
+        // Every device-sealed entry checked before the first is sealed: a refused restore makes no key.
+        toStage.forEach { if (it is BackupEntry.Prefs && it.store == deviceSealed.storeId) deviceSealed.check(it.values) }
         if (usableSpace() < 2 * toStage.sumOf { SectionCost.of(it) } + SPACE_MARGIN_BYTES) return Payload.NotStaged(RestoreStageResult.NoSpace)
         for (id in ticked) {
             if (!dirs.stagedProfile(id).mkdirs()) throw IOException("no staging folder")
@@ -208,11 +223,25 @@ class RestoreStager internal constructor(
         when (entry) {
             is BackupEntry.Prefs -> {
                 val file = if (store.perProfile) dirs.stagedProfileStore(entry.profile!!, store) else dirs.stagedTvStore(store)
-                PrefsFiles.write(file, backupPreferences(entry.values))
+                val prefs = if (store.id == deviceSealed.storeId) deviceSealed.seal(entry.values) else backupPreferences(entry.values)
+                PrefsFiles.write(file, prefs)
             }
             is BackupEntry.TextFile -> writeAtomically(dirs.stagedTvStore(store)) { it.write(entry.text.encodeToByteArray()) }
-            is BackupEntry.Photo -> writeAtomically(File(dirs.stagedPhotos, entry.name)) { it.write(Base64.decode(entry.data)) }
+            is BackupEntry.Photo -> {
+                val bytes = Base64.decode(entry.data)
+                val kind = checkNotNull(BackupCatalog.photoKind(entry.name))
+                // One this app did not write is left out alone: its poster gives way to the pick under it (Spec 212 H8).
+                if (kind.group == MyPhotoGroup.Poster && !isPosterPhoto(bytes, kind)) return
+                writeAtomically(File(dirs.stagedPhotos, entry.name)) { it.write(bytes) }
+            }
         }
+    }
+
+    /** Small, and exactly its [kind]'s size: every card decodes it whole. */
+    private fun isPosterPhoto(bytes: ByteArray, kind: MyPhotoKind): Boolean {
+        if (bytes.size > kind.group.maxBytes) return false
+        val bounds = photoBounds(bytes) ?: return false
+        return bounds.width == kind.width && bounds.height == kind.height
     }
 
     private companion object {

@@ -95,6 +95,39 @@ class ChannelEnricherTest {
     }
 
     @Test
+    fun `an adult group hides its channels however the provider words it`() {
+        fun hidden(group: String) = ChannelEnricher.enrich(ch(null, "Night", groups = listOf("News", group)), meta).nsfw
+        listOf(
+            "+18", "+ 18", "18+", "XXX", "US | ADULT", "Adult Channels", "Adult TV", "ADULT_TV", "VIP ADULT 24/7",
+            "18 PLUS", "18plus", "|+18| VOD", "Pour Adultes", "Adultos", "Adulti", "Adult Swim | Adults",
+            "18 +", "18 + | VOD", "18-PLUS", "18_PLUS", "XXX_TV", "VIP_XXX", "TV_EROTIC"
+        ).forEach { assertTrue(it, hidden(it)) }
+        listOf(
+            "Adult Swim", "US | ADULT SWIM", "Adult Contemporary", "Adulthood", "Sports 18", "+180", "118 Plus", "18 Plush", "Canal+18",
+            "Adult_Swim", "News 18 + Sports 18", "Middlesex_TV"
+        ).forEach { assertFalse(it, hidden(it)) }
+        // A name keeps the narrower rule: the word alone does not hide it.
+        assertFalse(ChannelEnricher.enrich(ch(null, "Adult Education TV"), meta).nsfw)
+    }
+
+    @Test
+    fun `a source's adult mark hides the channel, known to iptv-org or not, and survives the cache`() {
+        val json = com.nuvio.tv.data.local.localStoreJson
+        listOf(ch(null, "Night"), ch("DW.de@English", "DW English")).forEach { plain ->
+            assertFalse(ChannelEnricher.enrich(plain, meta).nsfw)
+            val text = json.encodeToString(Channel.serializer(), plain.copy(adult = true))
+            val cached = json.decodeFromString(Channel.serializer(), text)
+            val once = ChannelEnricher.enrich(cached, meta)
+            assertTrue(once.nsfw)
+            assertTrue(ChannelEnricher.enrich(once, null).nsfw)
+            // A cache written before the mark existed decodes, unmarked.
+            val before = json.encodeToString(Channel.serializer(), plain)
+            assertFalse(before.contains("adult"))
+            assertNull(json.decodeFromString(Channel.serializer(), before).adult)
+        }
+    }
+
+    @Test
     fun `listable enriched channels carry the Live TV picker values`() {
         val raw = listOf(
             ch("DW.de@English", "DW English"),

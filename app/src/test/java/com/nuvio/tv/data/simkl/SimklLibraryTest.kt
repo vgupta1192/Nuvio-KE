@@ -565,14 +565,15 @@ class SimklLibraryTest {
     }
 
     @Test
-    fun `the ratings delta sets ratings by Simkl id and never clears one`() {
+    fun `the ratings delta sets ratings by Simkl id, clears a removed one and leaves the rest`() {
         val rated = show(1, SimklListStatus.PLAN_TO_WATCH, rating = 6.0)
         val other = show(2, SimklListStatus.PLAN_TO_WATCH)
+        val untouched = show(3, SimklListStatus.PLAN_TO_WATCH, rating = 8.0)
         val applied = applySimklRatings(
-            listOf(rated, other),
+            listOf(rated, other, untouched),
             listOf(show(1, SimklListStatus.PLAN_TO_WATCH, rating = null), show(2, SimklListStatus.PLAN_TO_WATCH, rating = 9.0))
         )
-        assertEquals(listOf(6.0, 9.0), applied.map { it.userRating })
+        assertEquals(listOf(null, 9.0, 8.0), applied.map { it.userRating })
         assertEquals(rated.seasons, applied.first().seasons)
     }
 

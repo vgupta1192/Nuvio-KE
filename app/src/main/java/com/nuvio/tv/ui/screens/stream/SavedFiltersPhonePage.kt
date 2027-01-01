@@ -7,10 +7,10 @@ import com.nuvio.tv.core.server.DeviceIpAddress
 import com.nuvio.tv.core.server.SavedFilterRow
 import com.nuvio.tv.core.server.SavedFiltersConfigServer
 import com.nuvio.tv.core.server.SavedFiltersWebPage
-import com.nuvio.tv.core.server.withAppLocale
 import com.nuvio.tv.core.stream.SavedFilterEdit
 import com.nuvio.tv.core.stream.SavedStreamFilter
 import com.nuvio.tv.core.stream.SavedStreamFilters
+import com.nuvio.tv.core.util.withAppLocale
 import com.nuvio.tv.ui.components.sources.facetFilterLabel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.IOException

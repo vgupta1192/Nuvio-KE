@@ -63,6 +63,9 @@ internal object EmbeddedSubtitleTimelineLoader {
     private const val MATROSKA_PGS_CODEC_ID = "S_HDMV/PGS"
     private const val MATROSKA_ASS_CODEC_ID = "S_TEXT/ASS"
     private const val MATROSKA_SSA_CODEC_ID = "S_TEXT/SSA"
+    // A8 N7-10 (NM 2ed752298): the deprecated codec IDs older Matroska files use for ASS/SSA.
+    private const val MATROSKA_LEGACY_ASS_CODEC_ID = "S_ASS"
+    private const val MATROSKA_LEGACY_SSA_CODEC_ID = "S_SSA"
     private const val MIN_INDEXED_CUES = 8
     private const val MIN_INDEXED_SPAN_MS = 30_000L
     private const val MAX_CACHE_ENTRIES = 2
@@ -1312,9 +1315,11 @@ internal object EmbeddedSubtitleTimelineLoader {
         )
     }
 
-    private fun isMatroskaAssCodec(codecId: String?): Boolean =
+    internal fun isMatroskaAssCodec(codecId: String?): Boolean =
         codecId.equals(MATROSKA_ASS_CODEC_ID, ignoreCase = true) ||
-            codecId.equals(MATROSKA_SSA_CODEC_ID, ignoreCase = true)
+            codecId.equals(MATROSKA_SSA_CODEC_ID, ignoreCase = true) ||
+            codecId.equals(MATROSKA_LEGACY_ASS_CODEC_ID, ignoreCase = true) ||
+            codecId.equals(MATROSKA_LEGACY_SSA_CODEC_ID, ignoreCase = true)
 
     private fun buildFallbackTrackLabel(track: MatroskaSubtitleTrack): String {
         val language = track.languageIetf?.takeIf { it.isNotBlank() }
@@ -1402,15 +1407,36 @@ internal object EmbeddedSubtitleTimelineLoader {
 
         // The large element is read directly into one exact-size array. Avoid ByteArrayOutputStream
         // and a second copy, which matters for a multi-megabyte Cues index.
-        return fetchRange(
+        val totalSizeInt = totalSize.toInt()
+        val first = fetchRange(
             sourceUrl = sourceUrl,
             sourceHeaders = sourceHeaders,
             start = absolutePosition,
-            length = totalSize.toInt(),
+            length = totalSizeInt,
             requirePartialContent = absolutePosition > 0L,
             stats = stats,
-            requireExactLength = true,
-        )?.bytes
+        )?.bytes ?: return null
+        if (first.size == totalSizeInt) return first
+        // A8 N7-10 (NM 80b1b33db): a proxy or CDN that caps each 206 response gets the rest asked for
+        // in further ranges; a normal server finishes in the first pass above.
+        val combined = ByteArray(totalSizeInt)
+        first.copyInto(combined)
+        var filled = first.size
+        while (filled < totalSizeInt) {
+            val chunk = fetchRange(
+                sourceUrl = sourceUrl,
+                sourceHeaders = sourceHeaders,
+                start = absolutePosition + filled.toLong(),
+                length = totalSizeInt - filled,
+                requirePartialContent = true,
+                stats = stats,
+            )?.bytes ?: return null
+            if (chunk.isEmpty()) return null
+            val copyLen = minOf(chunk.size, totalSizeInt - filled)
+            chunk.copyInto(combined, filled, 0, copyLen)
+            filled += copyLen
+        }
+        return combined
     }
 
     private suspend fun fetchRange(
@@ -1490,9 +1516,17 @@ internal object EmbeddedSubtitleTimelineLoader {
 
                                 val body = current.body ?: return@use null
                                 val input = body.byteStream()
-                                val bytes = ByteArray(length)
+                                // A 206 that says it carries less than asked (a capped proxy, A8 N7-10) gets a
+                                // buffer of that size, not one of the whole request on every pass.
+                                val rangeEnd = contentRange?.end
+                                val readLength = if (current.code == 206 && rangeEnd != null) {
+                                    minOf(length.toLong(), rangeEnd - start + 1L).toInt()
+                                } else {
+                                    length
+                                }
+                                val bytes = ByteArray(readLength)
                                 var offset = 0
-                                while (offset < length) {
+                                while (offset < readLength) {
                                     if (
                                         !continuation.isActive ||
                                         stats.remainingBudgetMs() <= 0L ||
@@ -1501,7 +1535,7 @@ internal object EmbeddedSubtitleTimelineLoader {
                                         return@use null
                                     }
                                     val allowedRead = minOf(
-                                        length - offset,
+                                        readLength - offset,
                                         stats.remainingByteBudget()
                                             .coerceAtMost(Int.MAX_VALUE.toLong())
                                             .toInt(),
@@ -1517,7 +1551,7 @@ internal object EmbeddedSubtitleTimelineLoader {
                                 if (requireExactLength && offset != length) return@use null
 
                                 val returnedBytes =
-                                    if (offset == length) bytes else bytes.copyOf(offset)
+                                    if (offset == bytes.size) bytes else bytes.copyOf(offset)
                                 val totalLength = contentRange?.total
                                     ?: if (current.code == 200) {
                                         current.header("Content-Length")?.toLongOrNull()
@@ -1651,6 +1685,8 @@ internal object EmbeddedSubtitleTimelineLoader {
 
     private fun readUnsigned(bytes: ByteArray, element: EbmlElement): Long? {
         val size = element.size ?: return null
+        // A8 N7-10 (NM 80b1b33db): a 0-byte unsigned integer reads as 0 (RFC 8794).
+        if (size == 0L) return if (element.dataStart in 0..bytes.size) 0L else null
         if (size !in 1L..8L) return null
         val end = element.dataStart + size.toInt()
         if (end > bytes.size) return null

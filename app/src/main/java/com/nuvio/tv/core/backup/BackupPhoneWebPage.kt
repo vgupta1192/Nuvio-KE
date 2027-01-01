@@ -2,8 +2,9 @@ package com.nuvio.tv.core.backup
 
 import android.content.Context
 import com.nuvio.tv.R
+import com.nuvio.tv.core.server.htmlLangDir
 import com.nuvio.tv.core.server.jsEscaped
-import com.nuvio.tv.core.server.withAppLocale
+import com.nuvio.tv.core.util.withAppLocale
 
 /**
  * The phone page of [BackupPhoneServer] (mockup b6 v12): SAVE lists this TV's manual backups to download
@@ -22,7 +23,7 @@ object BackupPhoneWebPage {
         fun text(id: Int, vararg args: Any): String = context.getString(id, *args).jsEscaped().scriptSafe()
         return """
 <!DOCTYPE html>
-<html>
+<html ${context.htmlLangDir()}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -39,7 +40,7 @@ object BackupPhoneWebPage {
   h1 { font-size: 26px; line-height: 32px; font-weight: 700; letter-spacing: -0.3px; }
   .sub { font-size: 14px; line-height: 20px; color: rgba(255,255,255,.5); }
   .list { display: flex; flex-direction: column; gap: 10px; }
-  .item { display: flex; align-items: center; gap: 12px; padding: 14px 14px 14px 16px; border-radius: 14px; background: rgba(255,255,255,.08); color: #fff; text-decoration: none; }
+  .item { display: flex; align-items: center; gap: 12px; padding: 14px; padding-inline-start: 16px; border-radius: 14px; background: rgba(255,255,255,.08); color: #fff; text-decoration: none; }
   .item div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
   .item b { font-size: 16px; line-height: 21px; }
   .item small { font-size: 13px; line-height: 18px; color: rgba(255,255,255,.5); }

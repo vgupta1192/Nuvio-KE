@@ -20,6 +20,8 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -101,7 +103,15 @@ internal class SearchResultsBand(
 
     // Band focus (active card, pending focus), each row's focused index and scroll, the requesters.
     val focus = MarqueeBandFocus()
-    private val focusedItemByRow = mutableStateMapOf<String, Int>()
+    // Back from Details or See All: the card left, row key to index.
+    private val savedCard = viewModel.savedFocusRowKey?.takeIf { viewModel.hasSavedSearchFocus }?.let { it to viewModel.savedFocusItemIndex }
+    // Starts from the saved card (Spec 207 F41): asking for a card enters its row through the row's
+    // focusRestorer, which sends focus to the row's remembered card, or card 1 without one.
+    private val focusedItemByRow = mutableStateMapOf<String, Int>().apply {
+        savedCard?.let { (rowKey, index) -> put(rowKey, index) }
+    }
+    /** Part of each row's composition key: a bump rebuilds the rows with an empty focusRestorer ([forgetLastQuery]). */
+    val rowGeneration = mutableIntStateOf(0)
     private val rowListStates = mutableStateMapOf<String, LazyListState>()
     val focusedItemByRowRef = StableRef<MutableMap<String, Int>>(focusedItemByRow)
     val rowListStatesRef = StableRef<MutableMap<String, LazyListState>>(rowListStates)
@@ -110,8 +120,9 @@ internal class SearchResultsBand(
     val rowFocusRequesters = mutableMapOf<String, FocusRequester>()
     val itemFocusRequestersByRow = mutableMapOf<String, StableRef<MutableMap<Int, FocusRequester>>>()
     private var lastFocusedRowKey: String? = viewModel.savedFocusRowKey
-    // F-4: the submitted query the last card was focused under (Down from the field returns there).
-    private var lastCardQuery: String? = null
+    // F-4: the submitted query the last card was focused under (Down from the field returns there); the rows'
+    // remembered cards and scroll belong to it.
+    private var lastCardQuery: String? = savedCard?.let { submittedQueryState.value }
 
     val activeRowIndex: State<Int> = derivedStateOf {
         focus.activeRowKey.value
@@ -119,9 +130,8 @@ internal class SearchResultsBand(
     }
     val isScrolling: State<Boolean> = derivedStateOf { listState.isScrollInProgress }
 
-    // The restored card seeds the hero only under the query it was saved with.
+    // The saved card seeds the hero only under the query it was saved with.
     private val heroSeedQuery = submittedQueryState.value
-    private val heroSeed = if (viewModel.hasSavedSearchFocus) viewModel.savedFocusRowKey to viewModel.savedFocusItemIndex else null
 
     /** The hero's result and its row: the settled card, before any settle the restored card, else the first. */
     private val settled: State<Pair<HeroCarouselRow, ModernCarouselItem>?> = derivedStateOf {
@@ -131,7 +141,7 @@ internal class SearchResultsBand(
             heroSettle.settledKey?.let { key ->
                 rows.firstNotNullOfOrNull { r -> r.row.with(r.row.items.list.firstOrNull { it.key == key }) }
             }
-                ?: heroSeed?.takeIf { submittedQueryState.value == heroSeedQuery }?.let { (rowKey, index) ->
+                ?: savedCard?.takeIf { submittedQueryState.value == heroSeedQuery }?.let { (rowKey, index) ->
                     // Past the last card = the See All tile, which sits right after it.
                     rowOf(rowKey)?.row?.let { row -> row.with(row.items.list.let { it.getOrNull(index) ?: it.lastOrNull() }) }
                 }
@@ -151,6 +161,21 @@ internal class SearchResultsBand(
         focusedItemByRow.keys.retainAll(rowKeys)
         rowFocusRequesters.keys.retainAll(rowKeys)
         itemFocusRequestersByRow.keys.retainAll(rowKeys)
+    }
+
+    /**
+     * A new query starts each row at card 1 (Spec 207 R1). Row and card keys do not change with the query, so the
+     * rows would keep their scroll and their focusRestorers would still send focus to the last query's card. Not
+     * while a card holds focus (the user moved down before the query was submitted): rebuilding its row would drop
+     * it, so the field row asks again when it takes focus.
+     */
+    fun forgetLastQuery() {
+        if (focus.activeRowKey.value != null || lastCardQuery == null || lastCardQuery == submittedQueryState.value) return
+        lastCardQuery = null
+        focusedItemByRow.clear()
+        rowListStates.clear()
+        viewModel.savedRowScrollPositions = emptyMap()
+        rowGeneration.intValue++
     }
 
     /**
@@ -225,10 +250,14 @@ internal class SearchResultsBand(
         }
     }
 
+    /** Before Details opens from the focused card or its options: Back returns to that card. */
+    fun onLeavingForDetail() {
+        focus.activeRowKey.value?.let(::saveFocus)
+    }
+
     val onResultClick: (String, String, String) -> Unit = { id, type, addonBaseUrl ->
-        val rowKey = focus.activeRowKey.value
-        rowKey?.let(::saveFocus)
-        val clickedItem = rowOf(rowKey)?.source?.items?.firstOrNull { it.id == id }
+        onLeavingForDetail()
+        val clickedItem = rowOf(focus.activeRowKey.value)?.source?.items?.firstOrNull { it.id == id }
         HeroBackdropState.update(viewModel.getCachedBackdrop(id, type) ?: clickedItem?.backdropUrl)
         onNavigateToDetailState.value(id, type, addonBaseUrl)
     }
@@ -307,6 +336,7 @@ internal fun rememberSearchResultsBand(
     // Clean up stale keys when the catalog rows change.
     val rowKeys = remember(catalogRows) { catalogRows.mapTo(mutableSetOf()) { it.stableKey() } }
     LaunchedEffect(rowKeys) { band.retainRows(rowKeys) }
+    LaunchedEffect(submittedQuery) { band.forgetLastQuery() }
     return band
 }
 
@@ -401,26 +431,28 @@ private fun SearchResultRowItem(
     val seeAllTile = remember(rowKey, seeAllLabel) {
         MarqueeRowTile(seeAllLabel, Icons.AutoMirrored.Filled.ArrowForward) { band.openSeeAll(rowKey) }
     }
-    MarqueeRowSection(
-        row = result.row,
-        rowIndex = rowIndex,
-        activeRowIndex = band.activeRowIndex,
-        isActiveRow = remember(rowKey) { { band.focus.activeRowKey.value == rowKey } },
-        rowFocusRequester = band.rowFocusRequesters.getOrPut(rowKey) { FocusRequester() },
-        itemFocusRequesters = band.itemFocusRequestersByRow.getOrPut(rowKey) { StableRef(mutableMapOf()) },
-        defaultBringIntoViewSpec = defaultBringIntoViewSpec,
-        focusStateCatalogRowScrollIndex = band.savedRowScroll(rowKey),
-        focusedItemByRow = band.focusedItemByRowRef,
-        rowListStates = band.rowListStatesRef,
-        loadMoreEntries = band.noLoadMoreEntries,
-        isVerticalRowsScrollingState = band.isScrolling,
-        focus = band.focus,
-        onRowItemFocused = band.onResultFocused,
-        useLandscapePosters = useLandscapePosters,
-        accent = accent,
-        isCatalogItemWatched = band.isItemWatched,
-        onCatalogItemLongPress = band.onResultLongPress,
-        onNavigateToDetail = band.onResultClick,
-        trailingTile = seeAllTile.takeIf { result.showSeeAll }
-    )
+    key(band.rowGeneration.intValue) {
+        MarqueeRowSection(
+            row = result.row,
+            rowIndex = rowIndex,
+            activeRowIndex = band.activeRowIndex,
+            isActiveRow = remember(rowKey) { { band.focus.activeRowKey.value == rowKey } },
+            rowFocusRequester = band.rowFocusRequesters.getOrPut(rowKey) { FocusRequester() },
+            itemFocusRequesters = band.itemFocusRequestersByRow.getOrPut(rowKey) { StableRef(mutableMapOf()) },
+            defaultBringIntoViewSpec = defaultBringIntoViewSpec,
+            focusStateCatalogRowScrollIndex = band.savedRowScroll(rowKey),
+            focusedItemByRow = band.focusedItemByRowRef,
+            rowListStates = band.rowListStatesRef,
+            loadMoreEntries = band.noLoadMoreEntries,
+            isVerticalRowsScrollingState = band.isScrolling,
+            focus = band.focus,
+            onRowItemFocused = band.onResultFocused,
+            useLandscapePosters = useLandscapePosters,
+            accent = accent,
+            isCatalogItemWatched = band.isItemWatched,
+            onCatalogItemLongPress = band.onResultLongPress,
+            onNavigateToDetail = band.onResultClick,
+            trailingTile = seeAllTile.takeIf { result.showSeeAll }
+        )
+    }
 }

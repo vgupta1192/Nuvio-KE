@@ -12,7 +12,7 @@ class TrackingProviderRegistryTest {
         val registry = TrackingProviderRegistry(emptySet())
         assertFalse(registry.hasProviders)
         assertTrue(registry.connectedProviderIds().isEmpty())
-        assertTrue(registry.connectedScrobblers().isEmpty())
+        assertTrue(registry.scrobblers().isEmpty())
     }
 
     @Test
@@ -36,17 +36,21 @@ class TrackingProviderRegistryTest {
     }
 
     @Test
-    fun `only connected providers that can scrobble get playback reports`() {
+    fun `only providers that can scrobble take playback reports, connected or not`() {
         val registry = TrackingProviderRegistry(
             setOf(
                 FakeTrackingProvider(TrackingProviderId.MDBLIST, connected = true, capabilities = setOf(TrackingCapability.LIBRARY_READ)),
-                FakeTrackingProvider(TrackingProviderId.SIMKL, connected = true)
+                FakeTrackingProvider(TrackingProviderId.SIMKL, connected = false)
             )
         )
-        assertEquals(listOf(TrackingProviderId.SIMKL), registry.connectedScrobblers().map { it.providerId })
+        // Whether the playing profile is connected is the coordinator's question (Spec 201 L16-09).
+        assertEquals(listOf(TrackingProviderId.SIMKL), registry.scrobblers().map { it.providerId })
 
-        val offline = TrackingProviderRegistry(setOf(FakeTrackingProvider(TrackingProviderId.SIMKL, connected = false)))
-        assertTrue(offline.connectedScrobblers().isEmpty())
+        val setup = FakeProviderSetup()
+        val notSetUp = TrackingProviderRegistry(setOf(FakeTrackingProvider(TrackingProviderId.SIMKL, connected = false, setup = setup)))
+        assertTrue(notSetUp.scrobblers().isEmpty())
+        setup.hint.value = "1a2b"
+        assertEquals(1, notSetUp.scrobblers().size)
     }
 
     @Test(expected = IllegalArgumentException::class)

@@ -50,6 +50,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
@@ -65,6 +67,7 @@ import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.ui.theme.NuvioMarqueeHomeTokens
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.onTvBackDown
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
 
@@ -75,8 +78,8 @@ import com.nuvio.tv.ui.util.requestFocusAfterFrames
 
 /**
  * `.l8r` text row: the label, [display] (or [placeholder], dimmed, when [value] is blank) and a
- * chevron. OK opens the field (and the keyboard) on [value]; Done, Back or leaving the field
- * closes it, and only then is the edit passed to [onValueChange] (one update, not one per key).
+ * chevron. OK opens the field (and the keyboard) on [value]; Done, Back, leaving the field or
+ * Home closes it, and only then is the edit passed to [onValueChange] (one update, not one per key).
  * Back and Done return focus to the row ([focusRequester]).
  */
 @Composable
@@ -108,6 +111,8 @@ internal fun CollectionTextRow(
         if (draft.text != value) onValueChange(draft.text)
         if (refocusRow) focusRequester.requestFocus()
     }
+    // The screen's unsaved edits are kept right after this (Spec 201 L11-03): the text being typed is one.
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { finish(refocusRow = true) }
 
     MarqueeFormRow(
         label = label,
@@ -136,7 +141,7 @@ internal fun CollectionTextRow(
                     }
                     // TV contract (W5.2): Back while typing leaves the field, never the screen.
                     .onTvBackDown { finish(refocusRow = true) },
-                textStyle = valueStyle.copy(color = NuvioPrimitives.white),
+                textStyle = valueStyle.copy(color = NuvioPrimitives.white).forContent(),
                 cursorBrush = SolidColor(marquee.ring),
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
@@ -246,7 +251,7 @@ internal fun CollectionListRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
-                    style = NuvioTheme.textStyles.button,
+                    style = NuvioTheme.textStyles.button.forContent(),
                     color = NuvioPrimitives.white,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis

@@ -154,21 +154,51 @@ class NonUsRatingBoardsTest {
     }
 
     @Test
-    fun `R1 a US code decides alone, from the rating or the map`() {
+    fun `Spec 167 medianTierOf - one vote per family, the stricter middle, known non-US codes only`() {
+        // Under three families: no consensus.
+        assertNull(NonUsRatingBoards.medianTierOf(mapOf("DE" to "18", "AT" to "18", "CH" to "18", "GB" to "18")))
+        // A family votes once: DE/AT/CH 18 is one vote, so the median is ALL_AGES (five votes would give 18).
+        assertEquals(
+            ALL_AGES,
+            NonUsRatingBoards.medianTierOf(mapOf("DE" to "18", "AT" to "18", "CH" to "18", "GB" to "U", "KR" to "ALL"))
+        )
+        // ...with its strictest code, in either order: DE 0 + AT 16 votes MATURE.
+        assertEquals(
+            MATURE,
+            NonUsRatingBoards.medianTierOf(mapOf("DE" to "0", "AT" to "16", "GB" to "U", "KR" to "19"))
+        )
+        assertEquals(
+            MATURE,
+            NonUsRatingBoards.medianTierOf(mapOf("AT" to "16", "DE" to "0", "GB" to "U", "KR" to "19"))
+        )
+        // Odd count: the middle vote.
+        assertEquals(TEENS, NonUsRatingBoards.medianTierOf(mapOf("GB" to "U", "DE" to "12", "KR" to "19")))
+        // Even count: the stricter of the two middle votes.
+        assertEquals(
+            MATURE,
+            NonUsRatingBoards.medianTierOf(mapOf("GB" to "U", "DE" to "0", "KR" to "19", "FR" to "16"))
+        )
+        // US, raise-only and unknown entries cast no vote.
+        assertNull(NonUsRatingBoards.medianTierOf(mapOf("US" to "TV-MA", "TW" to "18+", "GB" to "18", "DE" to "18")))
+    }
+
+    @Test
+    fun `R1 a US code decides, from the rating or the map, unless the boards overrule it (Spec 167)`() {
         val lenient = mapOf("GB" to "U", "KR" to "ALL", "BR" to "L")
         assertEquals(MATURE, ContentRatingCap.effectiveTierOf("R", lenient))
         assertEquals(MATURE, ContentRatingCap.effectiveTierOf(null, lenient + ("US" to "R")))
         assertEquals(MATURE, ContentRatingCap.effectiveTierOf("NR", lenient + (" us " to "R")))
         // Two spellings of the US key: the stricter code.
         assertEquals(MATURE, NonUsRatingBoards.usTierOf(mapOf("US" to "PG", "us" to "R")))
-        assertEquals(TEENS, ContentRatingCap.effectiveTierOf("PG-13", mapOf("DE" to "18", "GB" to "18", "FR" to "18")))
+        // Spec 167 A (Arshad Q1): boards two tiers above a known US code overrule it.
+        assertEquals(ADULTS_ONLY, ContentRatingCap.effectiveTierOf("PG-13", mapOf("DE" to "18", "GB" to "18", "FR" to "18")))
         assertEquals(OLDER_KIDS, ContentRatingCap.effectiveTierOf(null, lenient))
         assertEquals(OLDER_KIDS, ContentRatingCap.effectiveTierOf(null, lenient + ("US" to "NR")))
         assertNull(ContentRatingCap.effectiveTierOf(null, emptyMap()))
     }
 
     @Test
-    fun `isRatingAllowed reads the non-US boards only when the US rating is unknown`() {
+    fun `isRatingAllowed places a title on the non-US boards when the US rating is unknown`() {
         val older = mapOf("GB" to "PG", "DE" to "6", "KR" to "7")
         assertTrue(isRatingAllowed(null, OLDER_KIDS, older))
         assertFalse(isRatingAllowed(null, ALL_AGES, older))

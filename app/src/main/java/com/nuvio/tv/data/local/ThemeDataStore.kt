@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.nuvio.tv.core.profile.ProfileManager
+import com.nuvio.tv.core.util.APP_LOCALE_TAGS
 import com.nuvio.tv.domain.model.AppFont
 import com.nuvio.tv.domain.model.AppTheme
 import com.nuvio.tv.domain.model.SettingsUiStyle
@@ -36,6 +37,7 @@ class ThemeDataStore @Inject constructor(
     private val screensaverEnabledKey = booleanPreferencesKey("oled_screensaver_enabled")
     private val screensaverTimeoutKey = intPreferencesKey("oled_screensaver_timeout_min")
     private val screensaverDimKey = intPreferencesKey("oled_screensaver_dim_percent")
+    private val profileLanguageKey = stringPreferencesKey("profile_language_tag")
 
     val selectedThemePreference: Flow<AppTheme?> = profileManager.activeProfileId.flatMapLatest { pid ->
         factory.get(pid, FEATURE).data.map { prefs ->
@@ -87,6 +89,14 @@ class ThemeDataStore @Inject constructor(
         factory.get(pid, FEATURE).data.map { prefs ->
             prefs[screensaverDimKey] ?: DEFAULT_SCREENSAVER_DIM_PERCENT
         }
+    }
+
+    /** The active profile's own app language (Spec 222 X3-05), null = the same as this TV. */
+    val profileLanguageTag: Flow<String?> = profileManager.activeProfileId.flatMapLatest(::profileLanguageTagOf)
+
+    /** [profileId]'s own app language; a tag the picker does not offer (from sync or a backup) reads as none. */
+    fun profileLanguageTagOf(profileId: Int): Flow<String?> = factory.get(profileId, FEATURE).data.map { prefs ->
+        prefs[profileLanguageKey]?.takeIf { it in APP_LOCALE_TAGS }
     }
 
     // Read-only: the style picker retired (Spec 31 Q1); the synced key stays readable, never written.
@@ -143,6 +153,13 @@ class ThemeDataStore @Inject constructor(
     suspend fun setScreensaverDimPercent(percent: Int) {
         store().edit { prefs ->
             prefs[screensaverDimKey] = percent
+        }
+    }
+
+    /** [profileId]'s own app language; null = the same as this TV (also clears a reused id's stale one). */
+    suspend fun setProfileLanguageTag(tag: String?, profileId: Int = profileManager.activeProfileId.value) {
+        store(profileId).edit { prefs ->
+            if (tag == null) prefs.remove(profileLanguageKey) else prefs[profileLanguageKey] = tag
         }
     }
 }

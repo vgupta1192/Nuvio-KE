@@ -69,9 +69,8 @@ import org.json.JSONObject
 @UnstableApi
 object DeviceAssessmentEngine {
 
-    // Tier-3 intent-profile values, ms. [inferred] starting points, clamped to
-    // the byte-derived buffer-seconds ceiling below; the applier writes the
-    // user-selected profile's trio.
+    // Tier-3 intent-profile values, ms. [inferred] starting points; the applier
+    // writes the user-selected profile's trio.
     private const val FAST_INITIAL_MS = 2_000
     private const val FAST_REBUFFER_MS = 3_000
     private const val FAST_MIN_MS = 10_000
@@ -87,8 +86,9 @@ object DeviceAssessmentEngine {
     // reward deeper buffers.
     private const val STABILITY_STALL_COV = 0.25
 
-    // Max-buffer recommendation bounds, seconds.
-    private const val MAX_BUFFER_FLOOR_S = 10
+    // Max-buffer recommendation, seconds, whatever the last title: the setting is
+    // device-wide and the byte target already binds first on a high-bitrate film, so
+    // a title-sized cap only starved later low-bitrate titles (Spec 204 L17-03).
     internal const val MAX_BUFFER_CAP_S = 120
 
     /**
@@ -320,19 +320,15 @@ object DeviceAssessmentEngine {
         add(dvRows(f, settings, t, plan))
 
         // ── Tier 3: intent profiles (user chooses; stability only suggests) ─
-        val maxMinMs = buffer.recMaxS * 1000
-        fun profile(kind: ProfileKind, titleRes: Int, subRes: Int, i: Int, r: Int, m: Int): IntentProfileOption {
-            val minMs = m.coerceAtMost(maxMinMs)
-            return IntentProfileOption(
+        fun profile(kind: ProfileKind, titleRes: Int, subRes: Int, i: Int, r: Int, m: Int) =
+            IntentProfileOption(
                 kind = kind,
                 title = t.s(titleRes),
                 subtitle = t.s(subRes, i / 1000),
                 initialBufferMs = i,
                 rebufferMs = r,
-                minBufferMs = minMs,
-                minCappedFromMs = m.takeIf { minMs < it }
+                minBufferMs = m
             )
-        }
         val profiles = listOf(
             profile(
                 ProfileKind.FAST_START,
@@ -388,12 +384,33 @@ object DeviceAssessmentEngine {
             suggestedProfile = suggestedProfile,
             stabilityCoV = sweep?.stabilityCoV,
             stabilityPassCount = sweep?.stabilityPassCount ?: 0,
-            applyPlan = plan,
+            applyPlan = plan.holdingPresetFields(settings),
             errorText = sweep?.errorText
         )
     }
 
     // ── helpers ─────────────────────────────────────────────────────────────
+
+    /**
+     * Flipping performance mode writes a whole preset (setNuvioPerformanceModeEnabled), which would undo every
+     * null field: null means the current value is already the recommendation, or that there is none. So a plan
+     * that flips it states the current value for each preset field it leaves alone (Spec 204 L17-04). The
+     * min/initial/rebuffer trio is not a plan field; the selected profile writes it.
+     */
+    private fun AssessmentApplyPlan.holdingPresetFields(settings: PlayerSettings): AssessmentApplyPlan {
+        if (nuvioPerformanceModeEnabled == null) return this
+        val buf = settings.bufferSettings
+        return copy(
+            bufferBudgetManaged = bufferBudgetManaged ?: settings.bufferBudgetManaged,
+            allowLargeTargetBuffer = allowLargeTargetBuffer ?: settings.allowLargeTargetBuffer,
+            targetBufferSizeMb = targetBufferSizeMb ?: buf.targetBufferSizeMb,
+            maxBufferMs = maxBufferMs ?: buf.maxBufferMs,
+            backBufferDurationMs = backBufferDurationMs ?: buf.backBufferDurationMs,
+            useParallelConnections = useParallelConnections ?: settings.useParallelConnections,
+            parallelConnectionCount = parallelConnectionCount ?: settings.parallelConnectionCount,
+            parallelChunkSizeKb = parallelChunkSizeKb ?: settings.parallelChunkSizeKb
+        )
+    }
 
     /**
      * Tier 1 builder: the parallel + chunk rows and their three plan fields,
@@ -596,14 +613,13 @@ object DeviceAssessmentEngine {
         )
     }
 
-    /** The buffer rows' shared numbers, computed once; profiles read [recMaxS]. */
+    /** The buffer rows' shared numbers, computed once. */
     internal data class BufferBasis(
         val overheadForTargetMb: Int,
         /** Largest 25 MB step where target + overhead stays <= the safe limit. */
         val recTargetMb: Int,
         /** Seconds [recTargetMb] holds at the title bitrate; null without one. */
         val capacityS: Int?,
-        val recMaxS: Int,
         /** Under 4 GB ([isUnder4GbRung]); not MemoryBudget.isLowRamTier (<= 2 GB). */
         val lowRamTier: Boolean
     )
@@ -620,14 +636,12 @@ object DeviceAssessmentEngine {
         }
         val recTargetMb = MemoryBudget.maxSafeTargetMb(f.device.safeLimitMb, overheadForTargetMb, f.device.tierMaxTargetMb)
             .coerceAtMost(PlayerSettings.LARGE_TARGET_BUFFER_MAX_MB)
-        // Max buffer: byte-derived ceiling - seconds the recommended target can
-        // actually hold at this title's bitrate.
+        // Seconds the recommended target can actually hold at this title's bitrate.
         val capacityS = f.bitrateMbps?.takeIf { it > 0 }?.let { (recTargetMb * 8.0 / it).toInt() }
         return BufferBasis(
             overheadForTargetMb = overheadForTargetMb,
             recTargetMb = recTargetMb,
             capacityS = capacityS,
-            recMaxS = (capacityS ?: MAX_BUFFER_CAP_S).coerceIn(MAX_BUFFER_FLOOR_S, MAX_BUFFER_CAP_S),
             lowRamTier = isUnder4GbRung(f.device.safeLimitMb)
         )
     }
@@ -658,7 +672,7 @@ object DeviceAssessmentEngine {
             grounds = if (perfModeSupported) {
                 t.s(
                     R.string.assessment_grounds_perf_mode,
-                    f.device.ramLabel,
+                    NuvioExoPlayerPerformanceHelper.shownRamLabel(f.device.ramLabel, t.s(R.string.device_ram_unknown)),
                     safeLimitMb,
                     warningLimitMb,
                     PlayerSettings.MAX_PARALLEL_CONNECTION_COUNT
@@ -767,12 +781,12 @@ object DeviceAssessmentEngine {
 
         val capacityS = b.capacityS
         val bitrateMbps = f.bitrateMbps
-        val maxChange = buf.maxBufferMs / 1000 != b.recMaxS
+        val maxChange = buf.maxBufferMs / 1000 != MAX_BUFFER_CAP_S
         items += AssessmentItem(
             key = "max_buffer",
             title = t.s(R.string.assessment_item_max_buffer),
             currentValue = t.s(R.string.assessment_value_seconds, buf.maxBufferMs / 1000),
-            recommendedValue = t.s(R.string.assessment_value_seconds, b.recMaxS),
+            recommendedValue = t.s(R.string.assessment_value_seconds, MAX_BUFFER_CAP_S),
             // capacityS != null implies a positive bitrate (bufferBasis).
             grounds = if (capacityS != null && bitrateMbps != null) {
                 buildString {
@@ -858,10 +872,7 @@ object DeviceAssessmentEngine {
                 bufferBudgetManaged = false.takeIf { turnBudgetOff },
                 allowLargeTargetBuffer = allowLargeNeeded.takeIf { allowLargeChange },
                 targetBufferSizeMb = recTargetMb.takeIf { targetChange },
-                // Never WRITE a max-buffer value the engine couldn't ground: with
-                // no title bitrate the ceiling is the generic fallback, so the row
-                // stays display-only (its grounds already say why).
-                maxBufferMs = (b.recMaxS * 1000).takeIf { maxChange && capacityS != null },
+                maxBufferMs = (MAX_BUFFER_CAP_S * 1000).takeIf { maxChange },
                 // Low-RAM tiers only. The runtime honors both settings
                 // (NuvioExoPlayerPerformanceHelper.buildLoadControl +
                 // BitrateAwareLoadControl construction).
@@ -1378,6 +1389,7 @@ object DeviceAssessmentEngine {
     }
 
     private fun ratesAtCurrentResolution(display: DisplayCapabilities.Snapshot): String {
+        val rateFormat = java.text.NumberFormat.getInstance().apply { maximumFractionDigits = 3 }
         // Fall back to the first mode (not "all resolutions") when the current
         // mode id is absent, matching DisplayCapabilities.deriveSupport so the
         // header and the AFR verdict describe the same resolution.
@@ -1395,14 +1407,8 @@ object DeviceAssessmentEngine {
             .distinct()
             .sorted()
             .joinToString("/") { milliHz ->
-                val rate = milliHz / 1000.0
-                if (rate == rate.toInt().toDouble()) {
-                    rate.toInt().toString()
-                } else {
-                    // Locale.ROOT: keep a '.' decimal so trimEnd('.') works and
-                    // comma-decimal locales don't emit "50," in the rate list.
-                    "%.3f".format(java.util.Locale.ROOT, rate).trimEnd('0').trimEnd('.')
-                }
+                // Up to three decimals, trailing zeros dropped ("60", "59.94"), in the locale's digits and separator.
+                rateFormat.format(milliHz / 1000.0)
             }
     }
 

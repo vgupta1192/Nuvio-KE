@@ -4,6 +4,7 @@ import android.content.Context
 import com.nuvio.tv.BuildConfig
 import com.nuvio.tv.core.di.Validated
 import com.nuvio.tv.core.profile.ProfileManager
+import com.nuvio.tv.core.scout.ScoutPicksRepository
 import com.nuvio.tv.core.tracking.TrackingAccountStore
 import com.nuvio.tv.core.tracking.TrackingHistoryWriter
 import com.nuvio.tv.core.tracking.TrackingLibraryProvider
@@ -141,8 +142,8 @@ object SimklModule {
     fun provideSimklLibraryProviders(library: SimklTrackingLibraryProvider): Set<TrackingLibraryProvider> = setOf(library)
 
     /**
-     * A new grant or a disconnect drops the profile's synced data, this TV's unsent marks and its library changes (all
-     * the old grant's).
+     * A new grant or a disconnect drops the profile's synced data, this TV's unsent marks, its library changes and
+     * the record of which Simkl ratings Rate sent (all the old grant's; Spec 139 C2).
      */
     @Provides
     @Singleton
@@ -154,12 +155,14 @@ object SimklModule {
         store: SimklSyncStore,
         pending: SimklPendingMarks,
         progress: SimklTrackingProgressProvider,
-        library: SimklTrackingLibraryProvider
+        library: SimklTrackingLibraryProvider,
+        scout: ScoutPicksRepository
     ): SimklDeviceAuth = SimklDeviceAuth(client, configuration, accounts, session, onGrantChange = { profileId ->
         progress.forget(profileId)
         library.forget(profileId)
         store.clear(profileId)
         pending.clear(profileId)
+        scout.clearSimklSent(profileId)
     })
 
     /**
@@ -199,7 +202,7 @@ object SimklModule {
         profileManager: ProfileManager
     ): Set<TrackingProvider> = setOf(
         SimklTrackingProvider(
-            accounts, deviceAuth, setup, SimklScrobbler(session, writer, profileManager.activeProfileId), quota,
+            accounts, deviceAuth, setup, SimklScrobbler(session, writer), quota,
             profileManager.activeProfileId,
             CoroutineScope(SupervisorJob() + Dispatchers.Default)
         )

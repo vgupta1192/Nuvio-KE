@@ -185,6 +185,17 @@ class XtreamSourceTest {
     }
 
     @Test
+    fun `is_adult marks the channel in every form panels send, an odd value refuses nothing`() = runTest {
+        val values = listOf("\"1\"", "1", "true", "\"0\"", "0", "false", "null", "\"\"", "{}", "[1]")
+        routes["get_live_streams"] = 200 to (values.mapIndexed { n, v -> """{"stream_id":${n + 1},"name":"C$n","is_adult":$v}""" } +
+            """{"stream_id":99,"name":"No field"}""").joinToString(",", "[", "]")
+        addLogin(manager())
+        val listed = channels.channels.value
+        assertEquals(values.size + 1, listed.size)
+        assertEquals(listOf("C0", "C1", "C2"), listed.filter { it.adult == true }.map { it.name })
+    }
+
+    @Test
     fun `the sign-in sends the login in the query of player_api`() = runTest {
         addLogin(manager())
         val signIn = seen.first().requestUrl!!

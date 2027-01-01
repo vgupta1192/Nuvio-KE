@@ -33,6 +33,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Border
@@ -117,10 +118,15 @@ internal fun MarqueePrimaryButton(
                 Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(tokens.iconSize))
                 Spacer(modifier = Modifier.width(tokens.iconGap))
             }
+            // A label wider than the row ellipsizes (Spec 192 D16); the weight measures the
+            // suffix first so a long translation never squeezes it out. Needs a bounded width:
+            // under a LazyRow or horizontalScroll parent a weighted label measures 0 wide.
             Text(
                 text = label,
                 style = if (compact) NuvioTheme.textStyles.panelButtonSmall else NuvioTheme.textStyles.button,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
             if (!suffix.isNullOrBlank()) {
                 Spacer(modifier = Modifier.width(tokens.iconGap))
@@ -215,7 +221,7 @@ internal fun MarqueeGlassTextButton(
                 )
                 Spacer(modifier = Modifier.width(marquee.glassButton.textIconGap))
             }
-            Text(text = label, style = textStyle, maxLines = 1)
+            Text(text = label, style = textStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -271,7 +277,8 @@ internal fun MarqueeGlassButton(
  * then an optional glass button ([secondaryLabel] + [onSecondary], e.g. Back; Spec 52 S4).
  * Without the button there is no focus grab (focus stays where it is, e.g. on a Discover filter
  * pill). With [backdropUrl] (the player's playback error, u6 stage 15) the black gains that backdrop
- * under `message.backdropVeil` and the block sits `message.bottomAnchor` above the bottom instead.
+ * under `message.backdropVeil` and the block sits `message.bottomAnchor` above the bottom instead; [pickedBackdrop], the
+ * viewer's pick (Spec 224), is drawn before it.
  * [leading]: drawn above the eyebrow (Detail's rating-limit lock disc, Spec 64 D13). [content]: drawn
  * between the body and the buttons, free of the block's `message.width` cap by its
  * own modifier if it needs to (the playback error's step line and Details, Spec 75 D4).
@@ -291,10 +298,12 @@ internal fun MarqueeMessage(
     secondaryLabel: String? = null,
     onSecondary: (() -> Unit)? = null,
     leading: (@Composable () -> Unit)? = null,
+    pickedBackdrop: String? = null,
     content: (@Composable () -> Unit)? = null
 ) {
     val marquee = NuvioTheme.marquee
     val tokens = marquee.message
+    val hasBackdrop = backdropUrl != null || pickedBackdrop != null
     val showAction = actionLabel != null && onAction != null
     val showSecondary = secondaryLabel != null && onSecondary != null
     if (showAction && focusRequester != null) {
@@ -305,14 +314,19 @@ internal fun MarqueeMessage(
             .fillMaxSize()
             .background(NuvioPrimitives.black)
     ) {
-        if (backdropUrl != null) {
-            MarqueeBackdropImage(url = backdropUrl, focal = BACKDROP_FOCAL, modifier = Modifier.fillMaxSize())
+        if (hasBackdrop) {
+            MarqueeBackdropImage(
+                url = backdropUrl,
+                focal = BACKDROP_FOCAL,
+                modifier = Modifier.fillMaxSize(),
+                pickedUrl = pickedBackdrop
+            )
             Box(modifier = Modifier.fillMaxSize().background(tokens.backdropVeil))
         }
         Column(
             modifier = Modifier
                 .then(
-                    if (backdropUrl != null) {
+                    if (hasBackdrop) {
                         Modifier
                             .align(Alignment.BottomStart)
                             .padding(start = NuvioTheme.layout.tvSafeHorizontal, bottom = tokens.bottomAnchor)

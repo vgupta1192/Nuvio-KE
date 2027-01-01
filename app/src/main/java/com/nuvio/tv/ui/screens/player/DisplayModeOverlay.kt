@@ -3,6 +3,7 @@
 package com.nuvio.tv.ui.screens.player
 
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -31,6 +32,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.tv.material3.LocalTextStyle
 import androidx.tv.material3.Text
 import androidx.compose.ui.res.stringResource
 import com.nuvio.tv.R
@@ -155,9 +157,10 @@ fun DisplayModeOverlay(
                         )
                         Text(
                             text = item.second,
+                            // Content direction keeps "24 Hz" in order in RTL (Spec 198 F3); the Text hugs it.
+                            style = LocalTextStyle.current.forContent(),
                             fontSize = 11.sp,
-                            color = Color.White.copy(alpha = 0.6f),
-                            textAlign = TextAlign.End
+                            color = Color.White.copy(alpha = 0.6f)
                         )
                     }
                 }

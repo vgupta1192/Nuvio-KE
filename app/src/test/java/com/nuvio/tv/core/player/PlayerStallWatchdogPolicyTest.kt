@@ -8,6 +8,8 @@ import org.junit.Test
 class PlayerStallWatchdogPolicyTest {
 
     private val threshold = PlayerRuntimeController.STALL_WATCHDOG_THRESHOLD_MS
+    // A8 Y1-4: past the data-ahead wait, so the seek mechanics below are judged as before it.
+    private val longWait = PlayerStallWatchdogPolicy.DATA_AHEAD_MAX_WAIT_MS
 
     private fun evaluate(
         buffered: Long = 60_000L,
@@ -32,10 +34,20 @@ class PlayerStallWatchdogPolicyTest {
     }
 
     @Test
-    fun `at the threshold a buffered edge ahead of the playhead seeks just past it`() {
+    fun `at the threshold a buffered edge just ahead of the playhead seeks just past it`() {
+        assertEquals(
+            PlayerStallWatchdogPolicy.Decision.SeekPastBufferedEdge(51_499L + PlayerStallWatchdogPolicy.SKIP_PAST_BUFFERED_MS),
+            evaluate(buffered = 51_499L)
+        )
+    }
+
+    @Test
+    fun `with seconds of film buffered ahead it keeps waiting until the long wait runs out`() {
+        assertEquals(PlayerStallWatchdogPolicy.Decision.KeepWaiting, evaluate())
+        assertEquals(PlayerStallWatchdogPolicy.Decision.KeepWaiting, evaluate(buffered = 51_500L, stalledFor = longWait - 1))
         assertEquals(
             PlayerStallWatchdogPolicy.Decision.SeekPastBufferedEdge(60_000L + PlayerStallWatchdogPolicy.SKIP_PAST_BUFFERED_MS),
-            evaluate()
+            evaluate(stalledFor = longWait)
         )
     }
 
@@ -65,7 +77,7 @@ class PlayerStallWatchdogPolicyTest {
     fun `the target clamps to one millisecond before the end`() {
         assertEquals(
             PlayerStallWatchdogPolicy.Decision.SeekPastBufferedEdge(99_999L),
-            evaluate(buffered = 99_900L, playhead = 90_000L, duration = 100_000L)
+            evaluate(buffered = 99_900L, playhead = 90_000L, duration = 100_000L, stalledFor = longWait)
         )
     }
 
@@ -81,7 +93,7 @@ class PlayerStallWatchdogPolicyTest {
     fun `a buffered position near Long MAX does not overflow`() {
         assertEquals(
             PlayerStallWatchdogPolicy.Decision.SeekPastBufferedEdge(99_999L),
-            evaluate(buffered = Long.MAX_VALUE - 1, playhead = 0L, duration = 100_000L)
+            evaluate(buffered = Long.MAX_VALUE - 1, playhead = 0L, duration = 100_000L, stalledFor = longWait)
         )
     }
 }

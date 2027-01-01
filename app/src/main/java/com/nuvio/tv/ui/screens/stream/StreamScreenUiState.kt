@@ -17,6 +17,8 @@ data class StreamScreenUiState(
     val autoPlayDecided: Boolean = false,
     val directAutoPlayMessage: String? = null,
     val videoId: String = "",
+    /** The title's id (the show's for an episode), else [videoId]; its picked artwork is found by it (Spec 224). */
+    val contentId: String = "",
     val contentType: String = "",
     val title: String = "",
     val poster: String? = null,
@@ -69,6 +71,8 @@ sealed class StreamScreenEvent {
     data class OnListSelected(val selection: StreamListSelection) : StreamScreenEvent()
     data class OnFilterChanged(val filter: FacetFilter) : StreamScreenEvent()
     data object OnAutoPlayConsumed : StreamScreenEvent()
+    /** The P2P consent dialog was dismissed: back to the list, and to the search the pick stopped. */
+    data object OnP2pDeclined : StreamScreenEvent()
     data object OnRefresh : StreamScreenEvent()
     data object OnRetry : StreamScreenEvent()
     data object OnResume : StreamScreenEvent()

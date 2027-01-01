@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.widget.Toast
 import com.nuvio.tv.R
+import com.nuvio.tv.core.util.appDirectionParagraph
 
 object ExternalPlayerLauncher {
 
@@ -22,7 +23,7 @@ object ExternalPlayerLauncher {
         } catch (e: Exception) {
             Toast.makeText(
                 context,
-                context.getString(R.string.player_no_external_player),
+                appDirectionParagraph(context.getString(R.string.player_no_external_player)),
                 Toast.LENGTH_LONG
             ).show()
             false

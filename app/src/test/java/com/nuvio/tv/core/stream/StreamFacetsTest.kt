@@ -1,8 +1,13 @@
 package com.nuvio.tv.core.stream
 
+import com.nuvio.tv.domain.model.ReleaseResolution
 import com.nuvio.tv.domain.model.Stream
+import com.nuvio.tv.domain.model.StreamBadge
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -218,11 +223,33 @@ class StreamFacetsTest {
 
     @Test
     fun `the memo reads a row as the parser does, and a rewritten row again`() {
-        assertEquals(streamFacetValues(dvRemux), StreamFacetMemo.valuesOf(dvRemux))
-        assertEquals(streamFacetValues(dvRemux), StreamFacetMemo.valuesOf(dvRemux))
+        assertEquals(setOf("P2160"), StreamFacetMemo.valuesOf(dvRemux)[FacetGroup.RESOLUTION])
+        assertEquals(ReleaseFactsParser.parseFacts(dvRemux), ReleaseFactsParser.factsFor(dvRemux))
         // Same URL (the list's limit key), new release text: a badge pass rewrote the row.
         val rewritten = dvRemux.copy(description = "Tears.of.Steel.2012.1080p.WEB-DL.DD5.1.H.264-GalaxyRG")
         assertEquals(setOf("P1080"), StreamFacetMemo.valuesOf(rewritten)[FacetGroup.RESOLUTION])
         assertEquals(setOf("P2160"), StreamFacetMemo.valuesOf(dvRemux)[FacetGroup.RESOLUTION])
+    }
+
+    @Test
+    fun `a badge rewrite keeps the row's one parse (Spec 169 D1)`() {
+        val row = stream("Spec169.Badge.Rewrite.2160p.BluRay.REMUX.DV-FraMeSToR")
+        val badged = row.copy(badges = listOf(StreamBadge("Cached")))
+        val facts = ReleaseFactsParser.factsFor(row)
+        assertSame(facts, ReleaseFactsParser.factsFor(badged))
+        assertSame(StreamFacetMemo.valuesOf(row), StreamFacetMemo.valuesOf(badged))
+        assertEquals(ReleaseResolution.P2160, facts.resolution)
+    }
+
+    @Test
+    fun `warm parses every row not memoized yet, as the parser reads it (Spec 169 D3)`() {
+        val rows = (0 until 40).map { stream("Spec169.Warm.$it.1080p.WEB-DL.DDP5.1.H.264-NTb") }
+        assertTrue(rows.all { ReleaseFactsMemo.cachedFacts(it) == null })
+        runBlocking(Dispatchers.Default) { ReleaseFactsMemo.warm(rows) }
+        rows.forEach { row ->
+            val cached = ReleaseFactsMemo.cachedFacts(row)
+            assertEquals(ReleaseFactsParser.parseFacts(row), cached)
+            assertSame(cached, ReleaseFactsParser.factsFor(row))
+        }
     }
 }

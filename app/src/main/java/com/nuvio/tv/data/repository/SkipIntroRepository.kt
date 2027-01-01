@@ -2,6 +2,7 @@ package com.nuvio.tv.data.repository
 
 import android.util.Log
 import com.nuvio.tv.BuildConfig
+import com.nuvio.tv.core.util.lruCacheMap
 import com.nuvio.tv.data.local.AutoSkipSegmentType
 import com.nuvio.tv.data.remote.api.IntroDbApi
 import com.nuvio.tv.data.remote.api.IntroDbSegment
@@ -10,7 +11,6 @@ import com.nuvio.tv.data.remote.api.TheIntroDbMediaResponse
 import com.nuvio.tv.data.remote.api.TheIntroDbStamp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -102,7 +102,8 @@ class SkipIntroRepository internal constructor(
         theIntroDbConfigured = BuildConfig.THEINTRODB_API_URL.isNotEmpty()
     )
 
-    private val cache = ConcurrentHashMap<String, List<SkipInterval>>()
+    // Spec 149 L2: LRU-bounded (size from NuvioTV-Lite 307606122).
+    private val cache = lruCacheMap<String, List<SkipInterval>>(48)
 
     /** [season] and [episode] null = a movie: only TheIntroDB knows movies. */
     suspend fun getSkipIntervals(imdbId: String?, season: Int?, episode: Int?): List<SkipInterval> {

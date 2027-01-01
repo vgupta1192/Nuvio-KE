@@ -5,6 +5,7 @@ import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.ContentRatingCap
 import com.nuvio.tv.domain.model.UserProfile
 import com.nuvio.tv.domain.model.isRatingAllowed
+import com.nuvio.tv.livetv.data.LiveChannelLimit
 
 /** A changed rating cap to save ([cap] null removes the limit); an absent edit leaves the stored one. */
 data class RatingCapEdit(val cap: ContentRatingCap?)
@@ -55,25 +56,42 @@ internal fun ratingLimitAccess(liveTvEditable: Boolean, isPrimary: Boolean): Rat
 /**
  * The profiles a limited profile could still switch to (D10, the panel's lock line): every other
  * profile with no PIN and no limit, the primary included. [editedId] is the profile being edited
- * (null on create). A profile whose PIN or cap has not loaded counts as open: the line warns
- * rather than stays silent.
+ * (null on create). While its Live TV channels are limited ([channelsLimited], Spec 220 D10) a profile without
+ * a channel limit is a way out too, whatever its cap. A profile whose PIN, cap or channel limit has not
+ * loaded counts as open: the line warns rather than stays silent.
  */
 internal fun noPinUnlimitedProfiles(
     editedId: Int?,
     profiles: List<UserProfile>,
     pinEnabled: Map<Int, Boolean>,
-    caps: Map<Int, ContentRatingCap?>?
-): List<UserProfile> = profiles.filter { it.id != editedId && pinEnabled[it.id] != true && caps?.get(it.id) == null }
+    caps: Map<Int, ContentRatingCap?>?,
+    channelsLimited: Boolean,
+    channelLimits: Map<Int, LiveChannelLimit>?
+): List<UserProfile> = profiles.filter {
+    it.id != editedId && pinEnabled[it.id] != true &&
+        (caps?.get(it.id) == null || (channelsLimited && channelLimits?.get(it.id)?.limited != true))
+}
 
 /**
  * Whether [profile] can be deleted: never the primary; unless [managedByPrimary] never a limited
- * profile, nor one whose cap has not loaded (D10: deleting the last limited profile would bring
+ * profile, nor one whose limits have not loaded ([hasNoLimit]; D10: deleting the last limited profile would bring
  * Add back, and a child knows their own PIN). [managedByPrimary] is [liveTvEditable] (Manage
  * profiles with the primary active), not the screen mode: the Settings grant (Spec 6 T5) lets a
  * non-primary profile into Manage profiles too.
  */
-internal fun profileDeletable(profile: UserProfile, managedByPrimary: Boolean, caps: Map<Int, ContentRatingCap?>?): Boolean =
-    !profile.isPrimary && (managedByPrimary || (ratingCapLoaded(profile.id, caps) && caps?.get(profile.id) == null))
+internal fun profileDeletable(
+    profile: UserProfile,
+    managedByPrimary: Boolean,
+    caps: Map<Int, ContentRatingCap?>?,
+    channelLimits: Map<Int, LiveChannelLimit>?
+): Boolean = !profile.isPrimary && (managedByPrimary || hasNoLimit(profile.id, caps, channelLimits))
+
+/**
+ * Whether profile [profileId] has neither a rating cap nor a Live TV channel limit (Spec 220 D10). One that has not
+ * loaded, or a channel limit that cannot be read, counts as a limit.
+ */
+private fun hasNoLimit(profileId: Int, caps: Map<Int, ContentRatingCap?>?, channelLimits: Map<Int, LiveChannelLimit>?): Boolean =
+    ratingCapLoaded(profileId, caps) && caps?.get(profileId) == null && channelLimits?.get(profileId)?.limited == false
 
 /**
  * The cap an editor save writes: with [RatingLimitAccess.EDIT] always the draft's [cap] (stored
@@ -92,13 +110,13 @@ internal fun ratingCapLoaded(profileId: Int, caps: Map<Int, ContentRatingCap?>?)
 
 /**
  * D10: Add profile, unless [managedByPrimary] (as for [profileDeletable]), only while no profile on
- * this TV has a limit (a new profile starts unlimited). Fails closed until every listed profile's
- * cap has loaded.
+ * this TV has a limit ([hasNoLimit]; a new profile starts unlimited). Fails closed until every listed
+ * profile's limits have loaded.
  */
 internal fun showAddProfile(
     canAddProfile: Boolean,
     managedByPrimary: Boolean,
     profiles: List<UserProfile>,
-    caps: Map<Int, ContentRatingCap?>?
-): Boolean = canAddProfile &&
-    (managedByPrimary || profiles.all { ratingCapLoaded(it.id, caps) && caps?.get(it.id) == null })
+    caps: Map<Int, ContentRatingCap?>?,
+    channelLimits: Map<Int, LiveChannelLimit>?
+): Boolean = canAddProfile && (managedByPrimary || profiles.all { hasNoLimit(it.id, caps, channelLimits) })

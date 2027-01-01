@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import com.nuvio.tv.core.util.appDirectionParagraph
 
 /** Hard ceiling for next-episode stream search to prevent hanging forever. */
 private const val NEXT_EPISODE_HARD_TIMEOUT_MS = 120_000L
@@ -107,11 +108,13 @@ internal fun PlayerRuntimeController.showEpisodesPanel() {
     _uiState.update {
         it.copy(
             showEpisodesPanel = true,
+            episodePickerByViewerSwitch = false,
             showControls = true,
             showAudioOverlay = false,
             showSubtitleOverlay = false,
             showSubtitleTimingDialog = false,
             showSpeedPanel = false,
+            showSleepPanel = false,
             showChaptersPanel = false,
             showMoreDialog = false
         )
@@ -136,6 +139,7 @@ internal fun PlayerRuntimeController.showSourcesPanel() {
             showSubtitleOverlay = false,
             showSubtitleTimingDialog = false,
             showSpeedPanel = false,
+            showSleepPanel = false,
             showChaptersPanel = false,
             showMoreDialog = false,
             showEpisodesPanel = false,
@@ -335,7 +339,9 @@ private fun mergeSourceStreams(cached: List<Stream>, fresh: List<Stream>): List<
 }
 
 private fun Stream.mergeKey(): String =
-    infoHash?.lowercase()?.let { hash -> "$addonName|$hash:${fileIdx ?: ""}" }
+    // Spec 163 U3c: a built-in Usenet row has no URL; its release handle tells the rows apart.
+    usenet?.let { "$addonName|${it.targetUrl()}" }
+        ?: infoHash?.lowercase()?.let { hash -> "$addonName|$hash:${fileIdx ?: ""}" }
         ?: "$addonName|${getStreamUrl() ?: externalUrl ?: ytId ?: "${name}:${title}"}"
 
 internal fun PlayerRuntimeController.dismissSourcesPanel() {
@@ -484,6 +490,8 @@ internal fun isP2pPermitted(stream: Stream, p2pEnabled: Boolean): Boolean =
  */
 internal fun isAutoFailoverCandidate(stream: Stream, p2pEnabled: Boolean): Boolean {
     if (stream.isExternal()) return false
+    // Spec 163 U3c (D31): committed like a torrent and opened through the start path; a refusal fails over again.
+    if (stream.usenet != null) return true
     if (stream.isTorrent()) return isP2pPermitted(stream, p2pEnabled) && stream.getEffectiveInfoHash() != null
     val url = stream.getStreamUrl()?.trim() ?: return false
     return url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
@@ -499,7 +507,7 @@ private fun PlayerRuntimeController.rejectedForP2pOff(stream: Stream): Boolean {
     scope.launch {
         android.widget.Toast.makeText(
             context,
-            context.getString(com.nuvio.tv.R.string.torrent_error_p2p_disabled),
+            appDirectionParagraph(textContext.getString(com.nuvio.tv.R.string.torrent_error_p2p_disabled)),
             android.widget.Toast.LENGTH_SHORT
         ).show()
     }
@@ -545,6 +553,15 @@ private fun PlayerRuntimeController.resetPerStreamSwitchState(resetFailoverBudge
             detectedFrameRateSource = null
         )
     }
+}
+
+/**
+ * [resetPerStreamSwitchState] for another source of the same title (HTTP, torrent or Usenet). The old source's subtitle
+ * state goes too, on both engines: only ExoPlayer's start clears it itself. The start restores the title's choice.
+ */
+internal fun PlayerRuntimeController.resetForSourceSwitch(resetFailoverBudget: Boolean) {
+    resetPerStreamSwitchState(resetFailoverBudget)
+    resetAddonSubtitleStateForNewStream()
 }
 
 private fun PlayerRuntimeController.applySelectedStreamState(
@@ -617,6 +634,12 @@ private fun PlayerRuntimeController.persistSelectedStreamForReuse(
     headers: Map<String, String>
 ) {
     val key = streamCacheKey ?: return
+    // Spec 163 D26: a Usenet play is never this title's last link (its URL is a session capability), and it clears
+    // the saved one, so Reuse last link does not go back to a source the user moved away from.
+    if (stream.usenet != null) {
+        scope.launch { streamLinkCacheDataStore.evict(key) }
+        return
+    }
     val streamName = (stream.name?.takeIf { it.isNotBlank() } ?: stream.addonName).takeIf { it.isNotBlank() }
         ?: title
 
@@ -672,9 +695,9 @@ private fun PlayerRuntimeController.openExternalStreamInBrowser(
     if (externalUrl.isNullOrBlank()) {
         _uiState.update {
             if (fromEpisodePanel) {
-                it.copy(episodeStreamsError = context.getString(com.nuvio.tv.R.string.player_stream_error_invalid_external_url))
+                it.copy(episodeStreamsError = textContext.getString(com.nuvio.tv.R.string.player_stream_error_invalid_external_url))
             } else {
-                it.copy(sourceStreamsError = context.getString(com.nuvio.tv.R.string.player_stream_error_invalid_external_url))
+                it.copy(sourceStreamsError = textContext.getString(com.nuvio.tv.R.string.player_stream_error_invalid_external_url))
             }
         }
         return true
@@ -703,12 +726,13 @@ private fun PlayerRuntimeController.openExternalStreamInBrowser(
                 )
             }
         }
+        leaveHeldEndForSleep()
     }.onFailure { error ->
         _uiState.update {
             if (fromEpisodePanel) {
-                it.copy(episodeStreamsError = error.message ?: context.getString(com.nuvio.tv.R.string.player_stream_error_open_external_link_failed))
+                it.copy(episodeStreamsError = error.message ?: textContext.getString(com.nuvio.tv.R.string.player_stream_error_open_external_link_failed))
             } else {
-                it.copy(sourceStreamsError = error.message ?: context.getString(com.nuvio.tv.R.string.player_stream_error_open_external_link_failed))
+                it.copy(sourceStreamsError = error.message ?: textContext.getString(com.nuvio.tv.R.string.player_stream_error_open_external_link_failed))
             }
         }
     }
@@ -721,14 +745,23 @@ private fun PlayerRuntimeController.openExternalStreamInBrowser(
  * [resetFailoverBudget]: true for a Sources-panel pick, a Retry's switch and the like (fresh
  * dead-source failover budget); the automatic failover (advanceToNextLiveSource), the box's Next
  * source and the link refresh pass false so the MAX_DEAD_SOURCE_FAILOVERS count survives the switch.
+ * [fromPanel]: a Sources-panel pick (the PlayerEvent handler); every other caller passes false
+ * (Spec 163 D29: only a panel pick of a Usenet row opens before the switch).
  */
 @androidx.annotation.OptIn(UnstableApi::class)
 internal fun PlayerRuntimeController.switchToSourceStream(
     stream: Stream,
     handPicked: Boolean,
-    resetFailoverBudget: Boolean = true
+    resetFailoverBudget: Boolean = true,
+    fromPanel: Boolean
 ) {
     if (rejectedForP2pOff(stream)) return
+    // Spec 163 U3c: a panel pick of a Usenet row opens first; this switch then runs again with the opened copy.
+    if (fromPanel && openUsenetForPanelPick(stream, currentSeason, currentEpisode, fromEpisodePanel = false) { opened ->
+            switchToSourceStream(opened, handPicked, resetFailoverBudget, fromPanel = true)
+        }
+    ) return
+    cancelUsenetResolve()
     sourceStreamsScope?.cancel()
     sourceStreamsScope = null
     sourceStreamsJob = null
@@ -740,10 +773,14 @@ internal fun PlayerRuntimeController.switchToSourceStream(
         switchToTorrentSourceStream(stream, handPicked, resetFailoverBudget)
         return
     }
+    if (stream.isUnopenedUsenet()) {
+        switchToUsenetSourceStream(stream, handPicked, resetFailoverBudget)
+        return
+    }
 
     val url = stream.getStreamUrl()
     if (url.isNullOrBlank()) {
-        _uiState.update { it.copy(sourceStreamsError = context.getString(com.nuvio.tv.R.string.player_stream_error_invalid_url)) }
+        _uiState.update { it.copy(sourceStreamsError = textContext.getString(com.nuvio.tv.R.string.player_stream_error_invalid_url)) }
         return
     }
     // Spec 75 D4: a start from the player's own list had no Stream-screen search of its own; cleared
@@ -772,12 +809,13 @@ internal fun PlayerRuntimeController.switchToSourceStream(
         url = url,
         headers = newHeaders
     )
+    takeUsenetSessionFor(stream)
     val playbackUrl = currentStreamUrl
     val playbackHeaders = currentHeaders
     persistSelectedStreamForReuse(stream = stream, url = playbackUrl, headers = playbackHeaders)
 
     // Reset stream-state error flags for the new stream.
-    resetPerStreamSwitchState(resetFailoverBudget)
+    resetForSourceSwitch(resetFailoverBudget)
 
     _uiState.update {
         it.copy(
@@ -873,7 +911,7 @@ private fun PlayerRuntimeController.switchToTorrentSourceStream(
     val resumeSeededFromLivePosition = seedSourceSwitchResumeFromLivePosition()
     resetLoadingOverlayForNewStream()
     releasePlayer(flushPlaybackState = false)
-    resetPerStreamSwitchState(resetFailoverBudget)
+    resetForSourceSwitch(resetFailoverBudget)
     _uiState.update {
         it.copy(
             isBuffering = true,
@@ -896,6 +934,7 @@ private fun PlayerRuntimeController.switchToTorrentSourceStream(
         )
     }
     applyStreamMetadata(stream)
+    takeUsenetSessionFor(stream)
     currentFilename = switchedStreamFilename(stream.behaviorHints?.filename, url = null)
     showStreamSourceIndicator(stream)
     resetPostPlayOverlayState(clearEpisode = false)
@@ -908,6 +947,108 @@ private fun PlayerRuntimeController.switchToTorrentSourceStream(
         )
     )
     persistTorrentStreamForReuse(stream)
+}
+
+/**
+ * The Episodes panel's episode now, as [applyEpisodeSwitchState] would read it: a Usenet panel pick opens for it and
+ * switches to it later, so it is pinned at the pick (the panel may show another episode by the time the engine answers).
+ */
+private fun PlayerRuntimeController.panelEpisodeAtPick(): Video {
+    val state = _uiState.value
+    return state.episodes.firstOrNull { it.id == state.episodeStreamsForVideoId } ?: Video(
+        id = state.episodeStreamsForVideoId ?: currentVideoId.orEmpty(),
+        title = state.episodeStreamsTitle ?: currentEpisodeTitle.orEmpty(),
+        released = null,
+        thumbnail = null,
+        season = state.episodeStreamsSeason ?: currentSeason,
+        episode = state.episodeStreamsEpisode ?: currentEpisode,
+        overview = null
+    )
+}
+
+/**
+ * Spec 163 U3c (D29-D31): an automatic or box pick of a Usenet row, committed as [switchToTorrentSourceStream] commits a
+ * torrent (old stream torn down, the row's state applied), then opened through the start path ([launchUsenetStream]),
+ * whose failure is this row's.
+ */
+@androidx.annotation.OptIn(UnstableApi::class)
+private fun PlayerRuntimeController.switchToUsenetSourceStream(
+    stream: Stream,
+    handPicked: Boolean,
+    resetFailoverBudget: Boolean
+) {
+    val handle = stream.usenet?.handle ?: return
+    stepSourcesFoundMs = null // Spec 75 D4, as switchToSourceStream
+    currentStreamHandPicked = handPicked
+    stopTorrentStream()
+    nextEpisodeAutoPlayJob?.cancel()
+    nextEpisodeAutoPlayJob = null
+    flushPlaybackSnapshotForSwitchOrExit()
+    val resumeSeededFromLivePosition = seedSourceSwitchResumeFromLivePosition()
+    resetLoadingOverlayForNewStream()
+    releasePlayer(flushPlaybackState = false)
+    resetForSourceSwitch(resetFailoverBudget)
+    _uiState.update {
+        it.copy(
+            isBuffering = true,
+            error = null,
+            currentStreamName = stream.name ?: stream.addonName,
+            currentStreamUrl = "",
+            currentStreamInfoHash = null,
+            currentStreamFileIdx = null,
+            currentStreamAddonName = stream.addonName,
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            selectedAudioTrackIndex = -1,
+            selectedSubtitleTrackIndex = -1,
+            chapters = emptyList(),
+            showChaptersPanel = false,
+            showSourcesPanel = false,
+            isLoadingSourceStreams = false,
+            sourceStreamsError = null,
+            isTorrentStream = false
+        )
+    }
+    applyStreamMetadata(stream)
+    takeUsenetSessionFor(stream)
+    currentFilename = switchedStreamFilename(stream.behaviorHints?.filename, url = null)
+    showStreamSourceIndicator(stream)
+    resetPostPlayOverlayState(clearEpisode = false)
+    persistSelectedStreamForReuse(stream = stream, url = "", headers = emptyMap())
+    launchUsenetStream(
+        handle,
+        loadSavedProgress = PlayerStartPosition.readsSavedResumeOnSwitch(
+            resumeSeededFromLivePosition,
+            startFromBeginningPending
+        )
+    )
+}
+
+/** [switchToUsenetSourceStream] for an episode switch: committed as [switchToTorrentEpisodeStream] commits a torrent. */
+private fun PlayerRuntimeController.switchToUsenetEpisodeStream(
+    stream: Stream,
+    forcedTargetVideo: Video?,
+    isAutoPlay: Boolean,
+    handPicked: Boolean
+) {
+    val handle = stream.usenet?.handle ?: return
+    stepSourcesFoundMs = null // Spec 75 D4, as switchToSourceStream
+    currentStreamHandPicked = handPicked
+    consecutiveAutoPlayCount = nextConsecutiveAutoPlayCount(
+        currentCount = consecutiveAutoPlayCount,
+        isAutoPlay = isAutoPlay
+    )
+    stopTorrentStream()
+    beginEpisodeSwitch()
+    resetLoadingOverlayForNewStream()
+    releasePlayer(flushPlaybackState = false)
+    applyStreamMetadata(stream)
+    takeUsenetSessionFor(stream)
+    currentFilename = switchedStreamFilename(stream.behaviorHints?.filename, url = null)
+    // Sets the new episode (currentSeason/currentEpisode), which the open below is for.
+    applyEpisodeSwitchState(stream, forcedTargetVideo, playbackUrl = "", isTorrent = false)
+    persistSelectedStreamForReuse(stream = stream, url = "", headers = emptyMap())
+    launchUsenetStream(handle, loadSavedProgress = true)
 }
 
 private fun PlayerRuntimeController.switchToTorrentEpisodeStream(
@@ -928,6 +1069,7 @@ private fun PlayerRuntimeController.switchToTorrentEpisodeStream(
     resetLoadingOverlayForNewStream()
     releasePlayer(flushPlaybackState = false)
     applyStreamMetadata(stream)
+    takeUsenetSessionFor(stream)
     currentFilename = switchedStreamFilename(stream.behaviorHints?.filename, url = null)
     applyEpisodeSwitchState(stream, forcedTargetVideo, playbackUrl = "", isTorrent = true)
     launchTorrentSourceStream(stream, infoHash, loadSavedProgress = true)
@@ -1005,9 +1147,12 @@ internal fun PlayerRuntimeController.buildEpisodeRequestKey(type: String, video:
 }
 
 internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRefresh: Boolean) {
+    // Spec 163 U3c: browsing the Episodes panel drops its Usenet pick still opening (pinned to the episode it was made
+    // on), whose end would otherwise clear this load's spinner.
+    if (usenetResolveFromEpisodePanel) cancelUsenetResolve()
     val type = contentType
     if (type.isNullOrBlank()) {
-        _uiState.update { it.copy(episodeStreamsError = context.getString(com.nuvio.tv.R.string.player_stream_error_missing_content_type)) }
+        _uiState.update { it.copy(episodeStreamsError = textContext.getString(com.nuvio.tv.R.string.player_stream_error_missing_content_type)) }
         return
     }
 
@@ -1140,14 +1285,33 @@ internal fun PlayerRuntimeController.reloadEpisodeStreams() {
     }
 }
 
-/** [handPicked]: the Episodes panel's stream row (Spec 131 D4); an automatic episode pick is not. */
+/**
+ * [handPicked]: the Episodes panel's stream row (Spec 131 D4); an automatic episode pick is not.
+ * [fromPanel]: an Episodes-panel pick (the PlayerEvent handler); every other caller passes false
+ * (Spec 163 D29: only a panel pick of a Usenet row opens before the switch).
+ */
 internal fun PlayerRuntimeController.switchToEpisodeStream(
     stream: Stream,
     forcedTargetVideo: Video? = null,
     isAutoPlay: Boolean = false,
-    handPicked: Boolean
+    handPicked: Boolean,
+    fromPanel: Boolean
 ) {
     if (rejectedForP2pOff(stream)) return
+    // Spec 163 U3c: a panel pick of a Usenet row opens first, for the episode this switch plays (as
+    // applyEpisodeSwitchState picks it).
+    if (fromPanel) {
+        val target = forcedTargetVideo ?: panelEpisodeAtPick()
+        if (openUsenetForPanelPick(
+                stream,
+                season = target.season,
+                episode = target.episode,
+                fromEpisodePanel = true
+            // The episode it opened for, whatever the panel shows by the time the engine answers.
+            ) { opened -> switchToEpisodeStream(opened, target, isAutoPlay, handPicked, fromPanel = true) }
+        ) return
+    }
+    cancelUsenetResolve()
     if (openExternalStreamInBrowser(stream = stream, fromEpisodePanel = true)) {
         return
     }
@@ -1156,10 +1320,14 @@ internal fun PlayerRuntimeController.switchToEpisodeStream(
         switchToTorrentEpisodeStream(stream, forcedTargetVideo, isAutoPlay, handPicked)
         return
     }
+    if (stream.isUnopenedUsenet()) {
+        switchToUsenetEpisodeStream(stream, forcedTargetVideo, isAutoPlay, handPicked)
+        return
+    }
 
     val url = stream.getStreamUrl()
     if (url.isNullOrBlank()) {
-        _uiState.update { it.copy(episodeStreamsError = context.getString(com.nuvio.tv.R.string.player_stream_error_invalid_url)) }
+        _uiState.update { it.copy(episodeStreamsError = textContext.getString(com.nuvio.tv.R.string.player_stream_error_invalid_url)) }
         return
     }
     stepSourcesFoundMs = null // Spec 75 D4, as switchToSourceStream
@@ -1199,8 +1367,8 @@ internal fun PlayerRuntimeController.switchToEpisodeStream(
     // nt13: the URL and headers are final here, the outgoing stream is already
     // stopped, and the player is still ~1.3-3.1 s away from opening the
     // datasource (measured across five transitions, 27 Jul 2026). Start chunk 0
-    // into that gap. Fresh presses deliberately do not call this, so every
-    // capture carries its own control arm.
+    // into that gap. A fresh press has no settings to go by yet: initializePlayer
+    // asks for its chunk 0 (prestartFirstChunk).
     //
     // nt14: the settings push must happen first. initializePlayer does it too,
     // but that runs after this point, so without it the pre-start keys its
@@ -1217,7 +1385,9 @@ internal fun PlayerRuntimeController.switchToEpisodeStream(
     // on a transition. Stale settings (changed mid-session, before the next
     // initializePlayer) key the session on the wrong geometry, the player
     // declines to adopt it, and the path falls back to opening as it always did.
-    lastAppliedPlayerSettings?.let { cachedSettings ->
+    // Spec 163 U5 (H1): never for a Usenet row's engine URL (the engine owns its read-ahead; the factory learns that
+    // URL only at takeUsenetSessionFor below).
+    lastAppliedPlayerSettings?.takeIf { stream.usenet == null }?.let { cachedSettings ->
         applyMediaSourceFactorySettings(cachedSettings)
         runCatching {
             mediaSourceFactory.prestartChunk0(
@@ -1235,6 +1405,7 @@ internal fun PlayerRuntimeController.switchToEpisodeStream(
         url = url,
         headers = newHeaders
     )
+    takeUsenetSessionFor(stream)
     val playbackUrl = currentStreamUrl
     val playbackHeaders = currentHeaders
     applyEpisodeSwitchState(stream, forcedTargetVideo, playbackUrl = playbackUrl, isTorrent = false)
@@ -1255,15 +1426,25 @@ internal fun PlayerRuntimeController.switchToEpisodeStream(
 }
 
 /**
- * First step of every in-player episode switch (HTTP and torrent): stop the old
- * episode's jobs and save its progress while its player still exists.
+ * A subtitle delay belongs to one video (A8 Y1-7): a new source for it keeps the delay, another video starts at 0.
+ * The target episode's own saved delay is then restored by its start (prepareTrackChoiceForStart, Startup.kt).
  */
-private fun PlayerRuntimeController.beginEpisodeSwitch() {
+internal fun subtitleDelayMsAfterSwitch(currentDelayMs: Int, fromVideoId: String?, toVideoId: String?): Int =
+    if (fromVideoId == toVideoId) currentDelayMs else 0
+
+/**
+ * First step of every in-player episode switch (HTTP and torrent): stop the old
+ * episode's jobs and save its progress while its player still exists (a save still waiting
+ * after a seek is dropped: this one covers it).
+ */
+internal fun PlayerRuntimeController.beginEpisodeSwitch() {
     cancelEpisodeStreamsFetch()
     nextEpisodeAutoPlayJob?.cancel()
     nextEpisodeAutoPlayJob = null
     stillWatchingPromptJob?.cancel()
     stillWatchingPromptJob = null
+    seekProgressSyncJob?.cancel()
+    seekProgressSyncJob = null
     flushPlaybackSnapshotForSwitchOrExit()
 }
 
@@ -1274,7 +1455,7 @@ private fun PlayerRuntimeController.beginEpisodeSwitch() {
  * only), next-episode, parental and skip data. [playbackUrl] is "" for a torrent until
  * TorrServer resolves it.
  */
-private fun PlayerRuntimeController.applyEpisodeSwitchState(
+internal fun PlayerRuntimeController.applyEpisodeSwitchState(
     stream: Stream,
     forcedTargetVideo: Video?,
     playbackUrl: String,
@@ -1289,13 +1470,29 @@ private fun PlayerRuntimeController.applyEpisodeSwitchState(
     deadSourceRowKeys.clear()
     // Spec 57 D4: "Start from beginning" was for the episode it was chosen on.
     startFromBeginningPending = false
+    // Here, not per player build: a rebuild or source switch is still the same viewing (Spec 204 L4-13).
+    hasMarkedCurrentEpisodeCompleted = false
+    // The new episode has drawn nothing yet. On the HTTP path the player is stopped, not rebuilt, and keeps the
+    // old position until initializePlayer: no save before then (an exit's too) may write it to this episode.
+    hasRenderedFirstFrame = false
     // A position carried from the old episode must not become this one's start
     // position (it outranks the saved resume at Exo init, Spec 37 / A5-23).
     _uiState.update { it.copy(pendingSeekPosition = null) }
     // Reset stream-state error flags for the new stream.
     resetPerStreamSwitchState(resetFailoverBudget = true)
 
-    currentVideoId = targetVideo?.id ?: _uiState.value.episodeStreamsForVideoId ?: currentVideoId
+    val nextVideoId = targetVideo?.id ?: _uiState.value.episodeStreamsForVideoId ?: currentVideoId
+    // A8 Y1-7 (ysosrs c113f7eb5): the subtitle delay belongs to the episode it was set on. Not through
+    // setSubtitleDelayMs: that saves the delay under currentVideoId, still the old episode here.
+    val subtitleDelayMs = subtitleDelayMsAfterSwitch(_uiState.value.subtitleDelayMs, currentVideoId, nextVideoId)
+    if (subtitleDelayMs != _uiState.value.subtitleDelayMs) {
+        subtitleDelayUs.set(subtitleDelayMs.toLong() * 1000L)
+        if (isUsingMpvEngine()) mpvView?.setSubtitleDelayMs(subtitleDelayMs)
+        _uiState.update { it.copy(subtitleDelayMs = subtitleDelayMs) }
+    }
+    // Another video: its saved delay is read at its start, also on a return to one read before.
+    if (nextVideoId != currentVideoId) trackSelection.subtitleDelayLoadedFor = null
+    currentVideoId = nextVideoId
     currentSeason = targetVideo?.season ?: _uiState.value.episodeStreamsSeason ?: currentSeason
     currentEpisode = targetVideo?.episode ?: _uiState.value.episodeStreamsEpisode ?: currentEpisode
     currentEpisodeTitle = targetVideo?.title ?: _uiState.value.episodeStreamsTitle ?: currentEpisodeTitle
@@ -1353,10 +1550,12 @@ private fun PlayerRuntimeController.applyEpisodeSwitchState(
     fetchSkipIntervals(contentId, currentSeason, currentEpisode)
 }
 
-internal fun PlayerRuntimeController.showEpisodeStreamPicker(video: Video, forceRefresh: Boolean = true) {
+/** [byViewer]: the viewer's own Next or Previous opened it, not an automatic next episode. */
+internal fun PlayerRuntimeController.showEpisodeStreamPicker(video: Video, forceRefresh: Boolean, byViewer: Boolean) {
     _uiState.update {
         it.copy(
             showEpisodesPanel = true,
+            episodePickerByViewerSwitch = byViewer,
             showEpisodeStreams = true,
             showSourcesPanel = false,
             showControls = true,
@@ -1364,6 +1563,7 @@ internal fun PlayerRuntimeController.showEpisodeStreamPicker(video: Video, force
             showSubtitleOverlay = false,
             showSubtitleTimingDialog = false,
             showSpeedPanel = false,
+            showSleepPanel = false,
             showChaptersPanel = false,
             showMoreDialog = false,
             episodesSelectedSeason = video.season ?: it.episodesSelectedSeason
@@ -1421,7 +1621,10 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
         )
     }
 
+    // Spec 163 U3c: the press wins over a panel pick still opening (its switch would cancel this job).
+    cancelUsenetResolve()
     nextEpisodeAutoPlayJob?.cancel()
+    nextEpisodeByViewer = userInitiated
     nextEpisodeAutoPlayJob = scope.launch {
         try {
             val pick = pickEpisodeStream(nextVideo, type, nextEpisodePressElapsedMs, "NEXT_EPISODE_STREAMS_SETTLED")
@@ -1432,7 +1635,7 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
                         postPlayDismissedForCurrentEpisode = true,
                     )
                 }
-                showEpisodeStreamPicker(video = nextVideo, forceRefresh = pick.forceRefresh)
+                showEpisodeStreamPicker(video = nextVideo, forceRefresh = pick.forceRefresh, byViewer = userInitiated)
                 return@launch
             }
             val streamToPlay = (pick as EpisodeStreamPick.Picked).stream
@@ -1482,7 +1685,8 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
                 stream = streamToPlay,
                 forcedTargetVideo = nextVideo,
                 isAutoPlay = !userInitiated,
-                handPicked = false
+                handPicked = false,
+                fromPanel = false
             )
         } catch (e: CancellationException) {
             throw e
@@ -1493,7 +1697,7 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
                     postPlayDismissedForCurrentEpisode = true,
                 )
             }
-            showEpisodeStreamPicker(video = nextVideo, forceRefresh = false)
+            showEpisodeStreamPicker(video = nextVideo, forceRefresh = false, byViewer = userInitiated)
         }
     }
 }
@@ -1519,6 +1723,7 @@ internal fun PlayerRuntimeController.playPreviousEpisode() {
     android.util.Log.i("TTFF_STAGE", "PREVIOUS_EPISODE_PRESS season=${target.season} episode=${target.episode}")
     _uiState.update { it.copy(previousEpisodeSearch = info, postPlayMode = null) }
 
+    cancelUsenetResolve() // as playNextEpisode
     nextEpisodeAutoPlayJob?.cancel()
     nextEpisodeAutoPlayJob = scope.launch {
         try {
@@ -1528,19 +1733,25 @@ internal fun PlayerRuntimeController.playPreviousEpisode() {
                     // As Next: the episode's own runtime, set only once it is really switching.
                     target.runtime?.let { expectedRuntimeMinutes = it }
                     _uiState.update { it.copy(previousEpisodeSearch = null, playbackEnded = false) }
-                    switchToEpisodeStream(stream = pick.stream, forcedTargetVideo = target, isAutoPlay = false, handPicked = false)
+                    switchToEpisodeStream(
+                        stream = pick.stream,
+                        forcedTargetVideo = target,
+                        isAutoPlay = false,
+                        handPicked = false,
+                        fromPanel = false
+                    )
                 }
                 is EpisodeStreamPick.Picker -> {
                     // As Next: no Next card over the sources panel.
                     _uiState.update { it.copy(previousEpisodeSearch = null, postPlayDismissedForCurrentEpisode = true) }
-                    showEpisodeStreamPicker(video = target, forceRefresh = pick.forceRefresh)
+                    showEpisodeStreamPicker(video = target, forceRefresh = pick.forceRefresh, byViewer = true)
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             _uiState.update { it.copy(previousEpisodeSearch = null, postPlayDismissedForCurrentEpisode = true) }
-            showEpisodeStreamPicker(video = target, forceRefresh = false)
+            showEpisodeStreamPicker(video = target, forceRefresh = false, byViewer = true)
         } finally {
             // Cancelled (Next press, source switch, exit): drop the card. Only this press sets it,
             // and a second press is ignored while it is set, so the value here is always ours.
@@ -1697,6 +1908,7 @@ private suspend fun PlayerRuntimeController.pickEpisodeStream(
                 },
                 failures = failures,
                 hiddenKeys = hiddenKeysOf(allStreams),
+                p2pEnabled = allowTorrents,
                 identity = identity,
                 continuation = continuation,
                 preferred = preferred,
@@ -1724,6 +1936,7 @@ private suspend fun PlayerRuntimeController.pickEpisodeStream(
                 preferredBingeGroup = currentStreamBingeGroup.takeIf { continuation != null },
                 failures = failures,
                 hiddenKeys = hiddenKeysOf(allStreams),
+                p2pEnabled = allowTorrents,
                 identity = identity,
                 continuation = continuation,
                 preferred = preferred,

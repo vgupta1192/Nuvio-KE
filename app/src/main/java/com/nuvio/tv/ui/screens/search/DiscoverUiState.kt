@@ -19,6 +19,10 @@ data class DiscoverUiState(
     val discoverHasMore: Boolean = true,
     /** Skip for the next Discover page: the last page's CatalogRow.nextSkip (skip + received count). */
     val discoverNextSkip: Int = 0,
+    /** Why Discover has nothing to show: the first page (or, with no catalog, the addon read) failed. "" = no detail. */
+    val discoverError: String? = null,
+    /** Next pages that failed in a row since the last page that landed. */
+    val discoverPageFailures: Int = 0,
     val catalogTypeSuffixEnabled: Boolean = true,
     /** The Card shape setting: Landscape = true overrides every card, else each card its addon's shape (Spec 41 D1/D2). */
     val landscapePostersEnabled: Boolean = false

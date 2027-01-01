@@ -8,8 +8,8 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.preferencesDataStore
 import com.nuvio.tv.R
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.domain.model.UserProfile
 import kotlinx.serialization.Serializable
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -20,17 +20,20 @@ import kotlinx.serialization.json.Json
 import javax.inject.Inject
 import javax.inject.Singleton
 
-private val Context.profileDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "profile_settings",
-    corruptionHandler = loggedResetCorruptionHandler("profile_settings")
-)
+private const val STORE_NAME = "profile_settings"
 
+/**
+ * The profile list, the active profile and the picker's switches: one device-wide file, opened through
+ * [ProfileDataStoreFactory] for its shadow copy (Spec 201 L14-03: a damaged file no longer drops every extra profile).
+ */
 @Singleton
 class ProfileDataStore @Inject constructor(
     @param:ApplicationContext private val context: Context,
-    private val wireJson: Json
+    private val wireJson: Json,
+    factory: ProfileDataStoreFactory
 ) {
-    private val dataStore = context.profileDataStore
+    // Profile 1's file name is the bare store name.
+    private val dataStore: DataStore<Preferences> = factory.get(1, STORE_NAME)
 
     private val profilesJsonKey = stringPreferencesKey("profiles_json")
     private val activeProfileIdKey = ACTIVE_PROFILE_ID_KEY
@@ -129,7 +132,7 @@ class ProfileDataStore @Inject constructor(
 
     private fun defaultPrimaryProfile() = UserProfile(
         id = 1,
-        name = context.getString(R.string.profile_default_name, 1),
+        name = context.appLanguageContext().getString(R.string.profile_default_name, 1),
         avatarColorHex = "#1E88E5"
     )
 

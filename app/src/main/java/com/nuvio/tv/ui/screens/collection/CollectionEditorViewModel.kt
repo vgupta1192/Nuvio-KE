@@ -1,12 +1,15 @@
 package com.nuvio.tv.ui.screens.collection
 
 import android.content.Context
+import android.os.Bundle
+import android.util.Log
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.nuvio.tv.R
 import com.nuvio.tv.core.sync.CollectionSyncService
 import com.nuvio.tv.core.tmdb.TmdbCollectionSourceResolver
+import com.nuvio.tv.core.util.appLanguageContext
 import dagger.hilt.android.qualifiers.ApplicationContext
 import com.nuvio.tv.data.remote.api.TmdbCollectionSearchResult
 import com.nuvio.tv.data.remote.api.TmdbCompanySearchResult
@@ -35,6 +38,9 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import javax.inject.Inject
 
 data class CollectionEditorUiState(
@@ -112,7 +118,7 @@ data class TmdbPresetSource(
 @HiltViewModel
 class CollectionEditorViewModel @Inject constructor(
     @param:ApplicationContext private val appContext: Context,
-    savedStateHandle: SavedStateHandle,
+    private val savedStateHandle: SavedStateHandle,
     private val collectionsDataStore: CollectionsDataStore,
     private val addonRepository: AddonRepository,
     private val tmdbCollectionSourceResolver: TmdbCollectionSourceResolver,
@@ -149,6 +155,7 @@ class CollectionEditorViewModel @Inject constructor(
     }
 
     init {
+        savedStateHandle.setSavedStateProvider(DRAFT_KEY) { savedDraft() }
         loadData()
         viewModelScope.launch {
             layoutPreferenceDataStore.modernLandscapePostersEnabled
@@ -157,7 +164,7 @@ class CollectionEditorViewModel @Inject constructor(
         }
     }
 
-    private fun string(resId: Int): String = appContext.getString(resId)
+    private fun string(resId: Int): String = appContext.appLanguageContext().getString(resId)
 
     private fun loadData() {
         viewModelScope.launch {
@@ -187,44 +194,71 @@ class CollectionEditorViewModel @Inject constructor(
                 }
             }.toMap()
 
-            if (collectionIdArg.isNotBlank()) {
-                val collections = collectionsDataStore.collections.first()
-                val existing = collections.find { it.id == collectionIdArg }
-                if (existing != null) {
-                    originalCollection = existing
-                    _uiState.update {
-                        it.copy(
-                            isNew = false,
-                            collectionId = existing.id,
-                            title = existing.title,
-                            backdropImageUrl = existing.backdropImageUrl ?: "",
-                            pinToTop = existing.pinToTop,
-                            focusGlowEnabled = existing.focusGlowEnabled,
-                            viewMode = existing.viewMode,
-                            showAllTab = existing.showAllTab,
-                            folders = existing.folders,
-                            availableCatalogs = availableCatalogs,
-                            addonCatalogInfoByKey = addonCatalogInfoByKey,
-                            isLoading = false
-                        )
-                    }
-                    return@launch
-                }
+            val (draft, draftFolder) = restoredDraft()
+            val existing = if (collectionIdArg.isBlank()) {
+                null
+            } else {
+                collectionsDataStore.collections.first().find { it.id == collectionIdArg }
             }
-
+            // A new collection's baseline is the form's own defaults, so they never read as an edit.
+            val original = existing
+                ?: CollectionEditorUiState(collectionId = draft?.id ?: collectionsDataStore.generateId()).draftCollection()
+            val shown = draft ?: original
+            originalCollection = original
+            originalFolder = draftFolder?.let { open -> shown.folders.find { it.id == open.id } ?: emptyFolder(open.id) }
             _uiState.update {
                 it.copy(
-                    isNew = true,
-                    collectionId = collectionsDataStore.generateId(),
+                    isNew = existing == null,
+                    collectionId = shown.id,
+                    title = shown.title,
+                    backdropImageUrl = shown.backdropImageUrl ?: "",
+                    pinToTop = shown.pinToTop,
+                    focusGlowEnabled = shown.focusGlowEnabled,
+                    viewMode = shown.viewMode,
+                    showAllTab = shown.showAllTab,
+                    folders = shown.folders,
+                    editingFolder = draftFolder,
+                    showFolderEditor = draftFolder != null,
                     availableCatalogs = availableCatalogs,
                     addonCatalogInfoByKey = addonCatalogInfoByKey,
                     isLoading = false
                 )
             }
-            // The form's own defaults are the baseline, so they never read as an edit.
-            originalCollection = _uiState.value.draftCollection()
         }
     }
+
+    /**
+     * The unsaved edits, kept over the end of the process (NightlySelfTrim's exit, a kill in the background; Spec 201
+     * L11-03): the collection form and, when open, the folder draft. The TMDB and picker panels come back closed. Empty
+     * with nothing unsaved (a folder open just to look at included), so a later start shows what is stored.
+     */
+    private fun savedDraft(): Bundle {
+        val state = _uiState.value
+        // Killed again before the form loaded: the draft it was started with still counts.
+        if (state.isLoading) return savedStateHandle.get<Bundle>(DRAFT_KEY) ?: Bundle()
+        if (!hasUnsavedCollectionChanges() && !hasUnsavedFolderChanges()) return Bundle()
+        val openFolder = state.editingFolder?.let { Collection(id = OPEN_FOLDER_ID, title = "", folders = listOf(it)) }
+        val draft = gzip(collectionsDataStore.exportToJson(listOfNotNull(state.draftCollection(), openFolder)))
+        if (draft.size > MAX_DRAFT_BYTES) {
+            Log.w(TAG, "collection draft not kept: ${draft.size} bytes")
+            return Bundle()
+        }
+        return Bundle().apply { putByteArray(DRAFT_KEY, draft) }
+    }
+
+    /** [savedDraft]'s collection and open folder, each null when there is none. */
+    private fun restoredDraft(): Pair<Collection?, CollectionFolder?> {
+        val draft = savedStateHandle.get<Bundle>(DRAFT_KEY)?.getByteArray(DRAFT_KEY) ?: return null to null
+        val saved = collectionsDataStore.importFromJson(gunzip(draft))
+        return saved.firstOrNull() to saved.find { it.id == OPEN_FOLDER_ID }?.folders?.firstOrNull()
+    }
+
+    private fun emptyFolder(id: String) = CollectionFolder(
+        id = id,
+        title = "",
+        tileShape = PosterShape.POSTER,
+        sources = emptyList()
+    )
 
     fun setTitle(title: String) {
         _uiState.update { it.copy(title = title) }
@@ -243,12 +277,7 @@ class CollectionEditorViewModel @Inject constructor(
     }
 
     fun addFolder() {
-        val newFolder = CollectionFolder(
-            id = collectionsDataStore.generateId(),
-            title = "",
-            tileShape = PosterShape.POSTER,
-            sources = emptyList()
-        )
+        val newFolder = emptyFolder(collectionsDataStore.generateId())
         originalFolder = newFolder
         _uiState.update {
             it.copy(editingFolder = newFolder, showFolderEditor = true)
@@ -509,6 +538,8 @@ class CollectionEditorViewModel @Inject constructor(
                 tmdbMediaType = mediaType,
                 tmdbMediaBoth = false,
                 tmdbSortBy = sortBy,
+                // Only Custom shows the filters: another mode must not keep ones it cannot show.
+                tmdbFilters = TmdbCollectionFilters(),
                 tmdbCompanyResults = emptyList(),
                 tmdbCollectionResults = emptyList(),
                 tmdbSearchError = null
@@ -545,12 +576,13 @@ class CollectionEditorViewModel @Inject constructor(
         if (query.isBlank()) return
         tmdbSearchJob?.cancel()
         tmdbSearchJob = viewModelScope.launch {
+            _uiState.update { it.copy(tmdbSearchError = null) }
             val results = runCatching { tmdbCollectionSourceResolver.searchCompanies(query) }
                 .onFailure { if (it is CancellationException) throw it }
             _uiState.update {
                 it.copy(
                     tmdbCompanyResults = results.getOrDefault(emptyList()),
-                    tmdbSearchError = results.exceptionOrNull()?.message
+                    tmdbSearchError = results.searchMessage(query)
                 )
             }
         }
@@ -561,16 +593,29 @@ class CollectionEditorViewModel @Inject constructor(
         if (query.isBlank()) return
         tmdbSearchJob?.cancel()
         tmdbSearchJob = viewModelScope.launch {
+            _uiState.update { it.copy(tmdbSearchError = null) }
             val results = runCatching { tmdbCollectionSourceResolver.searchCollections(query) }
                 .onFailure { if (it is CancellationException) throw it }
             _uiState.update {
                 it.copy(
                     tmdbCollectionResults = results.getOrDefault(emptyList()),
-                    tmdbSearchError = results.exceptionOrNull()?.message
+                    tmdbSearchError = results.searchMessage(query)
                 )
             }
         }
     }
+
+    /** The panel's line under a finished search: its failure, "No results" for an empty reply, else none. */
+    private fun Result<List<*>>.searchMessage(query: String): String? = fold(
+        onSuccess = { found ->
+            if (found.isEmpty()) {
+                appContext.appLanguageContext().getString(R.string.search_no_results_query, query)
+            } else {
+                null
+            }
+        },
+        onFailure = { it.message }
+    )
 
     fun addTmdbSource(source: TmdbCollectionSource) {
         if (source.tmdbId != null && source.sourceType in coverMetadataSourceTypes) {
@@ -962,11 +1007,7 @@ class CollectionEditorViewModel @Inject constructor(
                 title = state.title.ifBlank { string(R.string.collection_editor_untitled_collection) }
             )
 
-            if (state.isNew) {
-                collectionsDataStore.addCollection(collection)
-            } else {
-                collectionsDataStore.updateCollection(collection)
-            }
+            collectionsDataStore.addCollection(collection)
             collectionSyncService.triggerPush()
             onComplete()
         }
@@ -1023,6 +1064,21 @@ internal fun CollectionEditorUiState.draftCollection() = Collection(
     showAllTab = showAllTab,
     folders = folders
 )
+
+private const val TAG = "CollectionEditor"
+private const val DRAFT_KEY = "draft"
+
+/** Carries the open folder in the saved draft; no real collection's id (those are UUIDs or an import's non-blank text). */
+private const val OPEN_FOLDER_ID = ""
+
+/** All of the app's saved state shares one 1 MB transaction; past it Android ends the app on its way to the background. */
+private const val MAX_DRAFT_BYTES = 200_000
+
+private fun gzip(text: String): ByteArray = ByteArrayOutputStream()
+    .also { out -> GZIPOutputStream(out).bufferedWriter().use { it.write(text) } }
+    .toByteArray()
+
+private fun gunzip(bytes: ByteArray): String = GZIPInputStream(bytes.inputStream()).bufferedReader().use { it.readText() }
 
 /** Forms write "" where storage holds null; Save stores null. */
 private fun CollectionFolder.withBlankUrlsCleared() = copy(

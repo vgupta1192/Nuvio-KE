@@ -4,8 +4,10 @@ import android.content.Context
 import android.util.Log
 import com.nuvio.tv.core.backup.RestoreDirs
 import com.nuvio.tv.core.network.tls.AddonCertPinKeeper
+import com.nuvio.tv.core.recommendations.WatchNextRowMemory
 import com.nuvio.tv.data.local.ContinueWatchingEnrichmentCache
 import com.nuvio.tv.data.local.MyPhotosStore
+import com.nuvio.tv.data.local.PhoneSubtitleStore
 import com.nuvio.tv.data.local.ProfileDataStore
 import com.nuvio.tv.data.local.ProfileDataStoreFactory
 import com.nuvio.tv.data.local.ProfileLockStateDataStore
@@ -40,6 +42,8 @@ class AccountLocalDataResetService @Inject constructor(
         bestEffort("Failed to clear My photos") { myPhotosStore.deleteAll() }
         // Spec 68 X7: trusted addon certificates go with the account's addons (pins are device-local, D8).
         bestEffort("Failed to clear trusted addon certificates") { addonCertPinKeeper.clear() }
+        // Spec 228: the titles removed in the launcher's row were this account's.
+        bestEffort("Failed to clear the launcher row memory") { WatchNextRowMemory.clear(context.filesDir) }
     }
 
     /** Each step runs even if an earlier one failed; cancellation is rethrown (KT-CONC-03). */
@@ -66,6 +70,8 @@ class AccountLocalDataResetService @Inject constructor(
     // LegacyFeatureDataCleanup at app start, not here.
     // Spec 101 D23: pre-restore copies, a staged restore and temp exports hold the account's
     // data and unsealed keys, so the whole backup work folder goes (manual backups in Downloads stay).
+    // Spec 222 X3-09: subtitle files sent from a phone belong to the profiles that go.
     private fun isAccountFile(file: File): Boolean =
-        file.name == ContinueWatchingEnrichmentCache.CACHE_DIR_NAME || file.name == RestoreDirs.DIR_NAME
+        file.name == ContinueWatchingEnrichmentCache.CACHE_DIR_NAME || file.name == RestoreDirs.DIR_NAME ||
+            file.name == PhoneSubtitleStore.FOLDER
 }

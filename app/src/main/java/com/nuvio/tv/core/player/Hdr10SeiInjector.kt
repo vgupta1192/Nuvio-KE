@@ -9,7 +9,7 @@ package com.nuvio.tv.core.player
  * The read half is proven ([DoviBridge.getRpuStaticMetadata]). This is the
  * write half: build the two SEI NALs once per stream from the RPU's static
  * metadata, and insert them ahead of the first VCL NAL of each stripped
- * length-delimited (MKV) sample.
+ * length-delimited (MKV) keyframe.
  *
  * Byte layouts follow Rec. ITU-T H.265 D.2.28 (mastering_display_colour_volume,
  * payloadType 137) and D.2.35 (content_light_level_info, payloadType 144).

@@ -34,6 +34,16 @@ internal class PlayerMediaSourceFactory(private val context: Context) {
     var nuvioPerformanceModeEnabled: Boolean = PlayerSettings.DEFAULT_NUVIO_PERFORMANCE_MODE_ENABLED
 
     /**
+     * Spec 163 U5 (H1/H2): the built-in Usenet engine's session URL this player plays, set by the controller while one is
+     * open. The engine owns its read-ahead and connections to the news servers (NM `PlayerMediaSourceFactory`: "a second
+     * Java prefetch layer would duplicate memory"), so that URL never takes the chunk session; and it may wait on a news
+     * server before a range's first byte, so it reads with [PlayerPlaybackNetworking.ENGINE_READ_TIMEOUT_SECONDS].
+     */
+    @Volatile var engineStreamUrl: String? = null
+
+    private fun isEngineStream(url: String): Boolean = engineStreamUrl?.let { it == url } == true
+
+    /**
      * How many chunks ParallelRangeDataSource may keep in flight ahead of the read
      * cursor. The pre-nt-tier2 code pinned this to connections+1, which throttled the
      * scheduler to ~1-2 effective concurrent downloads on a remux (measured: 4
@@ -136,9 +146,10 @@ internal class PlayerMediaSourceFactory(private val context: Context) {
         )
         val isHls = resolvedMimeType == MimeTypes.APPLICATION_M3U8
         val isDash = resolvedMimeType == MimeTypes.APPLICATION_MPD
-        val mp4SessionMode = !useParallelConnections && !isHls && !isDash &&
+        val engineStream = isEngineStream(url)
+        val mp4SessionMode = !engineStream && !useParallelConnections && !isHls && !isDash &&
             resolvedMimeType == MimeTypes.VIDEO_MP4
-        val useChunkSessionSource = (useParallelConnections || mp4SessionMode) && !isHls && !isDash
+        val useChunkSessionSource = !engineStream && (useParallelConnections || mp4SessionMode) && !isHls && !isDash
         return ChunkSessionShape(
             resolvedMimeType = resolvedMimeType,
             isHls = isHls,
@@ -191,6 +202,14 @@ internal class PlayerMediaSourceFactory(private val context: Context) {
         ).prestartChunk0(uri)
     }
 
+    /** Spec 204 L3-02: the prewarmed windows first, then [http]. Never for a manifest or the Usenet engine. */
+    internal fun singleConnectionUpstream(
+        http: DataSource.Factory,
+        url: String,
+        manifest: Boolean
+    ): DataSource.Factory =
+        if (manifest || isEngineStream(url)) http else PrewarmedWindowDataSource.Factory(http)
+
     fun createMediaSource(
         context: Context,
         url: String,
@@ -203,7 +222,11 @@ internal class PlayerMediaSourceFactory(private val context: Context) {
         mediaMetadata: androidx.media3.common.MediaMetadata? = null
     ): MediaSource {
         val sanitizedHeaders = sanitizeHeaders(headers)
-        val httpDataSourceFactory = PlayerPlaybackNetworking.createDataSourceFactory(context, sanitizedHeaders)
+        val httpDataSourceFactory = PlayerPlaybackNetworking.createDataSourceFactory(
+            context,
+            sanitizedHeaders,
+            engineReadTimeout = isEngineStream(url)
+        )
 
         val chunkSessionShape = resolveChunkSessionShape(
             url = url,
@@ -271,7 +294,7 @@ internal class PlayerMediaSourceFactory(private val context: Context) {
                 allowContinuationReopen = !mp4SessionMode
             )
         } else {
-            httpDataSourceFactory
+            singleConnectionUpstream(httpDataSourceFactory, url, manifest = isHls || isDash)
         }
 
         // Media-reload sidecar subtitles share this factory: foreign-site ones open without the

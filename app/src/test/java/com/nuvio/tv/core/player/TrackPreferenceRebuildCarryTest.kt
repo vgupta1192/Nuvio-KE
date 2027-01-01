@@ -103,28 +103,10 @@ class TrackPreferenceRebuildCarryTest {
     }
 
     @Test
-    fun `seed decision never clobbers an occupied carry channel`() {
-        val state = PlayerUiState(
-            subtitleTracks = listOf(internalSub(0, "2:1")),
-            selectedSubtitleTrackIndex = 0
-        )
-
-        val seed = buildRebuildCarrySeed(
-            state = state,
-            subtitlesDeliberatelyDisabled = false,
-            channelOccupied = true,
-            streamUrl = "https://stream.example/file.mkv"
-        )
-
-        assertNull(seed)
-    }
-
-    @Test
     fun `seed decision no-ops when nothing is worth carrying`() {
         val seed = buildRebuildCarrySeed(
             state = PlayerUiState(),
             subtitlesDeliberatelyDisabled = false,
-            channelOccupied = false,
             streamUrl = "https://stream.example/file.mkv"
         )
 
@@ -146,7 +128,6 @@ class TrackPreferenceRebuildCarryTest {
         val seed = buildRebuildCarrySeed(
             state = state,
             subtitlesDeliberatelyDisabled = false,
-            channelOccupied = false,
             streamUrl = "https://stream.example/file.mkv"
         )
 
@@ -166,7 +147,6 @@ class TrackPreferenceRebuildCarryTest {
         val seed = buildRebuildCarrySeed(
             state = state,
             subtitlesDeliberatelyDisabled = false,
-            channelOccupied = false,
             streamUrl = "https://stream.example/file.mkv"
         )
 
@@ -184,7 +164,6 @@ class TrackPreferenceRebuildCarryTest {
         val seed = buildRebuildCarrySeed(
             state = state,
             subtitlesDeliberatelyDisabled = false,
-            channelOccupied = false,
             streamUrl = "https://stream.example/file.mkv"
         )
 

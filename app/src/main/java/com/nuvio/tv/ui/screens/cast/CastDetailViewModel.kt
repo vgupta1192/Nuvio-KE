@@ -8,6 +8,7 @@ import com.nuvio.tv.R
 import com.nuvio.tv.core.tmdb.TmdbApiKeyProvider
 import com.nuvio.tv.core.tmdb.TmdbMetadataService
 import com.nuvio.tv.core.tmdb.awaitKey
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
 import com.nuvio.tv.data.local.TmdbSettingsDataStore
 import com.nuvio.tv.data.repository.CatalogContentFilter
@@ -60,7 +61,7 @@ class CastDetailViewModel @Inject constructor(
 
     // Declared before [uiState]: viewModelScope starts its upstream during construction.
     private val resourceCopy = object : PersonCopy {
-        private val res get() = context.resources
+        private val res get() = context.appLanguageContext().resources
         override fun credits(count: Int) = res.getQuantityString(R.plurals.cast_credit_count, count, count)
         override fun born(date: String, age: Int) = res.getString(R.string.cast_born_age, date, age)
         override fun bornDied(born: String, died: String, aged: Int) =
@@ -71,6 +72,7 @@ class CastDetailViewModel @Inject constructor(
         override fun asRole(roles: String) = res.getString(R.string.cast_role_as, roles)
         override fun episodes(count: Int) = res.getQuantityString(R.plurals.cast_episode_count_short, count, count)
         override fun type(series: Boolean) = res.getString(if (series) R.string.type_series else R.string.type_movie)
+        override fun department(name: String) = tmdbDepartmentRes(name)?.let(res::getString) ?: name
     }
 
     // The page rebuilds when Card shape changes (the cards carry their art); off the main thread,
@@ -123,12 +125,12 @@ class CastDetailViewModel @Inject constructor(
                     // Spec 117 P6: the content filter's one-shot gate over every department.
                     PersonLoad.Loaded(contentFilter.open()?.let { detail.filteredBy(it) } ?: detail)
                 } else {
-                    PersonLoad.Failed(context.getString(R.string.cast_error_load_details_for, personName))
+                    PersonLoad.Failed(context.appLanguageContext().getString(R.string.cast_error_load_details_for, personName))
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                PersonLoad.Failed(e.message ?: context.getString(R.string.error_unknown))
+                PersonLoad.Failed(e.message ?: context.appLanguageContext().getString(R.string.error_unknown))
             }
         }
     }

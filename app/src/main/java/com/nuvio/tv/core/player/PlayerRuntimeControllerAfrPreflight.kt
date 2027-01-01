@@ -97,7 +97,7 @@ private suspend fun PlayerRuntimeController.applyPreflightDetection(
     val targetFrameRate = FrameRateUtils.refineFrameRateForDisplay(
         activity = activity,
         detectedFps = detection.snapped,
-        prefer23976Near24 = detection.raw in 23.95f..23.999f
+        prefer23976Near24 = FrameRateUtils.prefers23976(detection.raw)
     )
     val initialDisplayModeId = currentDisplayModeId(activity)
 
@@ -179,7 +179,9 @@ internal suspend fun PlayerRuntimeController.runAfrCachePreflightIfEnabled(
     // track-format path in PlayerRuntimeControllerAfrTrack.kt) are visible
     // here. Falls back to the URL-based key when no filename is known — the
     // same rule every writer uses, so the two sides can never disagree.
-    val cached = AfrFpsCache.getCachedFrameRate(url, headers, currentFilename)
+    // A saved rate is checked against the track like a seed (maybeRunTrackFormatAfr): another file can
+    // share the filename (upstream ysosrs fc879c6da, A8 Y2-3).
+    val cached = AfrFpsCache.getCachedFrameRate(url, headers, currentFilename)?.also { afrSeededRateRaw = it.raw }
         ?: seedFrameRateFromPrewarmedHead(url)
         ?: run {
             Log.d(PlayerRuntimeController.TAG, "AFR cache preflight: miss; deferring to track-format AFR after prepare")

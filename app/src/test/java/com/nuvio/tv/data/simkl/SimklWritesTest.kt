@@ -16,10 +16,11 @@ import com.nuvio.tv.core.tracking.TrackingScrobbleAction
 import com.nuvio.tv.core.tracking.TrackingScrobbleEvent
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -49,7 +50,7 @@ class SimklWritesTest {
     private val writer by lazy {
         SimklHistoryWriter(session, pending, { clock.now }, { sleep(it) }, logRefused = { refused += it }, logHeld = { held += it })
     }
-    private val scrobbler by lazy { SimklScrobbler(session, writer, MutableStateFlow(1)) }
+    private val scrobbler by lazy { SimklScrobbler(session, writer) }
 
     private val day = 24L * 60 * 60 * 1_000
 
@@ -143,7 +144,7 @@ class SimklWritesTest {
         signedIn()
         val special = anime(TrackingExternalIds(kitsu = 8671), season = 0, number = 1)
         assertEquals(1, writer.addToHistory(1, listOf(TrackingHistoryItem(special, 1L))).attemptedCount)
-        scrobbler.scrobble(TrackingScrobbleAction.STOP, TrackingScrobbleEvent(special, 95.0))
+        scrobbler.scrobble(1, TrackingScrobbleAction.STOP, TrackingScrobbleEvent(special, 95.0))
         assertTrue(engine.calls.isEmpty())
         val body = json(simklHistoryBody(listOf(TrackingHistoryItem(special, 1L), TrackingHistoryItem(film("tt1"), 1L)), withWatchedAt = true))
         assertTrue(body["shows"]!!.jsonArray.isEmpty())
@@ -387,8 +388,50 @@ class SimklWritesTest {
         engine.calls.clear()
         engine.reply(400, """{"error":"rate_limit"}""")
         engine.reply(400, """{"error":"rate_limit"}""")
-        assertFailsSuspend<SimklApiException> { writer.removeFromHistory(1, listOf(film("tt1"))) }
+        writer.removeFromHistory(1, listOf(film("tt1")))
         assertEquals(2, engine.calls.size)
+        // Locked twice: kept for the next sync, not lost.
+        assertEquals(listOf(SimklPendingOp.REMOVE), pending.get(1).map { it.op })
+    }
+
+    @Test
+    fun `a mark cut off while it waits out the write lock is kept for the next sync`() = runTest {
+        signedIn()
+        engine.reply(400, """{"error":"rate_limit"}""")
+        sleep = { awaitCancellation() }
+        assertNull(withTimeoutOrNull(30_000L) { writer.addToHistory(1, listOf(TrackingHistoryItem(film("tt1"), 5L))) })
+        assertEquals(listOf("tt1" to 5L), pending.get(1).map { it.ids.imdb to it.watchedAtEpochMs })
+    }
+
+    @Test
+    fun `the write lock is known in upper case too, and a watching stop that meets it is kept as a mark`() = runTest {
+        signedIn()
+        val locked = """{"error":"RATE_LIMIT"}"""
+        engine.reply(400, locked)
+        engine.reply(201, "{}")
+        writer.addToHistory(1, listOf(TrackingHistoryItem(film("tt1"), 1L)))
+        assertEquals(2, engine.calls.size)
+
+        // No wait: it would hold every tracker's next play.
+        engine.calls.clear()
+        clock.sleeps.clear()
+        engine.reply(400, locked)
+        scrobbler.scrobble(1, TrackingScrobbleAction.STOP, TrackingScrobbleEvent(film("tt2"), 95.0))
+        assertEquals(listOf("/scrobble/stop"), engine.calls.map { it.path })
+        assertFalse(21_000L in clock.sleeps)
+        val mark = pending.get(1).single()
+        assertEquals("tt2" to clock.now, mark.ids.imdb to mark.watchedAtEpochMs)
+
+        // The next sync sends it, a lock met then keeps it too; a pause is not kept.
+        engine.calls.clear()
+        engine.reply(400, locked)
+        engine.reply(201, "{}")
+        writer.replayPending(1)
+        assertEquals(listOf("/sync/history", "/sync/history"), engine.calls.map { it.path })
+        assertTrue(pending.get(1).isEmpty())
+        engine.reply(400, locked)
+        assertFailsSuspend<SimklApiException> { scrobbler.scrobble(1, TrackingScrobbleAction.PAUSE, TrackingScrobbleEvent(film("tt1"), 30.0)) }
+        assertTrue(pending.get(1).isEmpty())
     }
 
     @Test
@@ -597,22 +640,22 @@ class SimklWritesTest {
     fun `a stop Simkl already counted (409) is a success`() = runTest {
         signedIn()
         engine.reply(409, """{"error":"conflict"}""")
-        scrobbler.scrobble(TrackingScrobbleAction.STOP, TrackingScrobbleEvent(film("tt1"), 95.0))
+        scrobbler.scrobble(1, TrackingScrobbleAction.STOP, TrackingScrobbleEvent(film("tt1"), 95.0))
         assertEquals("/scrobble/stop", engine.calls.single().path)
 
         engine.reply(409, "{}")
-        assertFailsSuspend<SimklApiException> { scrobbler.scrobble(TrackingScrobbleAction.START, TrackingScrobbleEvent(film("tt1"), 5.0)) }
+        assertFailsSuspend<SimklApiException> { scrobbler.scrobble(1, TrackingScrobbleAction.START, TrackingScrobbleEvent(film("tt1"), 5.0)) }
     }
 
     @Test
     fun `on a spent day only a watching stop is kept, as a mark`() = runTest {
         signedIn()
         spendTheDay()
-        scrobbler.scrobble(TrackingScrobbleAction.START, TrackingScrobbleEvent(film("tt1"), 5.0))
-        scrobbler.scrobble(TrackingScrobbleAction.PAUSE, TrackingScrobbleEvent(film("tt1"), 40.0))
-        scrobbler.scrobble(TrackingScrobbleAction.STOP, TrackingScrobbleEvent(film("tt2"), 79.9))
-        scrobbler.scrobble(TrackingScrobbleAction.STOP, TrackingScrobbleEvent(episode(1, 4), 80.0))
-        scrobbler.scrobble(TrackingScrobbleAction.STOP, TrackingScrobbleEvent(episode(1, 4).copy(episode = null), 99.0))
+        scrobbler.scrobble(1, TrackingScrobbleAction.START, TrackingScrobbleEvent(film("tt1"), 5.0))
+        scrobbler.scrobble(1, TrackingScrobbleAction.PAUSE, TrackingScrobbleEvent(film("tt1"), 40.0))
+        scrobbler.scrobble(1, TrackingScrobbleAction.STOP, TrackingScrobbleEvent(film("tt2"), 79.9))
+        scrobbler.scrobble(1, TrackingScrobbleAction.STOP, TrackingScrobbleEvent(episode(1, 4), 80.0))
+        scrobbler.scrobble(1, TrackingScrobbleAction.STOP, TrackingScrobbleEvent(episode(1, 4).copy(episode = null), 99.0))
 
         assertEquals(1, engine.calls.size)
         val mark = pending.get(1).single()
@@ -625,7 +668,7 @@ class SimklWritesTest {
     fun `a watching stop Simkl refuses for the day is kept as a mark`() = runTest {
         signedIn()
         spendTheDay()
-        scrobbler.scrobble(TrackingScrobbleAction.STOP, TrackingScrobbleEvent(film("tt1"), 85.0))
+        scrobbler.scrobble(1, TrackingScrobbleAction.STOP, TrackingScrobbleEvent(film("tt1"), 85.0))
         assertEquals("/scrobble/stop", engine.calls.single().path)
         assertEquals(listOf("tt1"), pending.get(1).map { it.ids.imdb })
     }
@@ -635,11 +678,11 @@ class SimklWritesTest {
         signedIn()
         pending.remove(1, listOf(film("tt1")))
         engine.reply(201, "{}")
-        scrobbler.scrobble(TrackingScrobbleAction.STOP, TrackingScrobbleEvent(film("tt1"), 90.0))
+        scrobbler.scrobble(1, TrackingScrobbleAction.STOP, TrackingScrobbleEvent(film("tt1"), 90.0))
         assertTrue(pending.get(1).isEmpty())
 
         engine.fail()
-        assertFailsSuspend<SimklException> { scrobbler.scrobble(TrackingScrobbleAction.PAUSE, TrackingScrobbleEvent(film("tt1"), 30.0)) }
+        assertFailsSuspend<SimklException> { scrobbler.scrobble(1, TrackingScrobbleAction.PAUSE, TrackingScrobbleEvent(film("tt1"), 30.0)) }
         assertEquals(2, engine.calls.size)
     }
 }

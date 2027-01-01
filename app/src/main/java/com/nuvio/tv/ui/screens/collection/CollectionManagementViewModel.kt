@@ -1,10 +1,13 @@
 package com.nuvio.tv.ui.screens.collection
 
+import android.content.ContentResolver
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.nuvio.tv.R
 import com.nuvio.tv.core.sync.CollectionSyncService
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.data.local.CollectionsDataStore
 import com.nuvio.tv.data.local.ValidationResult
 import com.nuvio.tv.domain.model.Collection
@@ -141,7 +144,7 @@ class CollectionManagementViewModel @Inject constructor(
         if (importJob?.isActive == true) return
         val url = _uiState.value.importUrl.trim()
         if (url.isBlank()) {
-            _uiState.update { it.copy(importError = context.getString(R.string.web_import_enter_url)) }
+            _uiState.update { it.copy(importError = context.appLanguageContext().getString(R.string.web_import_enter_url)) }
             return
         }
         _uiState.update { it.copy(isLoadingImport = true, importError = null) }
@@ -163,7 +166,7 @@ class CollectionManagementViewModel @Inject constructor(
                     _uiState.update {
                         it.copy(
                             isLoadingImport = false,
-                            importError = context.getString(R.string.collections_import_failed_fetch_http, code)
+                            importError = context.appLanguageContext().getString(R.string.collections_import_failed_fetch_http, code)
                         )
                     }
                     return@launch
@@ -173,13 +176,15 @@ class CollectionManagementViewModel @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                val text = context.appLanguageContext()
+                val reason = when (e) {
+                    is ImportTooLargeException -> text.getString(R.string.collections_import_too_large, e.limitMb)
+                    else -> e.message ?: text.getString(R.string.error_unknown)
+                }
                 _uiState.update {
                     it.copy(
                         isLoadingImport = false,
-                        importError = context.getString(
-                            R.string.collections_import_failed_fetch_url,
-                            e.message ?: context.getString(R.string.error_unknown)
-                        )
+                        importError = text.getString(R.string.collections_import_failed_fetch_url, reason)
                     )
                 }
             }
@@ -189,12 +194,12 @@ class CollectionManagementViewModel @Inject constructor(
     fun confirmImport() {
         val json = _uiState.value.validatedJson ?: _uiState.value.importText.trim()
         if (json.isBlank()) {
-            _uiState.update { it.copy(importError = context.getString(R.string.collections_import_no_data)) }
+            _uiState.update { it.copy(importError = context.appLanguageContext().getString(R.string.collections_import_no_data)) }
             return
         }
         val imported = collectionsDataStore.importFromJson(json)
         if (imported.isEmpty()) {
-            _uiState.update { it.copy(importError = context.getString(R.string.collections_import_invalid_or_empty)) }
+            _uiState.update { it.copy(importError = context.appLanguageContext().getString(R.string.collections_import_invalid_or_empty)) }
             return
         }
         viewModelScope.launch {
@@ -214,7 +219,7 @@ class CollectionManagementViewModel @Inject constructor(
             try {
                 val content = withContext(Dispatchers.IO) {
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                        loadFromMediaStoreDownloads(activityContext)
+                        newestCollectionsExport(activityContext.contentResolver)
                     } else {
                         loadFromDownloadsDirectory()
                     }
@@ -250,27 +255,11 @@ class CollectionManagementViewModel @Inject constructor(
         return collectionsDataStore.exportToJson(_uiState.value.collections)
     }
 
-    @androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.Q)
-    private fun loadFromMediaStoreDownloads(activityContext: Context): String? {
-        val resolver = activityContext.contentResolver
-        val uri = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
-        val projection = arrayOf(android.provider.MediaStore.Downloads._ID)
-        val selection = "${android.provider.MediaStore.Downloads.DISPLAY_NAME} = ?"
-        val selectionArgs = arrayOf("nuvio-collections.json")
-        return resolver.query(uri, projection, selection, selectionArgs, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val id = cursor.getLong(cursor.getColumnIndexOrThrow(android.provider.MediaStore.Downloads._ID))
-                val fileUri = android.content.ContentUris.withAppendedId(uri, id)
-                resolver.openInputStream(fileUri)?.bufferedReader()?.readText()
-            } else null
-        }
-    }
-
     private fun loadFromDownloadsDirectory(): String? {
         val downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(
             android.os.Environment.DIRECTORY_DOWNLOADS
         )
-        val file = java.io.File(downloadsDir, "nuvio-collections.json")
+        val file = java.io.File(downloadsDir, COLLECTIONS_EXPORT_FILE)
         return if (file.exists()) file.readText() else null
     }
 
@@ -284,14 +273,41 @@ class CollectionManagementViewModel @Inject constructor(
     }
 }
 
+internal const val COLLECTIONS_EXPORT_FILE = "nuvio-collections.json"
+
+/**
+ * This app's exports in MediaStore's Downloads: the plain name, or the numbered one MediaStore gives when a file it
+ * will not show us (another install's, or copied from another device) already has it (Spec 201 L11-12).
+ */
+internal const val COLLECTIONS_EXPORT_SELECTION =
+    "(${android.provider.MediaStore.MediaColumns.DISPLAY_NAME} = ? OR ${android.provider.MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?)"
+internal val COLLECTIONS_EXPORT_ARGS = arrayOf(COLLECTIONS_EXPORT_FILE, "nuvio-collections (%).json")
+
+/** The newest of this app's exports in Downloads, or null when it has none. */
+@androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.Q)
+internal fun newestCollectionsExport(
+    resolver: ContentResolver,
+    downloads: Uri = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
+): String? {
+    val idColumn = android.provider.MediaStore.MediaColumns._ID
+    // Every export is a new row, so the highest id is the newest.
+    val newest = resolver.query(downloads, arrayOf(idColumn), COLLECTIONS_EXPORT_SELECTION, COLLECTIONS_EXPORT_ARGS, "$idColumn DESC")
+        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getLong(cursor.getColumnIndexOrThrow(idColumn)) else null }
+        ?: return null
+    return resolver.openInputStream(android.content.ContentUris.withAppendedId(downloads, newest))?.bufferedReader()?.use { it.readText() }
+}
+
+/** A URL-import body past [CollectionManagementViewModel.MAX_IMPORT_BYTES]; shown as `collections_import_too_large`. */
+internal class ImportTooLargeException(val limitMb: Long) : IOException("Response exceeds ${limitMb}MB import limit")
+
 /**
  * [ResponseBody.string] with a byte cap: buffers at most [maxBytes] + 1 bytes and throws
- * [IOException] past the cap; otherwise decodes exactly as [ResponseBody.string] does
+ * [ImportTooLargeException] past the cap; otherwise decodes exactly as [ResponseBody.string] does
  * (BOM / Content-Type charset, UTF-8 default) from the same, already-buffered source.
  */
 internal fun ResponseBody.cappedString(maxBytes: Long): String {
     if (source().request(maxBytes + 1)) {
-        throw IOException("Response exceeds ${maxBytes / 1_000_000}MB import limit")
+        throw ImportTooLargeException(maxBytes / 1_000_000)
     }
     return string()
 }

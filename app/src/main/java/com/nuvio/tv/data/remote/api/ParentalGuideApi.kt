@@ -28,8 +28,9 @@ data class ImdbApiParentsGuideCategory(
 
 @Serializable
 data class ImdbApiSeverityBreakdown(
-    @SerialName("severityLevel") val severityLevel: String,
-    @SerialName("voteCount") val voteCount: Int
+    @SerialName("severityLevel") val severityLevel: String? = null,
+    // IMDb leaves the count out for some levels; a missing count is no votes.
+    @SerialName("voteCount") val voteCount: Int? = null
 )
 
 @Serializable

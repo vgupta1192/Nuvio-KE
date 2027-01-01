@@ -1,5 +1,6 @@
 package com.nuvio.tv.livetv.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -29,15 +30,20 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.Glow
 import androidx.tv.material3.Icon
@@ -52,6 +58,8 @@ import com.nuvio.tv.ui.components.marquee.SUFFIX_ALPHA
 import com.nuvio.tv.ui.components.marquee.rememberMarqueeLongPress
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
+import com.nuvio.tv.ui.util.bidiIsolate
 import java.text.DateFormat
 import java.util.Date
 
@@ -60,6 +68,12 @@ import java.util.Date
 
 private const val FOCUSED_NOW_ALPHA = 0.75f
 private const val FOCUSED_TAG_ALPHA = 0.7f
+/** `.lvr.lift` (sandbox spec-220-live-tv-features stage B2): how far a carried row stands out, its ring and shadow. */
+private val LIFT_SHIFT = 14.dp
+private const val LIFT_SCALE = 1.02f
+private val LIFT_RING = 2.dp
+private const val LIFT_SHADOW_ALPHA = 0.8f
+
 /** Outlined keys and tags: a white (black when focused) .30 hairline. */
 internal const val TAG_EDGE_ALPHA = 0.3f
 internal const val ROW_TRACK_ALPHA = 0.22f
@@ -75,7 +89,7 @@ internal fun liveTvFilterLabel(filter: LiveTvFilter, categoryLabels: Map<String,
         LiveTvFilter.Favorites -> stringResource(R.string.live_tv_filter_favorites)
         LiveTvFilter.Recents -> stringResource(R.string.live_tv_filter_recents)
         is LiveTvFilter.Browse -> liveTvBrowseLabels(filter, categoryLabels).labels()
-            .joinToString(FACT_SEPARATOR).ifEmpty { stringResource(R.string.live_tv_filter_all) }
+            .joinToString(FACT_SEPARATOR, transform = ::bidiIsolate).ifEmpty { stringResource(R.string.live_tv_filter_all) }
     }
 
 /** A Browse's picker values worded; null = All. */
@@ -173,7 +187,8 @@ internal fun LiveTvPill(
  * number, tile and text at `lostAlpha` + the SOURCE LOST tag and "[sourceName] no longer lists it".
  * Hold OK or MENU = [onLongPress] when set (the list's side panel, L7d; see
  * [MarqueeLongPress][com.nuvio.tv.ui.components.marquee.MarqueeLongPress]). A search result marks
- * what matched, its number or its name ([mark], Spec 111).
+ * what matched, its number or its name ([mark], Spec 111). [lifted]: it is being carried to another place
+ * (Spec 225 D2): the focused look, stood out of the list, with the arrows that move it.
  */
 @Composable
 internal fun LiveTvRow(
@@ -186,14 +201,17 @@ internal fun LiveTvRow(
     modifier: Modifier = Modifier,
     sourceName: String? = null,
     onLongPress: (() -> Unit)? = null,
-    mark: LiveRowMark? = null
+    mark: LiveRowMark? = null,
+    lifted: Boolean = false
 ) {
     val marquee = NuvioTheme.marquee
     val live = marquee.liveTv
     val white = NuvioPrimitives.white
     val black = NuvioPrimitives.black
-    var focused by remember { mutableStateOf(false) }
+    var hasFocus by remember { mutableStateOf(false) }
+    val focused = hasFocus || lifted
     val longPress = rememberMarqueeLongPress()
+    val outward = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
     val markFill = if (focused) live.searchMarkFocused else live.searchMark
     val shape = RoundedCornerShape(live.rowRadius)
     Surface(
@@ -201,21 +219,36 @@ internal fun LiveTvRow(
         modifier = modifier
             .fillMaxWidth()
             .height(live.rowHeight)
-            .onFocusChanged { focused = it.isFocused }
+            .then(
+                if (!lifted) Modifier else Modifier
+                    .zIndex(1f)
+                    .graphicsLayer {
+                        translationX = LIFT_SHIFT.toPx() * outward
+                        scaleX = LIFT_SCALE
+                        scaleY = LIFT_SCALE
+                    }
+            )
+            .onFocusChanged { hasFocus = it.isFocused }
             .then(longPress.modifier(onLongPress)),
         shape = ClickableSurfaceDefaults.shape(shape),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) live.selectedFill else Color.Transparent,
-            contentColor = white,
+            containerColor = if (lifted) white else if (selected) live.selectedFill else Color.Transparent,
+            contentColor = if (lifted) black else white,
             focusedContainerColor = white,
             focusedContentColor = black,
             pressedContainerColor = white,
             pressedContentColor = black
         ),
         scale = ClickableSurfaceDefaults.scale(scale = 1f, focusedScale = 1f, pressedScale = 1f),
+        border = if (lifted) {
+            val ring = Border(BorderStroke(LIFT_RING, live.accent), shape = shape)
+            ClickableSurfaceDefaults.border(border = ring, focusedBorder = ring, pressedBorder = ring)
+        } else {
+            ClickableSurfaceDefaults.border()
+        },
         glow = ClickableSurfaceDefaults.glow(
             focusedGlow = Glow(
-                elevationColor = live.accent.copy(alpha = marquee.glowCardAlpha),
+                elevationColor = if (lifted) black.copy(alpha = LIFT_SHADOW_ALPHA) else live.accent.copy(alpha = marquee.glowCardAlpha),
                 elevation = marquee.glowCardElevation
             )
         )
@@ -252,7 +285,8 @@ internal fun LiveTvRow(
                 channel = row.channel,
                 size = live.logoSize,
                 radius = live.logoRadius,
-                modifier = Modifier.alpha(dimAlpha)
+                modifier = Modifier.alpha(dimAlpha),
+                name = row.shownName
             )
             Column(
                 modifier = Modifier
@@ -265,8 +299,8 @@ internal fun LiveTvRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = liveTvMarked(row.channel.shownName, mark?.takeIf { !it.onNumber }?.range, markFill),
-                        style = NuvioTheme.textStyles.button,
+                        text = liveTvMarked(row.shownName, mark?.takeIf { !it.onNumber }?.range, markFill),
+                        style = NuvioTheme.textStyles.button.forContent(),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
@@ -290,7 +324,7 @@ internal fun LiveTvRow(
                 if (row.lost) {
                     sourceName?.let { name ->
                         Text(
-                            text = stringResource(R.string.live_tv_row_lost, name),
+                            text = stringResource(R.string.live_tv_row_lost, bidiIsolate(name)),
                             style = NuvioTheme.textStyles.caption,
                             color = secondary,
                             maxLines = 1,
@@ -304,7 +338,7 @@ internal fun LiveTvRow(
                     ) {
                         Text(
                             text = now.title,
-                            style = NuvioTheme.textStyles.caption,
+                            style = NuvioTheme.textStyles.caption.forContent(),
                             color = if (focused) black.copy(alpha = FOCUSED_NOW_ALPHA) else marquee.onImage2,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -317,7 +351,7 @@ internal fun LiveTvRow(
                             text = listOf(
                                 stringResource(R.string.live_tv_row_next, timeFormat.format(Date(next.startMs))),
                                 next.title
-                            ).joinToString(FACT_SEPARATOR),
+                            ).joinToString(FACT_SEPARATOR, transform = ::bidiIsolate),
                             style = NuvioTheme.textStyles.caption.copy(fontFeatureSettings = "tnum"),
                             color = secondary,
                             maxLines = 1,
@@ -328,7 +362,7 @@ internal fun LiveTvRow(
                     val facts = LiveTvModel.facts(row)
                     if (facts.isNotEmpty()) {
                         Text(
-                            text = facts.joinToString(FACT_SEPARATOR),
+                            text = facts.joinToString(FACT_SEPARATOR, transform = ::bidiIsolate),
                             style = NuvioTheme.textStyles.caption,
                             color = secondary,
                             maxLines = 1,
@@ -337,8 +371,20 @@ internal fun LiveTvRow(
                     }
                 }
             }
+            if (lifted) LiveTvMoveArrows()
         }
     }
+}
+
+/** `.mvh`: the arrows at a carried row's end. */
+@Composable
+private fun LiveTvMoveArrows() {
+    Text(
+        text = stringResource(R.string.live_tv_move_arrows),
+        style = NuvioTheme.textStyles.caption.copy(fontWeight = FontWeight.Bold, fontSize = 11.sp, lineHeight = 13.sp),
+        color = NuvioPrimitives.black,
+        textAlign = TextAlign.Center
+    )
 }
 
 /** The row's 40 dp programme bar: white on white .22, black on black .18 when focused. */
@@ -462,10 +508,16 @@ private val TILE_COLOURS = listOf(
 
 /**
  * `.lvlogo`: the channel's logo fitted on a white tile, else (none, or it failed) its monogram on
- * a solid colour. [size] x [size], corner [radius].
+ * a solid colour. [size] x [size], corner [radius]. [name]: the channel's shown name (a row passes its own).
  */
 @Composable
-internal fun LiveTvChannelTile(channel: Channel, size: Dp, radius: Dp, modifier: Modifier = Modifier) {
+internal fun LiveTvChannelTile(
+    channel: Channel,
+    size: Dp,
+    radius: Dp,
+    modifier: Modifier = Modifier,
+    name: String = channel.shownName
+) {
     var logoFailed by remember(channel.logo) { mutableStateOf(false) }
     val logo = channel.logo?.takeIf { it.isNotBlank() && !logoFailed }
     val colour = TILE_COLOURS[Math.floorMod(channel.key.hashCode(), TILE_COLOURS.size)]
@@ -479,7 +531,7 @@ internal fun LiveTvChannelTile(channel: Channel, size: Dp, radius: Dp, modifier:
         if (logo != null) {
             AsyncImage(
                 model = logo,
-                contentDescription = channel.shownName,
+                contentDescription = name,
                 onError = { logoFailed = true },
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
@@ -487,7 +539,7 @@ internal fun LiveTvChannelTile(channel: Channel, size: Dp, radius: Dp, modifier:
                     .padding(size / 10)
             )
         } else {
-            val mono = LiveTvModel.monogram(channel.shownName)
+            val mono = LiveTvModel.monogram(name)
             Text(
                 text = mono,
                 style = NuvioTheme.textStyles.cardLabel.copy(

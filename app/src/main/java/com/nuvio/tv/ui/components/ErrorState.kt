@@ -58,7 +58,14 @@ private data class ErrorStateStrings(
     val addonCleartextFix: String,
     val addonGenericFix: String,
     val addonIssueTemplate: String,
-    val metaNotFound: String
+    val metaNotFound: String,
+    // The repositories' own reasons (MetaRepositoryImpl, StreamRepositoryImpl, safeAddonApiCall), resolved in the
+    // app language like this composition (Spec 192 D10), so they match under any language.
+    val reasonNoMetadata: String,
+    val reasonUnreachable: String,
+    val reasonConnectionFailed: String,
+    val reasonTimeouts: List<String>,
+    val reasonCleartext: String
 )
 
 @Composable
@@ -86,7 +93,15 @@ private fun rememberErrorStateStrings(): ErrorStateStrings {
         addonCleartextFix = stringResource(R.string.error_state_fix_addon_cleartext),
         addonGenericFix = stringResource(R.string.error_state_fix_addon_generic),
         addonIssueTemplate = stringResource(R.string.error_state_addon_issue_template, "%1\$s", "%2\$s"),
-        metaNotFound = stringResource(R.string.error_meta_not_found)
+        metaNotFound = stringResource(R.string.error_meta_not_found),
+        reasonNoMetadata = stringResource(R.string.meta_error_detail_no_metadata_for_id),
+        reasonUnreachable = stringResource(R.string.stream_error_detail_addon_unreachable),
+        reasonConnectionFailed = stringResource(R.string.stream_error_detail_addon_connection_failed),
+        reasonTimeouts = listOf(
+            stringResource(R.string.stream_error_detail_addon_timeout),
+            stringResource(R.string.network_error_addon_timeout)
+        ),
+        reasonCleartext = stringResource(R.string.stream_error_detail_addon_cleartext_blocked)
     )
 }
 
@@ -133,15 +148,15 @@ private fun buildErrorStatePresentation(
             )
         }
 
-        reason.equals("returned no metadata for this id", ignoreCase = true) ||
-            reason.equals("metadata was not found", ignoreCase = true) -> {
+        reason.equals(strings.reasonNoMetadata, ignoreCase = true) -> {
             messageWithFix(
                 issue = buildAddonIssue(addonName, strings.missingMetadataForIdIssue, strings),
                 fix = strings.missingMetadataForIdFix
             )
         }
 
-        reason.contains("could not reach the addon server", ignoreCase = true) ||
+        // The English literals below match Java/OkHttp exception text, which is English on every device.
+        reason.contains(strings.reasonUnreachable, ignoreCase = true) ||
             trimmed.contains("Unable to resolve host", ignoreCase = true) -> {
             messageWithFix(
                 issue = buildAddonIssue(addonName, strings.addonUnreachableIssue, strings),
@@ -149,7 +164,7 @@ private fun buildErrorStatePresentation(
             )
         }
 
-        reason.contains("connection to the addon failed", ignoreCase = true) ||
+        reason.contains(strings.reasonConnectionFailed, ignoreCase = true) ||
             trimmed.contains("Failed to connect", ignoreCase = true) -> {
             messageWithFix(
                 issue = buildAddonIssue(addonName, strings.addonConnectionFailedIssue, strings),
@@ -157,14 +172,15 @@ private fun buildErrorStatePresentation(
             )
         }
 
-        reason.contains("timed out", ignoreCase = true) -> {
+        strings.reasonTimeouts.any { reason.contains(it, ignoreCase = true) } ||
+            reason.contains("timed out", ignoreCase = true) -> {
             messageWithFix(
                 issue = buildAddonIssue(addonName, strings.addonTimeoutIssue, strings),
                 fix = strings.addonTimeoutFix
             )
         }
 
-        reason.contains("insecure HTTP connection blocked by Android", ignoreCase = true) ||
+        reason.contains(strings.reasonCleartext, ignoreCase = true) ||
             trimmed.contains("CLEARTEXT communication", ignoreCase = true) -> {
             messageWithFix(
                 issue = buildAddonIssue(addonName, strings.addonCleartextIssue, strings),

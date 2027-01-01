@@ -86,8 +86,9 @@ object PlayerNextEpisodeRules {
                 positionMs, durationMs, thresholdMode, thresholdPercent, thresholdMinutesBeforeEnd
             )
         } else {
-            // Outro ends close to the file end — fire at earliest outro start.
-            positionMs / 1_000.0 >= outroSegments.minOf { it.startTime }
+            // Outro ends close to the file end: fire at the start of the last outro (A8 Y2-4, ysosrs fc879c6da;
+            // an episode with two outro segments no longer shows the card at the first).
+            positionMs / 1_000.0 >= outroSegments.maxBy { it.endTime }.startTime
         }
     }
 

@@ -51,6 +51,7 @@ internal val DETAIL_FOCAL = BiasAlignment(horizontalBias = 0.2f, verticalBias = 
  * [scrolled] goes 0 -> 1 (the scrolled state; read at draw time), with the trailer player on
  * top. Once the trailer's first frame renders, the backdrop and scrims fade out (`overlay`) so
  * the video replaces them; they return when it stops. The backdrop never dims otherwise.
+ * [pickedBackdrop]: the viewer's pick (Spec 211), or with [passing] one only being tried out.
  */
 @Composable
 internal fun DetailBackdrop(
@@ -65,7 +66,9 @@ internal fun DetailBackdrop(
     onTrailerControlKey: (keyCode: Int, action: Int, repeatCount: Int) -> Boolean,
     onTrailerProgressChanged: (Long, Long) -> Unit,
     onTrailerEnded: () -> Unit,
-    scrolled: () -> Float
+    scrolled: () -> Float,
+    pickedBackdrop: String? = null,
+    passing: Boolean = false
 ) {
     var trailerFirstFrame by remember { mutableStateOf(false) }
     // Each start re-arms the fade: the player sets a fresh media item and renders a new first frame.
@@ -81,7 +84,9 @@ internal fun DetailBackdrop(
             url = backdropUrl,
             focal = DETAIL_FOCAL,
             modifier = Modifier.fillMaxSize(),
-            alpha = { 1f - videoAlpha }
+            alpha = { 1f - videoAlpha },
+            pickedUrl = pickedBackdrop,
+            passing = passing
         )
         TrailerPlayer(
             trailerUrl = trailerUrl,
@@ -118,7 +123,7 @@ internal fun DetailBackdrop(
  * hideLogoDuringTrailer, set for Trailer-button playback (its seek overlay owns the screen).
  */
 @Composable
-internal fun DetailTrailerOverlay(meta: Meta, visible: Boolean, hideTitle: Boolean) {
+internal fun DetailTrailerOverlay(meta: Meta, visible: Boolean, hideTitle: Boolean, pickedLogo: String? = null) {
     val detail = NuvioTheme.marquee.detail
     val fade = tween<Float>(NuvioTheme.motion.durations.overlay)
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -143,6 +148,7 @@ internal fun DetailTrailerOverlay(meta: Meta, visible: Boolean, hideTitle: Boole
                 logoHeight = detail.trailerLogoHeight,
                 logoMaxWidth = detail.logoMaxWidth,
                 textStyle = NuvioTheme.textStyles.heroTitle,
+                pickedLogo = pickedLogo,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(start = NuvioTheme.layout.tvSafeHorizontal, bottom = detail.trailerTitleBottom)

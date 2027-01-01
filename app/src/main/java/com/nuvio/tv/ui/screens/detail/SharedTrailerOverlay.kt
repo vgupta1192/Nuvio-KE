@@ -44,6 +44,7 @@ import androidx.tv.material3.Text
 import com.nuvio.tv.R
 import com.nuvio.tv.ui.components.LoadingIndicator
 import com.nuvio.tv.ui.components.TrailerPlayer
+import com.nuvio.tv.ui.theme.forContent
 import kotlinx.coroutines.delay
 import android.view.KeyEvent
 import com.nuvio.tv.ui.util.formatPlaybackClock
@@ -189,7 +190,7 @@ fun SharedTrailerOverlay(
             ) {
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.titleLarge.forContent(),
                     color = Color.White
                 )
                 Text(

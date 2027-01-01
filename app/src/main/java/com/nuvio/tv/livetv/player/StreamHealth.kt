@@ -111,6 +111,13 @@ object StreamHealth {
         return listOfNotNull(lastGood) + ready.filter { it !== lastGood } + cooling
     }
 
+    /** [ordered] with the stream that played last first, cooling or not: a re-tune wants the watched one back (Spec 220 L13-03). */
+    fun lastPlayedFirst(ordered: List<LiveStream>, records: Map<String, StreamHealthRecord>): List<LiveStream> {
+        val watched = ordered.filter { records[key(it)]?.lastPlayedMs != null }
+            .maxByOrNull { records.getValue(key(it)).lastPlayedMs!! } ?: return ordered
+        return listOf(watched) + ordered.filter { it !== watched }
+    }
+
     /** Every stream cooling: the channel shows as unavailable and zapping skips it (D16). */
     fun allCooling(streams: List<LiveStream>, records: Map<String, StreamHealthRecord>, nowMs: Long): Boolean =
         streams.isNotEmpty() && streams.all { isCooling(records[key(it)], nowMs) }

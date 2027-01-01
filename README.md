@@ -1,8 +1,9 @@
 # Nuvio KE
 
-An unofficial Android TV fork of [NuvioMedia's Nuvio](https://github.com/NuvioMedia/NuvioTV): every screen redesigned,
-playback tuned for big 4K remuxes and lossless audio, and everything a Stremio addon already does (scrapers, debrid,
-Trakt) taken out of the app. 30% less code than NuvioMedia's app.
+The household media centre for Android TV, done properly. An unofficial fork of
+[NuvioMedia's Nuvio](https://github.com/NuvioMedia/NuvioTV) with profiles that limit what kids see, a calendar,
+trackers, Live TV and backups, tuned underneath so a 4K remux with lossless audio just plays and the player tells you
+what it's doing.
 
 NuvioMedia doesn't make, endorse or support KE, so bring KE problems here, not to them.
 
@@ -22,39 +23,86 @@ https://github.com/user-attachments/assets/de75164a-e5c4-408c-b980-94ef0a529095
 - **TMDB key:** bring your own, free from themoviedb.org (the API Key, not the Read Access Token). Add it in
   Settings › Integrations › TMDB API key, typed on the TV or sent from your phone by QR code. Until then TMDB
   settings are dimmed.
+- **All keys, step by step:** [KEYS.md](KEYS.md) covers TMDB, MDBList, Simkl and WeTrakr, with pictures.
 - **Updates:** once a day the app checks this repo's Releases and shows an Update pill; nothing installs without you.
   Turn it off in Settings › About.
 
-## What's different
+## Why KE
 
+- **You own the keys.** TMDB, MDBList, Simkl, WeTrakr and your Usenet servers all run on your own key or login. The APK
+  carries no TMDB or tracker key, and has no analytics or crash reporting. Nothing reaches me unless you press Send on a
+  report.
+- **Nothing hidden.** A setting that can't apply right now is dimmed with the reason, a source that fails says why,
+  and the player names the resolution, HDR and audio path it's using.
+- **Measured, not guessed.** Defaults come from tests on real remuxes and a real Shield. 1.4.0's start-up work, for
+  one, was timed there: big 4K remuxes start 0.3 to 1.4 s sooner.
+
+## What you get
+
+### For the household
+
+- **Profiles:** PIN unlock by a D-pad button combination, asked again after time away, settings locked to the main
+  profile, Live TV on or off per profile, and 40 offline avatars.
+- **Kids limits:** a rating limit per profile on Home, Search, Discover, Continue watching and a title's page;
+  content filter packs and your own blocked words; Hide a title from the profiles you tick; and Preview filters to see
+  another profile's view.
+- **Calendar:** a tab with the next episodes of every show in your library or that you've started, a week back to
+  about a month ahead, and a Continue watching card in the week before a saved show premieres (with Show Unaired Next
+  Up Episodes on). Turn it off in Settings › Layout.
+- **Picked for you:** a Home row built on the TV once a day from what that profile watched, through your own TMDB key,
+  and each pick says why. Rate a title Love, Like or Not for me to steer it.
+- **Live TV:** M3U playlists, Xtream logins, XMLTV guides and Stremio TV catalogs in one channel list, with a live
+  preview, full-screen zapping, now and next, favourites, channel search, and Country, Category and Language filters.
+- **Library:** a History tab and shelves like "Not watched yet". Continue watching and Library can each come from
+  Nuvio or a tracker.
+- **Backup and restore:** every profile's settings, addons, library and history in one file, kept on the TV or saved
+  to your phone. Passwords and keys go in only behind a backup PIN.
 - **Design:** full-screen artwork, a top bar instead of the sidebar, and each title's own colours tinting the focus
-  glow. Settings get a category rail, and rows that can't apply right now are dimmed with the reason.
-- **Detail:** a "Ready" line with the best source's resolution, HDR and audio, and an About sheet with release dates,
-  age rating, scores, people, studios and the collection.
-- **Player:** badges for resolution, HDR or Dolby Vision, and how the audio really leaves the box (bitstream, MAT or
-  PCM). One row of controls, and Previous episode works across seasons.
-- **Live TV:** M3U playlists, XMLTV guides and Stremio TV catalogs in one channel list, with a live preview,
-  full-screen zapping, now and next, favourites, and Country, Category and Language filters.
-- **Library:** a History tab and shelves like "Not watched yet".
+  glow. Settings get a category rail. A title's page has a "Ready" line with the best source's resolution, HDR and
+  audio, and an About sheet with release dates, age rating, scores, people, studios and the collection.
+
+### For the picture and sound
+
+- **Player badges:** resolution, HDR or Dolby Vision, and how the audio leaves the box (bitstream, MAT or PCM).
 - **Set up for your TV:** on first start KE reads the box and display and sets buffer, frame-rate and network
-  settings (undo in Settings; Shields get a one-press preset). Each film gets the cheapest connection setting that
+  settings; undo them in Settings, or run Set up this TV again. Each film gets the cheapest connection setting that
   delivers twice its bitrate, and a file more than 10% longer or shorter than its title stops and asks before playing.
 - **Audio, from the [ysosrs fork](https://github.com/ysosrs123/NuvioTV-Fork):** bitstreaming off per format (for
   receivers that claim a format, then play silence), audio diagnostics, and MAT packing for TrueHD (experimental).
   Release groups ranked by TRaSH Guides tiers, and a stream speed test.
-- **Profiles:** PIN unlock by a D-pad combination, settings locked to the primary profile, Live TV off per profile,
-  and 40 offline avatars.
-- **MDBList:** connect your own MDBList API key (sent from your phone) to sync what you watch, resume across
-  devices, use your watchlist as the Library, add titles to your lists, show your lists as Home rows, and see up to
-  eight ratings on a title's page.
+- **Failures that explain themselves:** the error box says what went wrong (a web page instead of video, a sign-in
+  page, too slow) and auto-play moves to the next source saying why. A source you pick by hand stops at the error box
+  instead, with Retry first when it's only slow or not cached yet.
+- **Controls:** one row, a Centred or Minimal layout, the title's logo, Previous episode across seasons, and a second
+  Back to leave (you can turn that off).
+- **Subtitles:** addon subtitles auto-synced to the ones in the video, a Manual sync timeline, presets (Standard,
+  Large, High contrast, Soft), three built-in fonts plus your own, and an outline width.
 
-## What's gone
+### Your services
 
-- Plugins and scrapers, in-app debrid sign-in and the debrid library, Trakt and Simkl. Their lists still arrive as
-  addon catalogs; MDBList is the one tracker KE syncs with (above).
-- Layout presets, watch party, ambient mode, Jellyfin and Emby, automatic subtitle sync, post-play
-  recommendations, Anime Skip, crash reporting, and the IAMF and MPEG-H decoders.
-- Bengali, Croatian and Serbian (Latin). KE has 34 translations; some are only partly done.
+- **Stremio addons:** KE plays what your addons return, as Nuvio does.
+- **MDBList:** your own API key, sent from your phone. Syncs what you watch, resumes across devices, uses your
+  watchlist as the Library, adds titles to your lists, shows your lists as Home rows, and shows up to eight ratings on a title's page.
+- **Simkl:** your own app id; each profile signs in with a code, playback scrobbles, and Simkl can be the Continue
+  watching and Library source.
+- **WeTrakr:** your own app id; each profile signs in with a code, and WeTrakr can be the Continue watching and
+  Library source, with scrobbles, ratings, your lists on Home and in the Lists panel, and "More like this". New in 1.4.0 and not yet tested
+  against a live account.
+- **Usenet, built in:** your own news servers and Newznab indexers (NZBHydra2 and Prowlarr work), off until you turn
+  it on per profile. Results get their own group in the sources list. Not yet tested here with a live provider.
+- **P2P:** torrent sources are marked P2P and play through the built-in engine only with P2P Streaming on. A start
+  waits up to 3 minutes while data keeps arriving, and auto-play skips them while P2P is off.
+- **Rating posters and badges:** Posters+, RPDB and similar posters on cards, and Fusion badge packs.
+
+## What KE leaves out
+
+- **Plugins and scrapers, in-app debrid and Trakt.** Your addons already do all three. Trakt lists still arrive as
+  addon catalogs, and KE syncs with MDBList, Simkl and WeTrakr instead.
+- **Debrid stays in your addons.** KE plays the links your addons return; it never sends a torrent to a debrid
+  account itself. To use a debrid service, set it up inside your addon. Usenet is built in, on your own servers,
+  with no debrid in between.
+- Also cut: layout presets, watch party, ambient mode, Jellyfin and Emby, post-play recommendations, Anime Skip, crash
+  reporting, and the IAMF and MPEG-H decoders.
 
 ## Screenshots
 
@@ -69,26 +117,13 @@ https://github.com/user-attachments/assets/de75164a-e5c4-408c-b980-94ef0a529095
 </tr>
 <tr>
 <td><a href="assets/screenshots/library.jpg"><img src="assets/screenshots/library.jpg" width="420" alt="Library, All tab"></a><br>Library</td>
-<td><a href="assets/screenshots/search-discover.jpg"><img src="assets/screenshots/search-discover.jpg" width="420" alt="Search with Discover filters"></a><br>Search and Discover</td>
+<td><a href="assets/screenshots/search-discover.jpg"><img src="assets/screenshots/search-discover.jpg" width="420" alt="Search and Discover: family movies from the TMDB Popular catalog"></a><br>Search and Discover</td>
 </tr>
 <tr>
 <td><a href="assets/screenshots/settings-account.jpg"><img src="assets/screenshots/settings-account.jpg" width="420" alt="Settings, Account page"></a><br>Settings: Account and sync</td>
 <td><a href="assets/screenshots/settings-audio-video.jpg"><img src="assets/screenshots/settings-audio-video.jpg" width="420" alt="Settings, Playback, Audio and video tab"></a><br>Settings: frame rate, resolution and Dolby Vision</td>
 </tr>
 </table>
-
-## Numbers
-
-Against NuvioMedia 1.1.0-beta.9 on 2026-10-31, non-blank lines ("UI" = Kotlin files with Compose UI in them):
-
-| | NuvioMedia | KE | Change |
-|---|---:|---:|---:|
-| UI code | 90,543 | 54,805 | -39.5% |
-| All app code (Kotlin + Java) | 241,956 | 169,363 | -30% |
-| Unit tests | 46,208 | 50,496 | +9% |
-
-On a Shield (KE 0.9.0-ke40, KE only, so not a speed comparison): Live TV channel change median 0.86 s, a repeat
-search 0.4 s.
 
 ## Credits and licence
 
@@ -99,7 +134,7 @@ GPL-3.0, like the original, with upstream copyright notices kept. Third-party co
 [THIRD_PARTY_NOTICES.md](app/src/main/assets/licenses/THIRD_PARTY_NOTICES.md), which also ships inside the APK. Each
 release attaches the source for the GPL and LGPL libraries the APK carries.
 
-Questions, setup help and release news: [r/nuvioke](https://www.reddit.com/r/nuvioke/).
+Questions, setup help and ideas: [GitHub Discussions](https://github.com/Arshad-Kamal/Nuvio-KE/discussions).
 
 Found a bug? Use the [bug report form](https://github.com/Arshad-Kamal/Nuvio-KE/issues/new/choose);
 [CONTRIBUTING.md](CONTRIBUTING.md) covers what to include and which pull requests I take.

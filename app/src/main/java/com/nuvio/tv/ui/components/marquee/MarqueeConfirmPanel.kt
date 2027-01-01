@@ -10,12 +10,14 @@ import androidx.tv.material3.Text
 import com.nuvio.tv.ui.components.PanelEyebrow
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.util.holdReleaseGuard
 
 /**
  * A confirm (approved sandbox `u8-collections-marquee` stage 7, the U5 consent panel's shape): a
  * compact panel centred over the veil with [eyebrow], [body], then Cancel (focused, so a
  * reflexive OK never confirms) and [confirmLabel], red at rest when [destructive]. Back and
  * Cancel call [onDismiss]; [onConfirm] runs the action (the caller closes the panel).
+ * [openedByHold]: the repeats and release of the OK (or MENU) that opened it do not press Cancel.
  */
 @Composable
 internal fun MarqueeConfirmPanel(
@@ -25,7 +27,8 @@ internal fun MarqueeConfirmPanel(
     cancelLabel: String,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
-    destructive: Boolean = false
+    destructive: Boolean = false,
+    openedByHold: Boolean = false
 ) {
     val tokens = NuvioTheme.marquee.stream
     val cancelFocus = remember { FocusRequester() }
@@ -46,7 +49,7 @@ internal fun MarqueeConfirmPanel(
             MarqueeGlassTextButton(
                 label = cancelLabel,
                 onClick = onDismiss,
-                modifier = Modifier.focusRequester(cancelFocus)
+                modifier = Modifier.focusRequester(cancelFocus).holdReleaseGuard(enabled = openedByHold)
             )
             MarqueeGlassTextButton(
                 label = confirmLabel,

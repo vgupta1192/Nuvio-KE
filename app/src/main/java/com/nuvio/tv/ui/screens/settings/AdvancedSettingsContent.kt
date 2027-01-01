@@ -87,6 +87,9 @@ fun AdvancedSettingsContent(
     // Null until loaded (see the ViewModel); rows wait for it.
     val uiState = viewModel.uiState.collectAsStateWithLifecycle().value
     val context = LocalContext.current
+    // The Dolby Vision diagnostics card names a DV decoder; walking the codec list is a one-time
+    // job, so it is warmed here, off the main thread, instead of inside composition (A9 Y4-1).
+    LaunchedEffect(Unit) { withContext(Dispatchers.Default) { warmDvDecoderLookup() } }
 
     val scope = rememberCoroutineScope()
 
@@ -275,9 +278,6 @@ fun AdvancedSettingsContent(
                 },
                 onApply = {
                     runApplyAssessment(scope = scope, context = context, state = assessmentState)
-                },
-                onApplyPreset = {
-                    runApplyShieldPreset(scope = scope, context = context, state = assessmentState)
                 }
             )
             AdvancedSection.DOLBY_VISION -> {

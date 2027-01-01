@@ -135,6 +135,9 @@ internal class CountingDataSource(
     }
 
     override fun close() = upstream.close()
+
+    // A9 Y1-6: as in LoggingDataSource, delegation leaves the Java default (no headers) in place.
+    override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
 }
 
 /**

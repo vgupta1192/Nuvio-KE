@@ -68,6 +68,20 @@ class LibraryShelvesTest {
     }
 
     @Test
+    fun `WeTrakr's Waiting shelf sits right after Watching (Spec 166 G1)`() {
+        val entries = listOf(
+            entry("d", type = "series", list = TrackingListStatus.DROPPED),
+            entry("c", type = "series", list = TrackingListStatus.COMPLETED),
+            entry("h", type = "series", list = TrackingListStatus.ON_HOLD),
+            entry("p", type = "series", list = TrackingListStatus.PLAN_TO_WATCH),
+            entry("a", type = "series", list = TrackingListStatus.WAITING),
+            entry("w", type = "series", list = TrackingListStatus.WATCHING)
+        )
+        assertEquals(listOf("w", "a", "p", "h", "c", "d"), shelves(entries).map { it.entries.single().id })
+        assertEquals("${LibraryTypeTab.ALL_KEY}:list:waiting", shelves(entries)[1].key)
+    }
+
+    @Test
     fun `All lists the shelves in Q1 order, empty ones left out`() {
         val entries = listOf(
             entry("m1", addedAt = 2_000L, genres = listOf("Drama")),
@@ -211,6 +225,13 @@ class LibraryShelvesTest {
         val entries = listOf(entry("1", name = "The Zoo"), entry("2", name = "Apple"), entry("3", name = "A Bear"))
         assertEquals(listOf("2", "3", "1"), sortLibraryEntries(entries, LibrarySortOption.TITLE_ASC, emptyMap()).map { it.id })
         assertEquals(listOf("1", "3", "2"), sortLibraryEntries(entries, LibrarySortOption.TITLE_DESC, emptyMap()).map { it.id })
+    }
+
+    @Test
+    fun `equal titles sort by id both ways, a nameless one by its id`() {
+        val entries = listOf(entry("b", name = "The Same"), entry("z", name = ""), entry("a", name = "Same"))
+        assertEquals(listOf("a", "b", "z"), sortLibraryEntries(entries, LibrarySortOption.TITLE_ASC, emptyMap()).map { it.id })
+        assertEquals(listOf("z", "a", "b"), sortLibraryEntries(entries, LibrarySortOption.TITLE_DESC, emptyMap()).map { it.id })
     }
 
     @Test

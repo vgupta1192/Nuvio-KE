@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.nuvio.tv.core.server.DeviceIpAddress
 import com.nuvio.tv.core.server.SubtitleFontServer
 import com.nuvio.tv.core.server.SubtitleFontWebPage
+import com.nuvio.tv.data.local.BuiltInSubtitleFont
 import com.nuvio.tv.data.local.PlayerSettingsDataStore
 import com.nuvio.tv.data.local.UserSubtitleFont
 import com.nuvio.tv.data.local.UserSubtitleFontAddResult
@@ -124,6 +125,12 @@ class SubtitleFontsViewModel internal constructor(
     /** OK on a row: [font] (null = Default) for this profile, then the panel closes. */
     fun pick(font: UserSubtitleFont?) {
         viewModelScope.launch { settings.setSubtitleFont(font?.id, font?.family) }
+        closePanel()
+    }
+
+    /** Spec 172 S1: OK on a built-in font row; stored with its family, which mpv selects it by. */
+    fun pickBuiltIn(font: BuiltInSubtitleFont) {
+        viewModelScope.launch { settings.setSubtitleFont(font.id, font.family) }
         closePanel()
     }
 

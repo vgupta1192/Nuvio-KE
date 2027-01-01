@@ -13,11 +13,16 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.Rule
+import com.nuvio.tv.DefaultLocaleRule
 
 /** Spec 105 S4 C1: the ratings line's state and score text. */
 class DetailMdbListRatingsTest {
     private val matrix = "tt0133093" to "movie"
     private val scores = MdbListScores(mapOf(IMDB to 8.7, TOMATOES to 83.0, TMDB to 82.0))
+
+    @get:Rule
+    val locale = DefaultLocaleRule()
 
     @Test
     fun `the line shows only sources with a score, in the chosen order`() {

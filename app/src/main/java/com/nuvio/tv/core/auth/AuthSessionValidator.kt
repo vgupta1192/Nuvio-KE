@@ -28,10 +28,10 @@ internal class AuthSessionValidator(
 
     suspend fun validate(force: Boolean): AuthSessionValidationOutcome =
         mutex.withLock {
+            // No token here: the caller saw a user, so the session left in between (the same race as a
+            // token that moves on mid-check); the next library status decides (round 3, 1f6c4f3e).
             val accessToken = auth.currentAccessTokenOrNull()?.takeIf { it.isNotBlank() }
-                ?: return@withLock AuthSessionValidationOutcome(
-                    AuthSessionValidationResult.INVALID_SESSION
-                )
+                ?: return@withLock tokenMovedOnOutcome(error = null)
             if (!force && validatedAccessToken == accessToken) {
                 return@withLock AuthSessionValidationOutcome(
                     AuthSessionValidationResult.VALID
@@ -41,17 +41,7 @@ internal class AuthSessionValidator(
             try {
                 val remoteUser = auth.retrieveUserForCurrentSession(false)
                 if (auth.currentAccessTokenOrNull() != accessToken) {
-                    val hasCurrentSession = auth.currentSessionOrNull() != null
-                    if (hasCurrentSession) {
-                        markCurrentSessionValidated()
-                    }
-                    return@withLock AuthSessionValidationOutcome(
-                        if (hasCurrentSession) {
-                            AuthSessionValidationResult.VALID
-                        } else {
-                            AuthSessionValidationResult.INVALID_SESSION
-                        }
-                    )
+                    return@withLock tokenMovedOnOutcome(error = null)
                 }
                 val localUser = auth.currentUserOrNull()
                 if (
@@ -72,18 +62,7 @@ internal class AuthSessionValidator(
                 throw error
             } catch (error: Throwable) {
                 if (auth.currentAccessTokenOrNull() != accessToken) {
-                    val hasCurrentSession = auth.currentSessionOrNull() != null
-                    if (hasCurrentSession) {
-                        markCurrentSessionValidated()
-                    }
-                    return@withLock AuthSessionValidationOutcome(
-                        if (hasCurrentSession) {
-                            AuthSessionValidationResult.VALID
-                        } else {
-                            AuthSessionValidationResult.INVALID_SESSION
-                        },
-                        error
-                    )
+                    return@withLock tokenMovedOnOutcome(error)
                 }
                 AuthSessionValidationOutcome(
                     result = when {
@@ -98,6 +77,22 @@ internal class AuthSessionValidator(
                 )
             }
         }
+
+    /**
+     * The token moved on while this check ran (a library refresh or clear), so this check judged a token
+     * that is no longer in use. A new session is VALID. With no session left this check never decides,
+     * whatever the error (network, JWT expired, refused): the next library status does, NotAuthenticated
+     * (a clear or sign-out, which owns the sign-out and its notice) or Authenticated (a refresh retry that
+     * succeeded) (Spec 162 S6, Arshad 2026-11-28, escalation 02edbbc7). TRANSIENT_FAILURE keeps the cached
+     * state until then.
+     */
+    private fun tokenMovedOnOutcome(error: Throwable?): AuthSessionValidationOutcome {
+        if (auth.currentSessionOrNull() != null) {
+            markCurrentSessionValidated()
+            return AuthSessionValidationOutcome(AuthSessionValidationResult.VALID)
+        }
+        return AuthSessionValidationOutcome(AuthSessionValidationResult.TRANSIENT_FAILURE, error)
+    }
 
     fun markCurrentSessionValidated() {
         validatedAccessToken = auth.currentAccessTokenOrNull()

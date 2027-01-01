@@ -1,9 +1,14 @@
 package com.nuvio.tv.core.tmdb
 
+import android.content.Context
+import com.nuvio.tv.R
+import com.nuvio.tv.core.util.appLanguageContext
+import dagger.hilt.android.qualifiers.ApplicationContext
 import android.util.Log
 import com.nuvio.tv.core.util.getOrNullUnlessCancelled
 import com.nuvio.tv.core.util.getOrStartShared
 import com.nuvio.tv.data.mapper.metaReleaseDate
+import com.nuvio.tv.data.remote.api.TmdbAggregateCreditsResponse
 import com.nuvio.tv.data.remote.api.TmdbApi
 import com.nuvio.tv.data.remote.api.TmdbCastMember
 import com.nuvio.tv.data.remote.api.TmdbCreditsResponse
@@ -32,6 +37,7 @@ import com.nuvio.tv.domain.model.PersonDetail
 import com.nuvio.tv.domain.model.PosterShape
 import java.time.LocalDate
 import java.util.Locale
+import com.nuvio.tv.core.util.lruCacheMap
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -49,6 +55,18 @@ import kotlinx.coroutines.withContext
 private const val TAG = "TmdbMetadataService"
 private const val TMDB_TRAILER_FALLBACK_LANGUAGE = "en-US"
 
+// Spec 181 P8: what each details request folds in through append_to_response.
+private const val MOVIE_RATINGS_APPEND = "release_dates"
+private const val TV_RATINGS_APPEND = "content_ratings"
+private const val MOVIE_ENRICHMENT_APPENDS = "credits,images,$MOVIE_RATINGS_APPEND,videos"
+private const val TV_ENRICHMENT_APPENDS = "aggregate_credits,images,$TV_RATINGS_APPEND,videos"
+
+/** Spec 149 L2: per-title cache bound, from NuvioTV-Lite 307606122. */
+private const val TITLE_CACHE_SIZE = 48
+
+/** Spec 149 L2: collectionRefCache bound; Lite leaves it unbounded (fork choice, small entries). */
+private const val COLLECTION_REF_CACHE_SIZE = 128
+
 /**
  * TMDB detail-page and browse lookups. Since the TMDB enrichment cut no screen
  * merges TMDB data over addon metadata; what remains: [fetchEnrichment] (the
@@ -61,26 +79,30 @@ private const val TMDB_TRAILER_FALLBACK_LANGUAGE = "en-US"
 class TmdbMetadataService(
     private val tmdbApi: TmdbApi,
     private val ioDispatcher: CoroutineDispatcher,
-    private val apiKeys: TmdbApiKeySource
+    private val apiKeys: TmdbApiKeySource,
+    /** The shown name of a person, company or network TMDB sends none for, in the app language (Spec 192 D10). */
+    private val unknownName: () -> String
 ) {
     @Inject
-    constructor(tmdbApi: TmdbApi, apiKeys: TmdbApiKeySource) : this(tmdbApi, Dispatchers.IO, apiKeys)
+    constructor(tmdbApi: TmdbApi, apiKeys: TmdbApiKeySource, @ApplicationContext context: Context) :
+        this(tmdbApi, Dispatchers.IO, apiKeys, { context.appLanguageContext().getString(R.string.tmdb_name_unknown) })
 
     // Shared enrichment requests run here, not in the first caller's coroutine, so a
     // cancelled caller never cancels the request other callers are awaiting.
     private val serviceScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
-    // In-memory caches
-    private val enrichmentCache = ConcurrentHashMap<String, TmdbEnrichment>()
+    // In-memory caches, LRU-bounded (Spec 149 L2, D7: ~52 KB per title opened, measured on the
+    // Shield; bounded so a session that never restarts stays flat).
+    private val enrichmentCache = lruCacheMap<String, TmdbEnrichment>(TITLE_CACHE_SIZE)
     private val enrichmentInFlight = ConcurrentHashMap<String, Deferred<TmdbEnrichment?>>()
-    private val detailFactsCache = ConcurrentHashMap<String, TmdbDetailFacts>()
+    private val detailFactsCache = lruCacheMap<String, TmdbDetailFacts>(TITLE_CACHE_SIZE)
     private val detailFactsInFlight = ConcurrentHashMap<String, Deferred<TmdbDetailFacts?>>()
-    private val collectionRefCache = ConcurrentHashMap<String, CachedCollectionRef>()
-    private val personCache = ConcurrentHashMap<String, PersonDetail>()
-    private val moreLikeThisCache = ConcurrentHashMap<String, List<MetaPreview>>()
-    private val entityHeaderCache = ConcurrentHashMap<String, TmdbEntityHeader>()
-    private val entityRailCache = ConcurrentHashMap<String, TmdbEntityRailPageResult>()
-    private val entityBrowseCache = ConcurrentHashMap<String, TmdbEntityBrowseData>()
+    private val collectionRefCache = lruCacheMap<String, CachedCollectionRef>(COLLECTION_REF_CACHE_SIZE)
+    private val personCache = lruCacheMap<String, PersonDetail>(TITLE_CACHE_SIZE)
+    private val moreLikeThisCache = lruCacheMap<String, List<MetaPreview>>(TITLE_CACHE_SIZE)
+    private val entityHeaderCache = lruCacheMap<String, TmdbEntityHeader>(TITLE_CACHE_SIZE)
+    private val entityRailCache = lruCacheMap<String, TmdbEntityRailPageResult>(TITLE_CACHE_SIZE)
+    private val entityBrowseCache = lruCacheMap<String, TmdbEntityBrowseData>(TITLE_CACHE_SIZE)
 
     suspend fun fetchEnrichment(
         tmdbId: String,
@@ -103,69 +125,33 @@ class TmdbMetadataService(
         normalizedLanguage: String
     ): TmdbEnrichment? {
         val tmdbType = contentType.tmdbType()
+        val isTv = tmdbType == "tv"
         return try {
-            // Fetch details, credits, images, age rating, and trailers in parallel
-            coroutineScope {
-                val detailsDeferred = async { fetchDetails(numericId, tmdbType, normalizedLanguage) }
-                val creditsDeferred = async {
-                    when (tmdbType) {
-                        "tv" -> {
-                            val aggregate = tmdbApi.getTvAggregateCredits(numericId, apiKeys.key(), normalizedLanguage).body()
-                            // Map aggregate credits to standard format for unified processing
-                            aggregate?.let { agg ->
-                                TmdbCreditsResponse(
-                                    cast = agg.cast?.map { member ->
-                                        TmdbCastMember(
-                                            id = member.id,
-                                            name = member.name,
-                                            character = member.roles?.firstOrNull()?.character,
-                                            profilePath = member.profilePath
-                                        )
-                                    },
-                                    crew = agg.crew?.flatMap { member ->
-                                        member.jobs?.map { job ->
-                                            TmdbCrewMember(
-                                                id = member.id,
-                                                name = member.name,
-                                                job = job.job,
-                                                department = member.department,
-                                                profilePath = member.profilePath
-                                            )
-                                        } ?: emptyList()
-                                    }
-                                )
-                            }
-                        }
-                        else -> tmdbApi.getMovieCredits(numericId, apiKeys.key(), normalizedLanguage).body()
-                    }
-                }
-                val imagesDeferred = async {
-                    val includeImageLanguage = buildIncludeImageLanguage(normalizedLanguage)
-                    when (tmdbType) {
-                        "tv" -> tmdbApi.getTvImages(numericId, apiKeys.key(), includeImageLanguage)
-                        else -> tmdbApi.getMovieImages(numericId, apiKeys.key(), includeImageLanguage)
-                    }.body()
-                }
-                val certificationDeferred = async {
-                    fetchCertification(numericId, tmdbType, normalizedLanguage).certification
-                }
-                val trailersDeferred = async {
-                    fetchTmdbTrailers(
-                        tmdbId = numericId,
-                        tmdbType = tmdbType,
-                        preferredLanguage = normalizedLanguage
-                    )
-                }
-                mapEnrichment(
-                    isTv = tmdbType == "tv",
-                    normalizedLanguage = normalizedLanguage,
-                    details = detailsDeferred.await(),
-                    credits = creditsDeferred.await(),
-                    images = imagesDeferred.await(),
-                    certification = certificationDeferred.await(),
-                    trailers = trailersDeferred.await()
+            // One request (Spec 181 P8): credits, images, age rating and trailers ride the details
+            // call through append_to_response instead of five parallel requests on TMDB's
+            // connection limit. Only the en-US trailer fallback stays a request of its own.
+            val details = fetchDetails(
+                numericId,
+                tmdbType,
+                normalizedLanguage,
+                appendToResponse = if (isTv) TV_ENRICHMENT_APPENDS else MOVIE_ENRICHMENT_APPENDS,
+                includeImageLanguage = buildIncludeImageLanguage(normalizedLanguage)
+            ) ?: return null
+            val credits = if (isTv) details.aggregateCredits?.toCreditsResponse() else details.credits
+            mapEnrichment(
+                isTv = isTv,
+                normalizedLanguage = normalizedLanguage,
+                details = details,
+                credits = credits,
+                images = details.images,
+                certification = certificationOf(details, tmdbType, normalizedLanguage).certification,
+                trailers = fetchTmdbTrailers(
+                    tmdbId = numericId,
+                    tmdbType = tmdbType,
+                    preferredLanguage = normalizedLanguage,
+                    localizedResults = details.videos?.results.orEmpty()
                 )
-            }
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -173,6 +159,29 @@ class TmdbMetadataService(
             null
         }
     }
+
+    /** Aggregate (series) credits in the standard credits shape, so both map the same way. */
+    private fun TmdbAggregateCreditsResponse.toCreditsResponse() = TmdbCreditsResponse(
+        cast = cast?.map { member ->
+            TmdbCastMember(
+                id = member.id,
+                name = member.name,
+                character = member.roles?.firstOrNull()?.character,
+                profilePath = member.profilePath
+            )
+        },
+        crew = crew?.flatMap { member ->
+            member.jobs?.map { job ->
+                TmdbCrewMember(
+                    id = member.id,
+                    name = member.name,
+                    job = job.job,
+                    department = member.department,
+                    profilePath = member.profilePath
+                )
+            } ?: emptyList()
+        }
+    )
 
     private fun mapEnrichment(
         isTv: Boolean,
@@ -315,7 +324,7 @@ class TmdbMetadataService(
     /**
      * Facts addon metas lack (studios/networks, original title, TMDB score and votes,
      * the local certification and its descriptors, movie release dates): one details
-     * and one certification request in parallel, cached per id, type and language.
+     * request with the ratings appended (Spec 181 P8), cached per id, type and language.
      * The movie's collection ref is cached on the way, so [fetchCollectionRef] after
      * this makes no request. Failure returns null and is not cached.
      */
@@ -339,22 +348,21 @@ class TmdbMetadataService(
         tmdbType: String,
         normalizedLanguage: String
     ): TmdbDetailFacts? = try {
-        coroutineScope {
-            // A failed certification request leaves the details facts standing.
-            val certificationDeferred = async {
-                runCatching { fetchCertification(numericId, tmdbType, normalizedLanguage) }
-                    .getOrNullUnlessCancelled() ?: FetchedCertification(null, emptyList())
-            }
-            val details = fetchDetails(numericId, tmdbType, normalizedLanguage)
-            val fetched = certificationDeferred.await()
-            if (details == null) return@coroutineScope null
-            if (tmdbType != "tv") cacheCollectionRef(numericId, normalizedLanguage, details)
+        val details = fetchDetails(
+            numericId,
+            tmdbType,
+            normalizedLanguage,
+            appendToResponse = if (tmdbType == "tv") TV_RATINGS_APPEND else MOVIE_RATINGS_APPEND
+        )
+        details?.let {
+            if (tmdbType != "tv") cacheCollectionRef(numericId, normalizedLanguage, it)
+            val fetched = certificationOf(it, tmdbType, normalizedLanguage)
             TmdbDetailFacts(
-                originalTitle = details.originalTitleOrNull(),
-                voteAverage = details.voteAverage?.takeIf { it > 0.0 },
-                voteCount = details.voteCount?.takeIf { it > 0 },
-                productionCompanies = details.productionCompanies(),
-                networks = details.networks(),
+                originalTitle = it.originalTitleOrNull(),
+                voteAverage = it.voteAverage?.takeIf { avg -> avg > 0.0 },
+                voteCount = it.voteCount?.takeIf { count -> count > 0 },
+                productionCompanies = it.productionCompanies(),
+                networks = it.networks(),
                 ageRating = fetched.certification?.rating,
                 ageRatingDescriptors = fetched.certification?.descriptors.orEmpty(),
                 releaseDates = fetched.releaseDates
@@ -367,11 +375,16 @@ class TmdbMetadataService(
         null
     }
 
-    private suspend fun fetchDetails(numericId: Int, tmdbType: String, normalizedLanguage: String) =
-        when (tmdbType) {
-            "tv" -> tmdbApi.getTvDetails(numericId, apiKeys.key(), normalizedLanguage)
-            else -> tmdbApi.getMovieDetails(numericId, apiKeys.key(), normalizedLanguage)
-        }.body()
+    private suspend fun fetchDetails(
+        numericId: Int,
+        tmdbType: String,
+        normalizedLanguage: String,
+        appendToResponse: String,
+        includeImageLanguage: String? = null
+    ) = when (tmdbType) {
+        "tv" -> tmdbApi.getTvDetails(numericId, apiKeys.key(), normalizedLanguage, appendToResponse, includeImageLanguage)
+        else -> tmdbApi.getMovieDetails(numericId, apiKeys.key(), normalizedLanguage, appendToResponse, includeImageLanguage)
+    }.body()
 
     /** Caches a movie's collection ref (null = no collection) for [fetchCollectionRef]. */
     private fun cacheCollectionRef(
@@ -384,19 +397,21 @@ class TmdbMetadataService(
         return ref
     }
 
-    /** The local certification (and, for movies, every country's release dates). */
-    private suspend fun fetchCertification(
-        numericId: Int,
+    /**
+     * The local certification (and, for movies, every country's release dates), from the
+     * `release_dates` / `content_ratings` appended to [details].
+     */
+    private fun certificationOf(
+        details: TmdbDetailsResponse,
         tmdbType: String,
         normalizedLanguage: String
     ): FetchedCertification = when (tmdbType) {
         "tv" -> {
-            val ratings = tmdbApi.getTvContentRatings(numericId, apiKeys.key()).body()?.results.orEmpty()
+            val ratings = details.contentRatings?.results.orEmpty()
             FetchedCertification(selectTvCertification(ratings, normalizedLanguage), emptyList())
         }
         else -> {
-            val releases = tmdbApi.getMovieReleaseDates(numericId, apiKeys.key()).body()?.results.orEmpty()
-                .toMetaReleaseDates()
+            val releases = details.releaseDates?.results.orEmpty().toMetaReleaseDates()
             FetchedCertification(selectMovieCertification(releases, normalizedLanguage), releases)
         }
     }
@@ -430,20 +445,20 @@ class TmdbMetadataService(
         }
     }
 
+    /** [localizedResults]: the videos appended to the details call, in [preferredLanguage]. */
     private suspend fun fetchTmdbTrailers(
         tmdbId: Int,
         tmdbType: String,
-        preferredLanguage: String
+        preferredLanguage: String,
+        localizedResults: List<TmdbVideoResult>
     ): List<MetaTrailer> {
-        val localizedResults = fetchTmdbVideos(tmdbId, tmdbType, preferredLanguage, label = "localized")
-
         val mergedResults = if (
             localizedResults.isNotEmpty() ||
             preferredLanguage.equals(TMDB_TRAILER_FALLBACK_LANGUAGE, ignoreCase = true)
         ) {
             localizedResults
         } else {
-            localizedResults + fetchTmdbVideos(tmdbId, tmdbType, TMDB_TRAILER_FALLBACK_LANGUAGE, label = "fallback")
+            localizedResults + fetchTmdbVideos(tmdbId, tmdbType, TMDB_TRAILER_FALLBACK_LANGUAGE)
         }
 
         return rankTmdbTrailers(mergedResults)
@@ -464,8 +479,7 @@ class TmdbMetadataService(
     private suspend fun fetchTmdbVideos(
         tmdbId: Int,
         tmdbType: String,
-        language: String,
-        label: String
+        language: String
     ): List<TmdbVideoResult> = try {
         when (tmdbType) {
             "tv" -> tmdbApi.getTvVideos(tmdbId, apiKeys.key(), language)
@@ -475,7 +489,7 @@ class TmdbMetadataService(
         throw e
     } catch (e: Exception) {
         val kind = if (tmdbType == "tv") "TV" else "movie"
-        Log.w(TAG, "Failed to fetch $label $kind trailers for $tmdbId: ${e.message}")
+        Log.w(TAG, "Failed to fetch fallback $kind trailers for $tmdbId: ${e.message}")
         emptyList()
     }
 
@@ -627,7 +641,7 @@ class TmdbMetadataService(
         }
     }
 
-    private val collectionCache = ConcurrentHashMap<String, List<MetaPreview>>()
+    private val collectionCache = lruCacheMap<String, List<MetaPreview>>(TITLE_CACHE_SIZE)
 
     suspend fun fetchMovieCollection(
         collectionId: Int,
@@ -760,7 +774,7 @@ class TmdbMetadataService(
             header = tmdbHeader ?: TmdbEntityHeader(
                 id = entityId,
                 kind = entityKind,
-                name = fallbackHeaderName ?: "Unknown",
+                name = fallbackHeaderName ?: unknownName(),
                 logo = null,
                 originCountry = null,
                 secondaryLabel = null,
@@ -798,7 +812,7 @@ class TmdbMetadataService(
                             kind = entityKind,
                             name = body.name?.takeIf { it.isNotBlank() }
                                 ?: fallbackName?.takeIf { it.isNotBlank() }
-                                ?: "Unknown",
+                                ?: unknownName(),
                             logo = tmdbImageUrl(body.logoPath, size = "w500"),
                             originCountry = body.originCountry?.takeIf { it.isNotBlank() },
                             secondaryLabel = body.headquarters?.takeIf { it.isNotBlank() },
@@ -817,7 +831,7 @@ class TmdbMetadataService(
                             kind = entityKind,
                             name = body.name?.takeIf { it.isNotBlank() }
                                 ?: fallbackName?.takeIf { it.isNotBlank() }
-                                ?: "Unknown",
+                                ?: unknownName(),
                             logo = tmdbImageUrl(body.logoPath, size = "w500"),
                             originCountry = body.originCountry?.takeIf { it.isNotBlank() },
                             secondaryLabel = body.headquarters?.takeIf { it.isNotBlank() },
@@ -1111,7 +1125,7 @@ class TmdbMetadataService(
 
                 val allCredits = credits?.cast.orEmpty().map { it.toRawPersonCredit() } +
                     credits?.crew.orEmpty().map { it.toRawPersonCredit() }
-                val name = person.name ?: "Unknown"
+                val name = person.name ?: unknownName()
 
                 val detail = PersonDetail(
                     tmdbId = person.id,
@@ -1144,12 +1158,12 @@ class TmdbMetadataService(
 
     /**
      * A person's credits grouped by department (cast = [ACTING_DEPARTMENT]), most credits first:
-     * posterless credits dropped, one entry per title (type + id) per department with its roles
+     * posterless credits and talk-show guest spots dropped, one entry per title (type + id) per department with its roles
      * joined, newest first (upcoming kept, 29/Q5), undated last, then best-rated.
      */
     private fun personDepartments(credits: List<RawPersonCredit>): List<PersonDepartment> =
         credits
-            .filter { it.isTitleCredit && it.posterPath != null }
+            .filter { it.isTitleCredit && it.posterPath != null && !it.isTalkShowGuestAppearance() }
             .groupBy { it.department }
             .map { (department, departmentCredits) ->
                 PersonDepartment(
@@ -1223,7 +1237,20 @@ private class RawPersonCredit(
 ) {
     val isTitleCredit: Boolean
         get() = mediaType == TmdbEntityMediaType.MOVIE.value || mediaType == TmdbEntityMediaType.TV.value
+
+    /**
+     * A cast credit on a TV talk show (TMDB genre 10767) not credited as its host: guest spots on late-night
+     * and morning shows would crowd out the person's films and series (Spec 162 S12, A8 N3-9).
+     */
+    fun isTalkShowGuestAppearance(): Boolean =
+        department == ACTING_DEPARTMENT &&
+            mediaType == TmdbEntityMediaType.TV.value &&
+            genreIds.orEmpty().contains(TMDB_TALK_GENRE_ID) &&
+            role?.let { TALK_SHOW_HOST_ROLE.containsMatchIn(it) } != true
 }
+
+private const val TMDB_TALK_GENRE_ID = 10767
+private val TALK_SHOW_HOST_ROLE = Regex("\\b(co-?)?host(s|ess)?\\b", RegexOption.IGNORE_CASE)
 
 private fun TmdbPersonCreditCast.toRawPersonCredit() = RawPersonCredit(
     id = id, title = title, name = name, mediaType = mediaType, posterPath = posterPath?.takeIf { it.isNotBlank() },

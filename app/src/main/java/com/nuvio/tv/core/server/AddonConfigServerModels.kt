@@ -34,7 +34,10 @@ data class CatalogInfo(
     val catalogName: String,
     val addonName: String,
     val type: String,
-    val isDisabled: Boolean
+    val isDisabled: Boolean,
+    /** What a collection source stores for this catalog; empty on a collection's own row. */
+    val addonId: String = "",
+    val catalogId: String = ""
 )
 
 @Serializable
@@ -106,7 +109,11 @@ data class TmdbFiltersInfo(
     val withNetworks: String? = null,
     val year: Int? = null,
     val watchRegion: String? = null,
-    val withWatchProviders: String? = null
+    val withWatchProviders: String? = null,
+    val withoutGenres: String? = null,
+    val withoutKeywords: String? = null,
+    val withoutCompanies: String? = null,
+    val withoutWatchProviders: String? = null
 )
 
 data class TmdbSourceMetadataRequest(
@@ -145,11 +152,17 @@ data class PageState(
     val followAddonsOrder: Boolean = false
 )
 
+/**
+ * One save from the phone page. [served] is the state that page was built from: what a save leaves out counts as removed
+ * or un-hidden only if the page showed it (an addon still loading then, or a disabled addon's catalogs, were not there).
+ */
 data class PendingAddonChange(
     val id: String = UUID.randomUUID().toString(),
+    val served: PageState = PageState(addons = emptyList(), catalogs = emptyList()),
     val proposedUrls: List<String>,
     val proposedCatalogOrderKeys: List<String> = emptyList(),
-    val proposedDisabledCatalogKeys: List<String> = emptyList(),
+    /** Null = not in the save, so no change; empty = nothing hidden. */
+    val proposedDisabledCatalogKeys: List<String>? = null,
     val proposedCollectionsJson: String? = null,
     val proposedDisabledCollectionKeys: List<String> = emptyList(),
     val proposedFollowAddonsOrder: Boolean? = null,

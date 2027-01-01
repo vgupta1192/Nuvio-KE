@@ -4,11 +4,12 @@ import com.nuvio.tv.core.contentfilter.ActiveFilter
 import com.nuvio.tv.core.contentfilter.TagPriority
 import com.nuvio.tv.core.contentfilter.TitleTagLookup
 import com.nuvio.tv.core.contentfilter.TitleVerdict
+import com.nuvio.tv.core.contentfilter.request
 import com.nuvio.tv.core.contentfilter.shown
-import com.nuvio.tv.core.contentfilter.titleRef
 import com.nuvio.tv.core.contentfilter.verdictOf
 import com.nuvio.tv.core.contentfilter.waitsForTags
 import com.nuvio.tv.data.mdblist.isMdbListHomeRow
+import com.nuvio.tv.data.wetrakr.isWeTrakrHomeRow
 import com.nuvio.tv.domain.contentfilter.ContentFilter
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.MetaPreview
@@ -48,7 +49,7 @@ internal class HomeDrawFilter(
                 val verdict = lookup.verdictOf(filter, item)
                 if (verdict == TitleVerdict.Undecided) undecided = true
                 if (lookup.waitsForTags(filter, item, preview, verdict)) {
-                    item.titleRef()?.let { lookup.request(it, priority) }
+                    lookup.request(item, priority)
                 }
                 verdict.shown(item, preview).also { if (it !== item) changed = true }
             }
@@ -78,13 +79,14 @@ internal data class DrawnCatalogRows(
  * [releasedRows] (display order, custom titles and the unreleased filter applied) through [drawFilter].
  * The display rows match [releasedRows] one to one, in order (callers key them by position). The hero
  * picks from the drawn rows, so it never shows a title the filter hides, and skips rows the filter
- * emptied, so they cost no hero slot (rows empty before the filter keep today's slot rule). MDBList rows
- * never feed it: their titles carry no backdrop (Spec 105 S5b1), so they would only take slots.
+ * emptied, so they cost no hero slot (rows empty before the filter keep today's slot rule). Tracker list
+ * rows never feed it: their titles carry no backdrop (Spec 105 S5b1; WeTrakr's, Spec 166 W3e), so they would only
+ * take slots.
  */
 internal fun drawCatalogRows(releasedRows: List<CatalogRow>, drawFilter: HomeDrawFilter?): DrawnCatalogRows {
     val drawn = drawFilter?.draw(releasedRows)
     val heroRows = (drawn?.rows ?: releasedRows).filterIndexed { index, row ->
-        !row.isMdbListHomeRow() && (row.items.isNotEmpty() || releasedRows[index].items.isEmpty())
+        !row.isMdbListHomeRow() && !row.isWeTrakrHomeRow() && (row.items.isNotEmpty() || releasedRows[index].items.isEmpty())
     }
     return DrawnCatalogRows(drawn?.rows ?: releasedRows, pickHeroSlots(heroRows), drawn?.heldRowKeys.orEmpty())
 }

@@ -1,6 +1,7 @@
 package com.nuvio.tv.ui.screens.player
 
 import com.nuvio.tv.data.local.StreamAutoPlayMode
+import com.nuvio.tv.core.player.NextEpisodeInfo
 import com.nuvio.tv.core.player.PlayerUiState
 
 /**
@@ -23,6 +24,35 @@ internal val PlayerUiState.backTreatsSwitchAsAutoPlay: Boolean
         streamAutoPlayPreferBingeGroupForNextEpisode,
         streamAutoPlayNextEpisodeEnabled
     )
+
+/** The next episode an ended one asks about ("Continue watching?", with Auto-play next episode Off); null: no question. */
+internal val PlayerUiState.endPromptDue: NextEpisodeInfo?
+    get() = nextEpisode?.takeIf {
+        it.hasAired &&
+            playbackEnded &&
+            error == null &&
+            backTreatsSwitchAsAutoPlay &&
+            !streamAutoPlayNextEpisodeEnabled &&
+            previousEpisodeSearch == null &&
+            pendingExitReason == null
+    }
+
+/** [endPromptDue], once the viewer's own Next has nothing on its way: no search, no panel it opened (Spec 232 F52). */
+internal val PlayerUiState.endPromptShown: NextEpisodeInfo?
+    get() = endPromptDue.takeIf { !viewerSwitchPickerOpen && postPlayMode?.blocksNaturalCompletion() != true }
+
+/**
+ * An ended title moves on by itself: to the next episode, or out of the player. Not while something is still being found
+ * or asked, nor while the sleep timer waits for the viewer's pick ([heldForPick], Spec 232 F51).
+ */
+internal fun PlayerUiState.leavesAtEnd(heldForPick: Boolean): Boolean =
+    playbackEnded &&
+        error == null &&
+        postPlayMode?.blocksNaturalCompletion() != true &&
+        previousEpisodeSearch == null &&
+        endPromptDue == null &&
+        !heldForPick &&
+        pendingExitReason == null
 
 /**
  * Spec 113 D1 (F3): a player entry launched before this process started, so Android restored it

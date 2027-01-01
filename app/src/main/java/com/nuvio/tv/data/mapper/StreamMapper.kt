@@ -110,7 +110,7 @@ internal fun List<SubtitleDto>?.toStreamSubtitles(addonName: String, addonLogo: 
         .mapNotNull { dto ->
             subtitleOrNull(
                 dto.id, dto.url, dto.lang, null, addonName, addonLogo,
-                dto.movieReleaseName, dto.subtitleFileName, dto.releaseGroup
+                dto.movieReleaseName, dto.subtitleFileName, dto.releaseGroup, subtitleLabelText(dto.label)
             )
         }
         .take(MAX_STREAM_SUBTITLES)
@@ -126,7 +126,7 @@ internal fun List<SubtitleItemDto>?.toAddonSubtitles(addonName: String, addonLog
             val lang = dto.lang?.takeIf { it.isNotBlank() } ?: dto.language
             subtitleOrNull(
                 dto.id, dto.url, lang, dto.headers, addonName, addonLogo,
-                dto.movieReleaseName, dto.subtitleFileName, dto.releaseGroup
+                dto.movieReleaseName, dto.subtitleFileName, dto.releaseGroup, subtitleLabelText(dto.label)
             )
         }
         .take(MAX_ADDON_SUBTITLES)
@@ -136,8 +136,8 @@ internal fun List<SubtitleItemDto>?.toAddonSubtitles(addonName: String, addonLog
  * One home for untrusted addon subtitle entries, from stream rows and the subtitles
  * resource alike. Only http(s) urls survive (no file:, content:, data:, ... reaching
  * ExoPlayer); headers go through [sanitizeHeaderMap]; a blank lang falls back to
- * "und" and a blank id derives from lang and url. Release fields are display text only
- * (one line, capped).
+ * "und" and a blank id derives from lang and url. Release fields and the Stremio `label` are
+ * display text only (one line, capped).
  */
 private fun subtitleOrNull(
     id: String?,
@@ -148,7 +148,8 @@ private fun subtitleOrNull(
     addonLogo: String?,
     movieReleaseName: String?,
     subtitleFileName: String?,
-    releaseGroup: String?
+    releaseGroup: String?,
+    label: String?
 ): Subtitle? {
     val httpUrl = url?.trim()?.takeIf(::isHttpUrl) ?: return null
     val resolvedLang = lang?.takeIf { it.isNotBlank() } ?: "und"
@@ -160,9 +161,14 @@ private fun subtitleOrNull(
         addonLogo = addonLogo,
         headers = sanitizeHeaderMap(headers),
         releaseName = subtitleReleaseName(movieReleaseName, subtitleFileName),
-        releaseGroup = releaseGroup?.let(::oneLineCapped)
+        releaseGroup = releaseGroup?.let(::oneLineCapped),
+        label = label?.let(::oneLineCapped)
     )
 }
+
+/** The Stremio subtitle `label` when the addon sent a string; any other JSON shape is dropped. */
+internal fun subtitleLabelText(label: JsonElement?): String? =
+    (label as? JsonPrimitive)?.takeIf { it.isString }?.content
 
 /**
  * A subtitle's release name: the addon's release field, else its file name without the

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -51,6 +52,9 @@ import com.nuvio.tv.ui.theme.NuvioTheme
  * A dimmed row (`enabled = false`) draws faded and STAYS focusable so D-pad paths never skip it;
  * OK does nothing and the caller puts the reason in [helper]. Never use `clickable(enabled =
  * false)` for this: it drops focusability.
+ *
+ * With [trailingFirst] (choices, Spec 205 D6) [trailing] is measured before the text, at its full width, and the
+ * label and helper wrap in what is left; otherwise the text comes first and [trailing] gets the rest.
  */
 @Composable
 internal fun MarqueeFormRow(
@@ -64,6 +68,7 @@ internal fun MarqueeFormRow(
     helperContent: (@Composable (lit: Boolean) -> Unit)? = null,
     leadingIcon: ImageVector? = null,
     labelBadge: (@Composable () -> Unit)? = null,
+    trailingFirst: Boolean = false,
     trailing: @Composable RowScope.(lit: Boolean) -> Unit
 ) {
     val marquee = NuvioTheme.marquee
@@ -91,7 +96,9 @@ internal fun MarqueeFormRow(
         horizontalArrangement = Arrangement.spacedBy(tokens.innerGap),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.widthIn(max = tokens.labelMaxWidth)) {
+        // A Row measures its weighted child last.
+        val textModifier = if (trailingFirst) Modifier.weight(1f).wrapContentWidth(Alignment.Start) else Modifier
+        Column(modifier = textModifier.widthIn(max = tokens.labelMaxWidth)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (leadingIcon != null) {
                     Icon(
@@ -107,7 +114,7 @@ internal fun MarqueeFormRow(
                     text = label,
                     style = NuvioTheme.textStyles.button,
                     color = if (destructive) tokens.destructiveText else NuvioPrimitives.white,
-                    maxLines = 1,
+                    maxLines = if (trailingFirst) 2 else 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 labelBadge?.invoke()
@@ -119,7 +126,7 @@ internal fun MarqueeFormRow(
             }
         }
         Row(
-            modifier = Modifier.weight(1f),
+            modifier = if (trailingFirst) Modifier else Modifier.weight(1f),
             horizontalArrangement = Arrangement.spacedBy(tokens.innerGap, Alignment.End),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -157,7 +164,9 @@ internal fun MarqueeValueRow(
     trailingIcon: ImageVector? = Icons.AutoMirrored.Filled.KeyboardArrowRight,
     minHeight: Dp = NuvioTheme.marquee.formRow.minHeight,
     helperContent: (@Composable (lit: Boolean) -> Unit)? = null,
-    leadingIcon: ImageVector? = null
+    leadingIcon: ImageVector? = null,
+    /** The value keeps its width and a long [helper] wraps beside it. */
+    trailingFirst: Boolean = false
 ) {
     MarqueeFormRow(
         label = label,
@@ -168,7 +177,8 @@ internal fun MarqueeValueRow(
         destructive = destructive,
         minHeight = minHeight,
         helperContent = helperContent,
-        leadingIcon = leadingIcon
+        leadingIcon = leadingIcon,
+        trailingFirst = trailingFirst
     ) { lit ->
         if (!value.isNullOrBlank()) MarqueeFormRowValue(text = value, dimmed = dimmed, lit = lit || emphasized)
         if (trailingIcon != null) MarqueeFormRowIcon(trailingIcon)

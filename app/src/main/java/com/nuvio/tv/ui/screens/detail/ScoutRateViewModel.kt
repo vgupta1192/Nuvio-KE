@@ -4,16 +4,20 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.scout.ScoutPicksRepository
+import com.nuvio.tv.core.scout.ScoutRateMessage
 import com.nuvio.tv.core.scout.ScoutRating
+import com.nuvio.tv.core.scout.ScoutRatingSender
 import com.nuvio.tv.core.scout.scoutBaseId
 import com.nuvio.tv.core.tmdb.TmdbApiKeyProvider
 import com.nuvio.tv.core.tmdb.TmdbService
 import com.nuvio.tv.core.util.getOrNullUnlessCancelled
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -29,17 +33,24 @@ data class RateTitle(val contentId: String, val imdbId: String?, val tv: Boolean
 
 /**
  * The detail Rate control's state (Spec 100 S4, D3; mockup `s100-scout-lite` b1-b3): the active profile's
- * rating of the [bind]-ed title. Its own ViewModel so detail's MetaDetailsViewModel stays untouched.
+ * rating of the [bind]-ed title, and the message once a saved choice went to the Rate tracker, Simkl or WeTrakr
+ * (Spec 139 C2, mockup `spec-139-rate-to-simkl` R1-R4; Spec 166 D12). Its own ViewModel so detail's MetaDetailsViewModel stays untouched.
  */
 @HiltViewModel
 class ScoutRateViewModel @Inject constructor(
     private val repository: ScoutPicksRepository,
     private val profileManager: ProfileManager,
     private val tmdbService: TmdbService,
-    tmdbKeys: TmdbApiKeyProvider
+    tmdbKeys: TmdbApiKeyProvider,
+    private val sender: ScoutRatingSender
 ) : ViewModel() {
 
     private val title = MutableStateFlow<RateTitle?>(null)
+
+    private val _message = MutableStateFlow<ScoutRateMessage?>(null)
+
+    /** What the tracker did with the last choice ([ScoutRatingSender]); null once shown ([messageShown]) or when nothing. */
+    val message: StateFlow<ScoutRateMessage?> = _message.asStateFlow()
 
     // Saves run one at a time in the order chosen (Mutex is fair): a slow lookup never lets an older choice land last.
     private val saves = Mutex()
@@ -80,14 +91,34 @@ class ScoutRateViewModel @Inject constructor(
         val next = choice.takeIf { it != rating.value }
         val profileId = profileManager.activeProfileId.value
         viewModelScope.launch {
-            saves.withLock {
+            val sending = saves.withLock {
                 // A tmdb: or numeric page id is its own TMDB id (no request); else the IMDb id, else the page id.
                 val local = target.contentId.takeIf { scoutBaseId(it).let { base -> base.isNotEmpty() && base.all(Char::isDigit) } }
                 val tmdbId = if (next == null) null else runCatching {
                     tmdbService.ensureTmdbId(local ?: target.imdbId ?: target.contentId, if (target.tv) "tv" else "movie")
                 }.getOrNullUnlessCancelled()?.toIntOrNull()
-                repository.setRating(profileId, target.contentId, target.tv, target.name, next, target.imdbId, tmdbId)
+                // A clear asks no lookup; the tracker still matches by every id known without one.
+                val trackerTmdbId = tmdbId ?: local?.let(::scoutBaseId)?.toIntOrNull() ?: target.imdbId?.let(tmdbService::cachedTmdbId)
+                val saved = repository.setRating(profileId, target.contentId, target.tv, target.name, next, target.imdbId, tmdbId)
+                // Only what the TV kept goes on to the tracker (a rating with no TMDB id saves nothing: Spec 100 D7).
+                // Queued under the lock, so the tracker gets choices in the order they were saved; awaited outside it,
+                // so a slow tracker write never holds up the next save.
+                if (saved) sender.send(profileId, target.contentId, target.imdbId, trackerTmdbId, target.tv, next) else null
+            } ?: return@launch
+            // The sender says its own failures, named for the tracker it chose; anything else escaping it says nothing.
+            val said = try {
+                sending.await()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
             }
+            if (said != null) _message.value = said
         }
+    }
+
+    /** [shown] has been on screen long enough; a newer message stays. */
+    fun messageShown(shown: ScoutRateMessage) {
+        _message.compareAndSet(shown, null)
     }
 }

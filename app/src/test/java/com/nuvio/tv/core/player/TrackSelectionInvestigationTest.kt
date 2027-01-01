@@ -8,30 +8,25 @@ import androidx.media3.exoplayer.upstream.BandwidthMeter
 import androidx.media3.exoplayer.source.chunk.MediaChunk
 import android.text.TextUtils
 import android.os.SystemClock
-import android.content.Context
-import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
-import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
-import androidx.media3.exoplayer.RendererCapabilities
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
-import io.mockk.spyk
 import io.mockk.verify
-import android.media.MediaCodecInfo.CodecProfileLevel
 import android.media.MediaCodecInfo.CodecCapabilities
-import android.media.MediaCodecInfo.VideoCapabilities
-import androidx.media3.exoplayer.trackselection.MappingTrackSelector.MappedTrackInfo
-import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-import androidx.media3.exoplayer.trackselection.ExoTrackSelection
-import androidx.media3.exoplayer.RendererConfiguration
-import androidx.media3.exoplayer.source.TrackGroupArray
 import androidx.media3.common.MimeTypes
 import org.junit.Assert.assertEquals
 import org.junit.Test
-import java.net.URL
-import java.net.HttpURLConnection
 
 class TrackSelectionInvestigationTest {
+
+    /** A simulated decoder and the ids of the formats it should accept. */
+    private data class DecoderCase(
+        val name: String,
+        val profile: Int,
+        val level: Int,
+        val supported: Set<String>,
+        val functionallySupported: Set<String>
+    )
 
     @Test
     fun testTrackSelectionWithVixsrcManifest() {
@@ -77,18 +72,19 @@ class TrackSelectionInvestigationTest {
         val trackGroup = TrackGroup(format1080p, format720p, format480p)
         val tracks = intArrayOf(0, 1, 2) // Indices in the group
 
-        // Let's test different estimated bandwidths
-        val testBandwidths = listOf(
-            1_000_000L to "Under 480p bandwidth",
-            1_500_000L to "Sufficient for 480p",
-            2_000_000L to "Between 480p and 720p",
-            3_500_000L to "Sufficient for 720p (with 0.7 fraction)",
-            5_000_000L to "Between 720p and 1080p",
-            7_000_000L to "Sufficient for 1080p (with 0.7 fraction)",
-            25_000_000L to "Initial estimate (25 Mbps)"
+        // Expected height per estimated bandwidth: the best track whose bitrate fits in 0.7 of the
+        // estimate (DEFAULT_BANDWIDTH_FRACTION), else the lowest one.
+        val expectedHeights = listOf(
+            1_000_000L to 480, // 0.7 Mbps: nothing fits
+            1_500_000L to 480, // 1.05 Mbps: nothing fits
+            2_000_000L to 480, // 1.4 Mbps
+            3_500_000L to 720, // 2.45 Mbps
+            5_000_000L to 720, // 3.5 Mbps
+            7_000_000L to 1080, // 4.9 Mbps
+            25_000_000L to 1080 // 17.5 Mbps
         )
 
-        for ((bandwidth, description) in testBandwidths) {
+        for ((bandwidth, expectedHeight) in expectedHeights) {
             val bandwidthMeter = mockk<BandwidthMeter>(relaxed = true)
             every { bandwidthMeter.bitrateEstimate } returns bandwidth
             every { bandwidthMeter.timeToFirstByteEstimateUs } returns C.TIME_UNSET
@@ -109,57 +105,8 @@ class TrackSelectionInvestigationTest {
                 /* mediaChunkIterators= */ emptyArray()
             )
 
-            val selectedIndex = adaptiveSelection.selectedIndex
-            val selectedFormat = adaptiveSelection.getFormat(selectedIndex)
-            
-            println("--- Bandwidth: ${bandwidth / 1000} kbps ($description) ---")
-            println("Effective Bandwidth (0.7x): ${(bandwidth * 0.7) / 1000} kbps")
-            println("Selected Quality: ${selectedFormat.height}p (Bitrate: ${selectedFormat.bitrate / 1000} kbps, Index: $selectedIndex)")
+            assertEquals("Height at $bandwidth bps", expectedHeight, adaptiveSelection.selectedFormat.height)
         }
-    }
-
-    @Test
-    fun testTrackSelectionWithDecoderCapabilityLimits() {
-        mockkStatic(TextUtils::class)
-        every { TextUtils.isEmpty(any()) } answers {
-            val seq = firstArg<CharSequence?>()
-            seq == null || seq.isEmpty()
-        }
-
-        mockkStatic(SystemClock::class)
-        every { SystemClock.elapsedRealtime() } returns 1000L
-
-        val format1080p = Format.Builder().setId("1").setSampleMimeType("video/avc").setCodecs("avc1.640028").setPeakBitrate(4500000).setWidth(1920).setHeight(1080).build()
-        val format720p = Format.Builder().setId("2").setSampleMimeType("video/avc").setCodecs("avc1.640028").setPeakBitrate(2150000).setWidth(1280).setHeight(720).build()
-        val format480p = Format.Builder().setId("3").setSampleMimeType("video/avc").setCodecs("avc1.640028").setPeakBitrate(1200000).setWidth(854).setHeight(480).build()
-
-        val trackGroup = TrackGroup(format1080p, format720p, format480p)
-        
-        // Simulating that the device only supports 480p (Index 2) as H.264 High Profile @ Level 4.0
-        // is unsupported for higher resolutions on this TV device.
-        val supportedTracks = intArrayOf(2) // Only 480p index
-
-        val bandwidthMeter = mockk<BandwidthMeter>(relaxed = true)
-        every { bandwidthMeter.bitrateEstimate } returns 25_000_000L // 25 Mbps (Plenty of bandwidth)
-        every { bandwidthMeter.timeToFirstByteEstimateUs } returns C.TIME_UNSET
-
-        val adaptiveSelection = AdaptiveTrackSelection(
-            trackGroup,
-            supportedTracks,
-            bandwidthMeter
-        )
-
-        adaptiveSelection.updateSelectedTrack(0, 0, C.TIME_UNSET, emptyList(), emptyArray())
-
-        val selectedIndex = adaptiveSelection.selectedIndex
-        val selectedFormat = adaptiveSelection.getFormat(selectedIndex)
-
-        println("--- Decoder capability constraint test ---")
-        println("Raw Bandwidth: 25 Mbps")
-        println("Supported tracks: Only 480p")
-        println("Selected Quality: ${selectedFormat.height}p (Bitrate: ${selectedFormat.bitrate / 1000} kbps)")
-        
-        assertEquals(480, selectedFormat.height)
     }
 
     @Test
@@ -200,18 +147,19 @@ class TrackSelectionInvestigationTest {
         // High raw bandwidth of 25 Mbps
         val rawBandwidth = 25_000_000L
 
-        // Test different TTFBs (latency)
-        val testLatencies = listOf(
-            0L to "No latency",
-            500_000L to "0.5s latency (TTFB)",
-            1_000_000L to "1.0s latency (TTFB)",
-            2_000_000L to "2.0s latency (TTFB)",
-            3_000_000L to "3.0s latency (TTFB)",
-            3_500_000L to "3.5s latency (TTFB)"
+        // Expected height per time to first byte: the 17.5 Mbps budget (0.7 of the estimate) shrinks by
+        // the share of the 4 s chunk spent waiting.
+        val expectedHeights = listOf(
+            0L to 1080, // 17.5 Mbps
+            500_000L to 1080, // 15.3 Mbps
+            1_000_000L to 1080, // 13.1 Mbps
+            2_000_000L to 1080, // 8.75 Mbps
+            3_000_000L to 720, // 4.375 Mbps
+            3_500_000L to 720, // 2.19 Mbps
+            4_000_000L to 480 // 0: nothing fits
         )
 
-        println("--- Latency (TTFB) penalty test (Raw Bandwidth: 25 Mbps, Segment: 4s) ---")
-        for ((ttfbUs, description) in testLatencies) {
+        for ((ttfbUs, expectedHeight) in expectedHeights) {
             val bandwidthMeter = mockk<BandwidthMeter>(relaxed = true)
             every { bandwidthMeter.bitrateEstimate } returns rawBandwidth
             every { bandwidthMeter.timeToFirstByteEstimateUs } returns ttfbUs
@@ -224,14 +172,7 @@ class TrackSelectionInvestigationTest {
 
             adaptiveSelection.updateSelectedTrack(0, 0, C.TIME_UNSET, queue, emptyArray())
 
-            val selectedIndex = adaptiveSelection.selectedIndex
-            val selectedFormat = adaptiveSelection.getFormat(selectedIndex)
-            
-            val cautiousBandwidth = rawBandwidth * 0.7
-            val availableTimeFactor = (4_000_000.0 - ttfbUs) / 4_000_000.0
-            val mathEffectiveBandwidth = if (availableTimeFactor > 0) cautiousBandwidth * availableTimeFactor else 0.0
-
-            println("TTFB: ${ttfbUs / 1000} ms ($description) -> Effective Bandwidth: ${(mathEffectiveBandwidth / 1000).toInt()} kbps -> Selected: ${selectedFormat.height}p")
+            assertEquals("Height at TTFB $ttfbUs us", expectedHeight, adaptiveSelection.selectedFormat.height)
         }
     }
 
@@ -257,17 +198,13 @@ class TrackSelectionInvestigationTest {
         // Helper to construct a real android.util.Pair and set its final fields via reflection on JVM
         fun createAndroidPair(first: Int, second: Int): android.util.Pair<Int, Int> {
             val pair = android.util.Pair(first, second)
-            try {
-                val firstField = android.util.Pair::class.java.getField("first")
-                firstField.isAccessible = true
-                firstField.set(pair, first)
+            val firstField = android.util.Pair::class.java.getField("first")
+            firstField.isAccessible = true
+            firstField.set(pair, first)
 
-                val secondField = android.util.Pair::class.java.getField("second")
-                secondField.isAccessible = true
-                secondField.set(pair, second)
-            } catch (e: Exception) {
-                println("Failed to set fields on Pair: ${e.message}")
-            }
+            val secondField = android.util.Pair::class.java.getField("second")
+            secondField.isAccessible = true
+            secondField.set(pair, second)
             return pair
         }
 
@@ -302,19 +239,36 @@ class TrackSelectionInvestigationTest {
         // Define simulated decoder capability profiles:
         // H.264 profiles: AVCProfileMain = 77, AVCProfileHigh = 100
         // H.264 levels: AVCLevel31 = 31, AVCLevel4 = 40, AVCLevel42 = 42
-        val testDecoderCapabilities = listOf(
-            "High Profile Level 4.0 Decoder" to listOf(100 to 40),
-            "High Profile Level 3.1 Decoder" to listOf(100 to 31),
-            "Main Profile Level 4.0 Decoder" to listOf(77 to 40)
+        // Supported = same profile and a high enough level. Functionally supported ignores the level: a decoder
+        // may still play a stream above its declared one.
+        val decoderCases = listOf(
+            DecoderCase(
+                name = "High Profile Level 4.0 Decoder",
+                profile = 100,
+                level = 40,
+                supported = setOf("1080p", "720p", "480p"),
+                functionallySupported = setOf("1080p", "720p", "480p", "1080p_L4.2")
+            ),
+            DecoderCase(
+                name = "High Profile Level 3.1 Decoder",
+                profile = 100,
+                level = 31,
+                supported = emptySet(),
+                functionallySupported = setOf("1080p", "720p", "480p", "1080p_L4.2")
+            ),
+            DecoderCase(
+                name = "Main Profile Level 4.0 Decoder",
+                profile = 77,
+                level = 40,
+                supported = setOf("1080p_Main_L3.1"),
+                functionallySupported = setOf("1080p_Main_L3.1")
+            )
         )
 
-        for ((decoderName, profileLevels) in testDecoderCapabilities) {
-            println("\n--- Testing with simulated decoder: $decoderName ---")
-            
-            // Map the profile-level pairs to mock CodecProfileLevel objects using MediaCodecUtil helper
-            val mockProfileLevels = profileLevels.map { (p, l) ->
-                androidx.media3.exoplayer.mediacodec.MediaCodecUtil.createCodecProfileLevel(p, l)
-            }.toTypedArray()
+        for (decoder in decoderCases) {
+            val mockProfileLevels = arrayOf(
+                androidx.media3.exoplayer.mediacodec.MediaCodecUtil.createCodecProfileLevel(decoder.profile, decoder.level)
+            )
 
             // Mock android.media.MediaCodecInfo capabilities
             val videoCaps = mockk<android.media.MediaCodecInfo.VideoCapabilities>()
@@ -343,128 +297,19 @@ class TrackSelectionInvestigationTest {
                 /* forceSecure= */ false
             )
 
-            for (format in formats) {
-                println("Evaluating format: ${format.id}, codecs: ${format.codecs}")
-                
-                try {
-                    // Check format support using ExoPlayer's capability check logic
-                    val isSupported = codecInfo.isFormatSupported(format)
-                    val isFunctionallySupported = codecInfo.isFormatFunctionallySupported(format)
-                    
-                    println("Format ${format.id} (Size: ${format.width}x${format.height}):")
-                    println("  - isFormatSupported (checkPerformanceCapabilities = true): $isSupported")
-                    println("  - isFormatFunctionallySupported (checkPerformanceCapabilities = false): $isFunctionallySupported")
-                } catch (e: Exception) {
-                    println("  - capability check failed: ${e.message}")
-                    e.printStackTrace()
-                }
-            }
+            assertEquals(
+                "Supported by ${decoder.name}",
+                decoder.supported,
+                formats.filter { codecInfo.isFormatSupported(it) }.map { it.id }.toSet()
+            )
+            assertEquals(
+                "Functionally supported by ${decoder.name}",
+                decoder.functionallySupported,
+                formats.filter { codecInfo.isFormatFunctionallySupported(it) }.map { it.id }.toSet()
+            )
         }
         // The capability check must reach the stub through MediaCodecUtil's delegation.
         verify(atLeast = 1) { androidx.media3.common.util.CodecSpecificDataUtil.getCodecProfileAndLevel(any()) }
-    }
-
-    @Test
-    fun testTrackSelectorHlsResolutionBypass() {
-        mockkStatic(android.util.Log::class)
-        every { android.util.Log.d(any(), any()) } returns 0
-
-        val format1080pAvc8Bit = Format.Builder()
-            .setId("1080p-avc")
-            .setSampleMimeType("video/avc")
-            .setCodecs("avc1.640028")
-            .setWidth(1920)
-            .setHeight(1080)
-            .build()
-
-        val format1080pHevc10Bit = Format.Builder()
-            .setId("1080p-hevc-10bit")
-            .setSampleMimeType("video/hevc")
-            .setCodecs("hev1.2.4.L150.B0.main10")
-            .setWidth(1920)
-            .setHeight(1080)
-            .build()
-
-        val mappedTrackInfo = mockk<MappedTrackInfo>()
-        every { mappedTrackInfo.rendererCount } returns 1
-        every { mappedTrackInfo.getRendererType(0) } returns C.TRACK_TYPE_VIDEO
-        
-        val trackGroupAvc = TrackGroup(format1080pAvc8Bit)
-        val trackGroupHevc10 = TrackGroup(format1080pHevc10Bit)
-        val trackGroups = TrackGroupArray(trackGroupAvc, trackGroupHevc10)
-        every { mappedTrackInfo.getTrackGroups(0) } returns trackGroups
-
-        val capabilitiesAvc = RendererCapabilities.create(C.FORMAT_EXCEEDS_CAPABILITIES)
-        val capabilitiesHevc10 = RendererCapabilities.create(C.FORMAT_EXCEEDS_CAPABILITIES)
-        val rendererFormatSupports = arrayOf(
-            arrayOf(
-                intArrayOf(capabilitiesAvc),
-                intArrayOf(capabilitiesHevc10)
-            )
-        )
-
-        val context = mockk<Context>(relaxed = true)
-        val adaptiveTrackSelectionFactory = mockk<AdaptiveTrackSelection.Factory>(relaxed = true)
-        
-        val isHls = true
-        val selector = object : DefaultTrackSelector(context, adaptiveTrackSelectionFactory) {
-            public override fun selectAllTracks(
-                mappedTrackInfo: MappedTrackInfo,
-                rendererFormatSupports: Array<out Array<out IntArray>>,
-                rendererMixedMimeTypeAdaptationSupports: IntArray,
-                params: Parameters
-            ): Array<ExoTrackSelection.Definition?> {
-                if (isHls) {
-                    for (rendererIndex in 0 until mappedTrackInfo.rendererCount) {
-                        if (mappedTrackInfo.getRendererType(rendererIndex) == C.TRACK_TYPE_VIDEO) {
-                            val trackGroups = mappedTrackInfo.getTrackGroups(rendererIndex)
-                            for (groupIndex in 0 until trackGroups.length) {
-                                val group = trackGroups[groupIndex]
-                                  for (trackIndex in 0 until group.length) {
-                                      val format = group.getFormat(trackIndex)
-                                      val support = rendererFormatSupports[rendererIndex][groupIndex][trackIndex]
-                                      val formatSupport = RendererCapabilities.getFormatSupport(support)
-                                      if (formatSupport == C.FORMAT_EXCEEDS_CAPABILITIES) {
-                                          val mime = format.sampleMimeType
-                                          val isAvcOrHevc = mime == MimeTypes.VIDEO_H264 || mime == MimeTypes.VIDEO_H265
-                                          val isAtMost1080p = format.width <= 1920 && format.height <= 1080
-                                          val codecs = format.codecs?.lowercase() ?: ""
-                                          val is10Bit = codecs.contains("main10") || codecs.contains("hevc.2") || codecs.contains("hev2")
-                                          val isHdr = format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084
-                                          val isStandard8Bit = !is10Bit && !isHdr
-
-                                          if (isAvcOrHevc && isAtMost1080p && isStandard8Bit) {
-                                              rendererFormatSupports[rendererIndex][groupIndex][trackIndex] =
-                                                  RendererCapabilities.create(
-                                                      C.FORMAT_HANDLED,
-                                                      RendererCapabilities.getAdaptiveSupport(support),
-                                                      RendererCapabilities.getTunnelingSupport(support),
-                                                      RendererCapabilities.getHardwareAccelerationSupport(support),
-                                                      RendererCapabilities.getDecoderSupport(support)
-                                                  )
-                                          }
-                                      }
-                                  }
-                              }
-                          }
-                      }
-                  }
-                  return arrayOfNulls(mappedTrackInfo.rendererCount)
-              }
-          }
-
-        selector.selectAllTracks(
-            mappedTrackInfo,
-            rendererFormatSupports,
-            intArrayOf(),
-            DefaultTrackSelector.Parameters.DEFAULT
-        )
-
-        val finalSupportAvc = RendererCapabilities.getFormatSupport(rendererFormatSupports[0][0][0])
-        assertEquals(C.FORMAT_HANDLED, finalSupportAvc)
-
-        val finalSupportHevc10 = RendererCapabilities.getFormatSupport(rendererFormatSupports[0][1][0])
-        assertEquals(C.FORMAT_EXCEEDS_CAPABILITIES, finalSupportHevc10)
     }
 
     @Test

@@ -1,0 +1,279 @@
+#case id=ru-para charset=windows-1251 kind=paragraph
+Что ты здесь делаешь? Мы должны уйти прямо сейчас, пока они не вернулись. Я не знаю, что делать, но оставаться здесь нельзя. Спасибо тебе за помощь, друг. Без тебя я бы не справился. Послушай меня внимательно: завтра утром мы сядем на поезд и уедем отсюда навсегда. Никому ни слова, даже матери. Ей не нужно знать всё.
+#case id=ru-koi8-para charset=KOI8-R kind=paragraph
+Ты слышал, что случилось вчера вечером? Говорят, кто-то видел свет в старом доме у реки. Я тебе не верю, это просто сказки для детей. Подожди, я сам схожу туда и всё проверю. Только возьми фонарь и тёплую куртку, ночью будет холодно. Если я не вернусь до утра, позвони отцу и расскажи ему обо всём. Он поймёт.
+#case id=uk-para charset=windows-1251 kind=paragraph
+Що ти тут робиш? Нам треба йти просто зараз, поки вони не повернулися. Я не знаю, що робити, але залишатися тут не можна. Дякую тобі за допомогу, друже. Без тебе я б не впорався. Послухай мене уважно: завтра вранці ми сядемо на потяг і поїдемо звідси назавжди. Нікому ні слова, навіть матері. Її це не стосується, і ґанок теж полагодь, будь ласка, бо він ось-ось впаде.
+#case id=bg-para charset=windows-1251 kind=paragraph
+Какво правиш тук? Трябва да тръгваме веднага, преди да са се върнали. Не знам какво да правя, но не можем да останем тук. Благодаря ти за помощта, приятелю. Без теб нямаше да се справя. Слушай ме внимателно: утре сутринта ще хванем влака и ще заминем оттук завинаги. Нито дума на никого, дори на майка ти. Тя няма нужда да знае всичко.
+#case id=sr-para charset=windows-1251 kind=paragraph
+Шта радиш овде? Морамо одмах да кренемо, пре него што се врате. Не знам шта да радим, али не можемо да останемо овде. Хвала ти на помоћи, пријатељу. Без тебе не бих успео. Слушај ме пажљиво: сутра ујутру ћемо ухватити воз и отићи одавде заувек. Ником ни речи, чак ни мајци. Ђорђе ће нас чекати на станици, а њега не треба да брине џеп пун новца.
+#case id=mk-para charset=windows-1251 kind=paragraph
+Што правиш тука? Мораме веднаш да тргнеме, пред да се вратат. Не знам што да правам, но не можеме да останеме овде. Ти благодарам за помошта, пријателе. Без тебе немаше да успеам. Слушај ме внимателно: утре наутро ќе фатиме воз и ќе заминеме одовде засекогаш. Никому ни збор, дури ни на мајка ти. Ѓорѓи ќе не чека на станицата, а ѕвездите ќе ни го покажат патот.
+#case id=el-para charset=windows-1253 kind=paragraph
+Τι κάνεις εδώ; Πρέπει να φύγουμε αμέσως, πριν γυρίσουν. Δεν ξέρω τι να κάνω, αλλά δεν μπορούμε να μείνουμε εδώ. Ευχαριστώ για τη βοήθεια, φίλε μου. Χωρίς εσένα δεν θα τα κατάφερνα. Άκουσέ με προσεκτικά: αύριο το πρωί θα πάρουμε το τρένο και θα φύγουμε για πάντα. Ούτε λέξη σε κανέναν, ούτε καν στη μητέρα σου.
+#case id=el-8859-7-para charset=ISO-8859-7 kind=paragraph
+Άκουσέ με, Ελένη. Δεν έχουμε πολύ χρόνο. Ο Άρης είπε ότι το πλοίο φεύγει στις έξι και δεν θα περιμένει κανέναν. Πάρε μόνο τα απαραίτητα και έλα στο λιμάνι. Αν σε ρωτήσει κάποιος, πες ότι πας να δεις τη γιαγιά σου στο χωριό. Μην ανησυχείς για μένα, θα βρω τρόπο να σας συναντήσω αργότερα. Άντε, πήγαινε τώρα.
+#case id=el-1253-pilcrow charset=windows-1253 kind=paragraph
+¶ Μουσική ¶
+Δεν ξέρω τι να πω… «Είσαι σίγουρος;» ρώτησε η Μαρία. Όλοι περίμεναν την απάντησή του – κανείς δεν μιλούσε. «Ναι», είπε τελικά, «θα φύγουμε αύριο το πρωί, πριν ξημερώσει». Η μητέρα του έκλαιγε σιωπηλά στη γωνία. Ο πατέρας κοιτούσε έξω από το παράθυρο. Κανείς δεν κοιμήθηκε εκείνη τη νύχτα.
+#case id=el-8859-7-apostrophe charset=ISO-8859-7 kind=paragraph
+Άκουσέ με, Ελένη. Σ’ αγαπώ, το ξέρεις. Ο Άρης είπε ότι το πλοίο φεύγει στις έξι κι απ’ το πρωί περιμένει στο λιμάνι. Πάρε μόνο τα απαραίτητα. Αν σε ρωτήσει κάποιος, πες ότι πας να δεις τη γιαγιά σου στο χωριό. Μην ανησυχείς για μένα, θα βρω τρόπο να σας συναντήσω αργότερα. Άντε, πήγαινε τώρα, γρήγορα.
+#case id=el-1253-pilcrow-plain charset=windows-1253 kind=paragraph
+¶ Μουσική ¶
+Δεν ξέρω τι να πω... «Είσαι σίγουρος;» ρώτησε η Μαρία. Όλοι περίμεναν την απάντησή του - κανείς δεν μιλούσε. «Ναι», είπε τελικά, «θα φύγουμε αύριο το πρωί, πριν ξημερώσει». Η μητέρα του έκλαιγε σιωπηλά στη γωνία. Ο πατέρας κοιτούσε έξω από το παράθυρο.
+¶ Τέλος ¶
+Κανείς δεν κοιμήθηκε εκείνη τη νύχτα.
+#case id=he-para charset=windows-1255 kind=paragraph
+מה אתה עושה כאן? אנחנו חייבים ללכת עכשיו, לפני שהם חוזרים. אני לא יודע מה לעשות… אבל אסור לנו להישאר כאן. תודה על העזרה, חבר.\u200F בלעדיך לא הייתי מצליח. תקשיב לי טוב: מחר בבוקר ניקח את הרכבת ונעזוב את המקום הזה לתמיד. אף מילה לאף אחד, אפילו לא לאמא שלך – זה מאוד מסוכן. אבל אין לנו ברירה, אז תתכונן ותארוז רק את מה שצריך.
+#case id=ar-para charset=windows-1256 kind=paragraph
+ماذا تفعل هنا؟ يجب أن نذهب الآن، قبل أن يعودوا. لا أعرف ماذا أفعل، لكن لا يمكننا البقاء هنا. شكرا لك على المساعدة يا صديقي. بدونك ما كنت لأنجح. اسمعني جيدا: غدا صباحا سنركب القطار ونرحل من هنا إلى الأبد. لا كلمة لأحد، ولا حتى لأمك. هذا خطير جدا، لكن ليس لدينا خيار آخر. احزم أغراضك الآن ولا تتأخر. سأنتظرك عند الباب.
+#case id=ar-dialogue-chunk charset=windows-1256 kind=chunk
+من هو؟
+لا أعرفه.
+هو صديق أخي.
+ماذا يريد؟
+يريد أن يراك.
+قل له أن ينتظر.
+هيا بنا!
+أسرع!
+إنهم قادمون.
+أين المفتاح؟
+في جيبي.
+أعطني إياه الآن.
+#case id=sr-dialogue-chunk charset=windows-1251 kind=chunk
+Шта се десило са њим?
+Његова мајка зна.
+Ћути, молим те!
+Ђорђе, где си?
+Џеп му је празан.
+#case id=fa-para charset=windows-1256 kind=paragraph
+اينجا چه کار مي‌کني؟ بايد همين حالا برويم، قبل از اينکه برگردند. نمي‌دانم چه کار کنم، اما نمي‌توانيم اينجا بمانيم. ممنون از کمکت، رفيق. بدون تو موفق نمي‌شدم. خوب گوش کن: فردا صبح سوار قطار مي‌شويم و براي هميشه از اينجا مي‌رويم. به هيچ‌کس چيزي نگو، حتي به مادرت. ژاله و پدرش هم نبايد بفهمند. فقط وسايل لازم را بردار و زود بيا.
+#case id=pt-para charset=windows-1252 kind=paragraph
+Eles não têm informações sobre as eleições. As soluções são difíceis, mas não impossíveis. Você põe a mão no coração e diz que as opções acabaram? Não, ainda há milhões de razões para continuar. Amanhã de manhã vamos à estação e pegamos o trem para São Paulo. Ninguém precisa saber, nem a sua irmã. É melhor assim.
+#case id=it-para charset=windows-1252 kind=paragraph
+Però non è così facile. Può darsi che lui sia già partito, ma io non lo so. Perché non me l'hai detto prima? Farò quello che posso, però tu devi aiutarmi. Domani mattina andremo alla stazione e prenderemo il treno per Napoli. Non dirlo a nessuno, nemmeno a tua madre: è più sicuro così, e lei capirà.
+#case id=fr-para charset=windows-1252 kind=paragraph
+Mon cœur est brisé, ma sœur. Où étais-tu hier soir? Je t'ai cherchée partout, même à l'hôpital. C'est très naïf de croire qu'il reviendra. Écoute-moi bien : demain matin, nous prendrons le train pour Genève et nous ne reviendrons jamais. Ne dis rien à personne, pas même à ta mère. Ça vaut mieux ainsi, crois-moi.
+#case id=de-para charset=windows-1252 kind=paragraph
+Über den Wolken muss die Freiheit wohl grenzenlos sein. Können Sie mir bitte helfen? Ich weiß nicht, was ich tun soll. Hör mir gut zu: Morgen früh nehmen wir den Zug nach München und kommen nie wieder zurück. Sag niemandem ein Wort, nicht einmal deiner Mutter. Es ist besser so, glaub mir, und Jürgen wird es verstehen.
+#case id=es-para charset=windows-1252 kind=paragraph
+¿Qué haces aquí? Tenemos que irnos ahora mismo, antes de que vuelvan. No sé qué hacer, pero no podemos quedarnos aquí. Gracias por tu ayuda, amigo. Sin ti no lo habría logrado. Escúchame bien: mañana por la mañana tomaremos el tren a Sevilla y nos iremos para siempre. Ni una palabra a nadie, ni siquiera a tu madre.
+#case id=pl-para charset=windows-1250 kind=paragraph
+Co ty tu robisz? Musimy iść natychmiast, zanim wrócą. Nie wiem, co robić, ale nie możemy tu zostać. Dziękuję ci za pomoc, przyjacielu. Bez ciebie bym sobie nie poradził. Posłuchaj mnie uważnie: jutro rano wsiądziemy do pociągu i wyjedziemy stąd na zawsze. Ani słowa nikomu, nawet twojej matce. Źle by się to skończyło.
+#case id=cs-para charset=windows-1250 kind=paragraph
+Co tady děláš? Musíme okamžitě odejít, než se vrátí. Nevím, co mám dělat, ale nemůžeme tu zůstat. Děkuji ti za pomoc, příteli. Bez tebe bych to nezvládl. Poslouchej mě pozorně: zítra ráno nasedneme do vlaku a odjedeme odsud navždy. Ani slovo nikomu, ani tvé matce. Žluťoučký kůň úpěl ďábelské ódy, a to je všechno.
+#case id=hu-para charset=windows-1250 kind=paragraph
+Mit csinálsz itt? Azonnal mennünk kell, mielőtt visszajönnek. Nem tudom, mit tegyek, de nem maradhatunk itt. Köszönöm a segítséget, barátom. Nélküled nem sikerült volna. Figyelj rám jól: holnap reggel felszállunk a vonatra, és örökre elmegyünk innen. Senkinek egy szót se, még az anyádnak sem. Árvíztűrő tükörfúrógép.
+#case id=ro-para charset=windows-1250 kind=paragraph
+Ce faci aici? Trebuie să plecăm imediat, înainte să se întoarcă. Nu ştiu ce să fac, dar nu putem rămâne aici. Îţi mulţumesc pentru ajutor, prietene. Fără tine n-aş fi reuşit. Ascultă-mă cu atenţie: mâine dimineaţă luăm trenul şi plecăm de aici pentru totdeauna. Niciun cuvânt nimănui, nici măcar mamei tale.
+#case id=tr-para charset=windows-1254 kind=paragraph
+Ne yapıyorsun burada? Şimdi gitmemiz gerekiyor, onlar dönmeden önce. Ne yapacağımı bilmiyorum ama burada kalamayız. Yardımın için teşekkür ederim, dostum. Sen olmasaydın başaramazdım. Beni iyi dinle: yarın sabah trene binip buradan sonsuza dek gideceğiz. Kimseye tek kelime etme, annene bile. Işığı kapat lütfen.
+#case id=vi-para charset=windows-1258 kind=paragraph
+Anh đang làm gì ở đây? Chúng ta phải đi ngay bây giờ, trước khi họ quay lại. Tôi không biết phải làm gì, nhưng chúng ta không thể ở lại đây. Cảm ơn anh đã giúp đỡ, người bạn của tôi. Nghe tôi nói này: sáng mai chúng ta sẽ lên tàu và rời khỏi nơi này mãi mãi. Đừng nói với ai, kể cả mẹ của anh.
+#case id=vi-para-hinted charset=windows-1258 kind=paragraph hint=vie
+Anh đang làm gì ở đây? Chúng ta phải đi ngay bây giờ, trước khi họ quay lại. Tôi không biết phải làm gì, nhưng chúng ta không thể ở lại đây. Cảm ơn anh đã giúp đỡ, người bạn của tôi. Nghe tôi nói này: sáng mai chúng ta sẽ lên tàu và rời khỏi nơi này mãi mãi. Đừng nói với ai, kể cả mẹ của anh.
+#case id=vi-utf8-nfc charset=UTF-8 kind=paragraph hint=vie
+Anh đang làm gì ở đây? Chúng ta phải đi ngay bây giờ, trước khi họ quay lại. Tôi không biết phải làm gì, nhưng chúng ta không thể ở lại đây. Cảm ơn anh đã giúp đỡ, người bạn của tôi. Nghe tôi nói này: sáng mai chúng ta sẽ lên tàu và rời khỏi nơi này mãi mãi. Đừng nói với ai, kể cả mẹ của anh.
+#case id=vi-utf8-nfd charset=UTF-8-NFD kind=paragraph hint=vie
+Anh đang làm gì ở đây? Chúng ta phải đi ngay bây giờ, trước khi họ quay lại. Tôi không biết phải làm gì, nhưng chúng ta không thể ở lại đây. Cảm ơn anh đã giúp đỡ, người bạn của tôi. Nghe tôi nói này: sáng mai chúng ta sẽ lên tàu và rời khỏi nơi này mãi mãi. Đừng nói với ai, kể cả mẹ của anh.
+#case id=ru-short-1 charset=windows-1251 kind=short
+Что происходит?
+#case id=ru-short-2 charset=windows-1251 kind=short
+Где ты, мой друг?
+#case id=ru-short-3 charset=windows-1251 kind=short
+Ты меня слышишь?
+#case id=ru-koi8-short charset=KOI8-R kind=short
+Ты меня слышишь?
+#case id=uk-short charset=windows-1251 kind=short
+Де ти був учора ввечері?
+#case id=bg-short charset=windows-1251 kind=short
+Къде беше вчера вечерта?
+#case id=sr-short charset=windows-1251 kind=short
+Шта се десило са њим?
+#case id=mk-short charset=windows-1251 kind=short
+Што се случи со него?
+#case id=el-short charset=windows-1253 kind=short
+Τι κάνεις εδώ;
+#case id=he-short charset=windows-1255 kind=short
+מה קורה כאן?
+#case id=ar-short charset=windows-1256 kind=short
+ماذا يحدث هنا؟
+#case id=fa-short charset=windows-1256 kind=short
+چه خبر شده؟
+#case id=fa-short-fas charset=windows-1256 kind=hinted hint=fas
+چه خبر شده؟
+#case id=fa-short-per charset=windows-1256 kind=hinted hint=per
+چه خبر شده؟
+#case id=ur-short-urd charset=windows-1256 kind=hinted hint=urd
+ٹھيک ہے، ڈرو مت. گھوڑا يہاں ہے. آپ کہاں جا رہے ہيں؟
+#case id=cs-short charset=windows-1250 kind=short
+Dobrý den, děkuji, dobře.
+#case id=ru-srt charset=windows-1251 kind=srt
+1
+00:00:01,200 --> 00:00:03,400
+Ты опоздал. Опять.
+
+2
+00:00:03,600 --> 00:00:06,100
+<i>Пробки на мосту.</i>
+Не начинай, пожалуйста.
+
+3
+00:00:06,500 --> 00:00:09,000
+- Ты принёс документы?
+- Конечно, вот они.
+
+4
+00:00:09,300 --> 00:00:12,800
+Здесь не хватает подписи директора.
+Без неё нас никто не пустит.
+
+5
+00:00:13,000 --> 00:00:15,200
+Значит, поедем к нему домой.
+
+6
+00:00:15,500 --> 00:00:18,900
+Он живёт за городом,
+это два часа езды.
+
+7
+00:00:19,100 --> 00:00:21,700
+- Тогда выезжаем сейчас.
+- Подожди, я возьму куртку.
+
+8
+00:00:22,000 --> 00:00:24,500
+<i>Только бы он был дома.</i>
+#case id=sr-srt charset=windows-1251 kind=srt
+1
+00:00:01,200 --> 00:00:03,400
+Опет касниш. Шта се десило?
+
+2
+00:00:03,600 --> 00:00:06,100
+<i>Гужва на мосту.</i>
+Немој да почињеш, молим те.
+
+3
+00:00:06,500 --> 00:00:09,000
+- Јеси ли донео документа?
+- Наравно, ево их.
+
+4
+00:00:09,300 --> 00:00:12,800
+Овде недостаје потпис директора.
+Без њега нас нико неће пустити.
+
+5
+00:00:13,000 --> 00:00:15,200
+Значи, идемо код њега кући.
+
+6
+00:00:15,500 --> 00:00:18,900
+Живи ван града,
+то је два сата вожње.
+
+7
+00:00:19,100 --> 00:00:21,700
+- Онда крећемо одмах.
+- Чекај, узећу јакну.
+
+8
+00:00:22,000 --> 00:00:24,500
+<i>Само да је Ђорђе код куће.</i>
+#case id=he-srt charset=windows-1255 kind=srt
+1
+00:00:01,200 --> 00:00:03,400
+.איחרת. שוב
+
+2
+00:00:03,600 --> 00:00:06,100
+<i>.פקקים על הגשר</i>
+.אל תתחילי, בבקשה
+
+3
+00:00:06,500 --> 00:00:09,000
+?הבאת את המסמכים -
+.בטח, הנה הם -
+
+4
+00:00:09,300 --> 00:00:12,800
+.חסרה כאן החתימה של המנהל
+.בלעדיה אף אחד לא יכניס אותנו
+
+5
+00:00:13,000 --> 00:00:15,200
+...אז ניסע אליו הביתה
+#case id=ru-ass charset=windows-1251 kind=ass
+[Script Info]
+; Script generated by Aegisub 3.2.2
+Title: Episode 3
+ScriptType: v4.00+
+WrapStyle: 0
+PlayResX: 1920
+PlayResY: 1080
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,64,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,1,2,60,60,50,204
+Style: Signs,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,2,0,8,60,60,50,204
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.20,0:00:03.40,Default,,0,0,0,,Ты опоздал. Опять.
+Dialogue: 0,0:00:03.60,0:00:06.10,Default,,0,0,0,,{\i1}Пробки на мосту.{\i0}\NНе начинай, пожалуйста.
+Dialogue: 0,0:00:06.50,0:00:09.00,Default,,0,0,0,,- Ты принёс документы?\N- Конечно, вот они.
+Dialogue: 0,0:00:09.30,0:00:12.80,Default,,0,0,0,,Здесь не хватает подписи директора.
+Dialogue: 0,0:00:13.00,0:00:15.20,Signs,,0,0,0,,{\an8\pos(960,80)}Министерство юстиции
+Dialogue: 0,0:00:15.50,0:00:18.90,Default,,0,0,0,,Он живёт за городом, это два часа езды.
+#case id=el-ass charset=windows-1253 kind=ass
+[Script Info]
+; Script generated by Aegisub 3.2.2
+Title: Episode 3
+ScriptType: v4.00+
+WrapStyle: 0
+PlayResX: 1920
+PlayResY: 1080
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,64,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,1,2,60,60,50,161
+Style: Signs,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,2,0,8,60,60,50,161
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.20,0:00:03.40,Default,,0,0,0,,Άργησες πάλι.
+Dialogue: 0,0:00:03.60,0:00:06.10,Default,,0,0,0,,{\i1}Κίνηση στη γέφυρα.{\i0}\NΜην αρχίζεις, σε παρακαλώ.
+Dialogue: 0,0:00:06.50,0:00:09.00,Default,,0,0,0,,- Έφερες τα έγγραφα;\N- Φυσικά, ορίστε.
+Dialogue: 0,0:00:09.30,0:00:12.80,Default,,0,0,0,,Λείπει η υπογραφή του διευθυντή.
+Dialogue: 0,0:00:13.00,0:00:15.20,Signs,,0,0,0,,{\an8\pos(960,80)}Υπουργείο Δικαιοσύνης
+Dialogue: 0,0:00:15.50,0:00:18.90,Default,,0,0,0,,Μένει έξω από την πόλη, δύο ώρες δρόμος.
+#case id=en-ru-bilingual-srt charset=windows-1251 kind=bilingual
+1
+00:00:01,200 --> 00:00:03,400
+You're late. Again.
+Ты опоздал. Опять.
+
+2
+00:00:03,600 --> 00:00:06,100
+Traffic on the bridge. Don't start, please.
+Пробки на мосту. Не начинай, пожалуйста.
+
+3
+00:00:06,500 --> 00:00:09,000
+Did you bring the documents?
+Ты принёс документы?
+
+4
+00:00:09,300 --> 00:00:12,800
+The director's signature is missing here.
+Здесь не хватает подписи директора.
+
+5
+00:00:13,000 --> 00:00:15,200
+Then we'll drive to his house.
+Значит, поедем к нему домой.

@@ -4,9 +4,12 @@ import android.content.Context
 import com.nuvio.tv.BuildConfig
 import com.nuvio.tv.R
 import com.nuvio.tv.core.profile.ActiveRatingCap
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
 import com.nuvio.tv.core.di.Validated
 import com.nuvio.tv.core.profile.ProfileManager
+import com.nuvio.tv.core.profile.activeProfileIdOrNull
+import com.nuvio.tv.data.local.ProfileDataStore
 import com.nuvio.tv.core.tracking.TrackingAccountStore
 import com.nuvio.tv.core.tracking.TrackingHistoryWriter
 import com.nuvio.tv.core.tracking.TrackingLibraryProvider
@@ -94,6 +97,17 @@ object MdbListModule {
         )
     )
 
+    /**
+     * Spec 190: the rating limit's MDBList age fallback, for the active profile's own key. The profile is read where the
+     * cap is ([ActiveRatingCap], the DataStore), never ProfileManager's lagging mirror: right after a switch the mirror
+     * can still name the previous profile and its key (D4).
+     */
+    @Provides
+    @Singleton
+    fun provideMdbListAgeTier(ratings: MdbListRatings, profileDataStore: ProfileDataStore): MdbListAgeTier = MdbListAgeTiers(
+        ratings, { profileDataStore.activeProfileIdOrNull() }, CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    )
+
     @Provides
     @Singleton
     fun provideMdbListEpisodeNumbering(session: MdbListSession, maps: MdbListTvdbMapStore): MdbListEpisodeNumbering =
@@ -117,9 +131,8 @@ object MdbListModule {
     fun provideMdbListScrobbler(
         session: MdbListSession,
         configuration: MdbListApiConfiguration,
-        profileManager: ProfileManager,
         numbering: MdbListEpisodeNumbering
-    ): MdbListScrobbler = MdbListScrobbler(session, configuration, profileManager.activeProfileId, numbering::toMdbList)
+    ): MdbListScrobbler = MdbListScrobbler(session, configuration, numbering::toMdbList)
 
     @Provides
     @Singleton
@@ -171,7 +184,7 @@ object MdbListModule {
         layout: LayoutPreferenceDataStore
     ): MdbListHomeRows = MdbListHomeRows(
         lists, library, accounts, profileManager, ratingCap, layout, CoroutineScope(SupervisorJob() + Dispatchers.IO),
-        watchlistTitle = { context.getString(R.string.detail_mdblist_watchlist) }
+        watchlistTitle = { context.appLanguageContext().getString(R.string.detail_mdblist_watchlist) }
     )
 
     @Provides

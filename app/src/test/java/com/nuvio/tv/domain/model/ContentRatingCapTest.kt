@@ -73,4 +73,23 @@ class ContentRatingCapTest {
         assertNull(ContentRatingCap.fromStorageKey("ALL_AGES"))
         assertNull(ContentRatingCap.fromStorageKey("toddlers"))
     }
+
+    @Test
+    fun `190 D3 MDBList ages map to Teens and up, unknown ages to null`() {
+        mapOf(1 to ContentRatingCap.TEENS, 3 to ContentRatingCap.TEENS, 9 to ContentRatingCap.TEENS, 14 to ContentRatingCap.TEENS,
+            15 to ContentRatingCap.MATURE, 17 to ContentRatingCap.MATURE, 18 to ContentRatingCap.ADULTS_ONLY,
+            21 to ContentRatingCap.ADULTS_ONLY).forEach { (age, tier) -> assertEquals("age $age", tier, ContentRatingCap.ofMdbListAge(age)) }
+        listOf(null, 0, -1).forEach { assertNull("age $it", ContentRatingCap.ofMdbListAge(it)) }
+    }
+
+    @Test
+    fun `190 an MDBList tier counts only when the addon ratings place nothing`() {
+        val teens = ContentRatingCap.TEENS
+        assertTrue(isRatingAllowed(null, teens, mdbListTier = teens))
+        assertFalse(isRatingAllowed(null, teens, mdbListTier = ContentRatingCap.MATURE))
+        assertFalse(isRatingAllowed(null, teens, mdbListTier = null))
+        assertFalse("a known US code wins", isRatingAllowed("R", teens, mdbListTier = teens))
+        assertFalse("placing boards win", isRatingAllowed(null, teens, mapOf("GB" to "18", "DE" to "18", "KR" to "19"), mdbListTier = teens))
+        assertFalse("never below Teens", isRatingAllowed(null, ContentRatingCap.OLDER_KIDS, mdbListTier = ContentRatingCap.ofMdbListAge(3)))
+    }
 }

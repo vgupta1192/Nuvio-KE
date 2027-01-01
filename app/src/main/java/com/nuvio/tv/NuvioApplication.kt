@@ -1,7 +1,6 @@
 package com.nuvio.tv
 
 import android.app.Application
-import android.content.Context
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.imageLoader
@@ -15,6 +14,8 @@ import com.nuvio.tv.core.network.access.AccessHeaderStore
 import com.nuvio.tv.core.network.dns.PrivateDnsSettings
 import com.nuvio.tv.core.runtime.LegacyFeatureDataCleanup
 import com.nuvio.tv.core.sync.StartupSyncService
+import com.nuvio.tv.core.util.MemoryDiagnostics
+import com.nuvio.tv.core.util.StartupLatencyTrace
 import dagger.hilt.android.HiltAndroidApp
 import com.nuvio.tv.data.local.PlayerSettingsDataStore
 import kotlinx.coroutines.delay
@@ -37,6 +38,8 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
     // keeps starting at process start, as it did while the Gate 0 probe read it here.
     @Inject lateinit var playerSettingsDataStore: PlayerSettingsDataStore
     @Inject lateinit var legacyFeatureDataCleanup: LegacyFeatureDataCleanup
+    @Inject lateinit var hiddenTitleIdResolver: com.nuvio.tv.core.contentfilter.HiddenTitleIdResolver
+    @Inject lateinit var titleTagCache: com.nuvio.tv.core.contentfilter.TitleTagCache
 
     /**
      * The tuned singleton loader, built in ImageLoaderModule (W3.1) on the W2.1
@@ -59,11 +62,31 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
     }
 
     override fun onCreate() {
+        // Spec 177 S1: the cold-start cost sits before the Activity exists (Spec 69's `activity_create`
+        // cannot separate process start, Hilt's injection and this method). Three marks split it:
+        // `app_create_start` = process start -> this line; `app_injected` = the three pre-Hilt calls
+        // below plus `super.onCreate()`'s injection of every @Inject field above (the Supabase client's
+        // build included); `app_create_done` = the rest of this method. Read them as `t` deltas: the
+        // `step` of `app_injected` measures from whichever mark logged last, and the auth restore marks
+        // concurrently on Dispatchers.IO.
+        StartupLatencyTrace.mark("app_create_start")
         // Spec 116 D4: before super.onCreate() (Hilt injects there), so a crash during injection is kept.
         CrashRecorder.install(ReportStorage.dir(this))
         // Spec 101 R6: a staged restore lands as plain files here, before Hilt injects and any store opens.
         RestoreApplier.applyIfStaged(this)
+        // Spec 149 L3: before any injected code can ask for a snapshot.
+        MemoryDiagnostics.init(this)
+        // Load locale synchronously, before Hilt injects: injected singletons resolve text through
+        // appLanguageContext() (Spec 192 D10), and Activity.attachBaseContext reads it too.
+        // SharedPreferences reads are fast (cached in memory after first access).
+        LocaleCache.localeTag = LocaleCache.tvTag(this)
         super.onCreate()
+        StartupLatencyTrace.mark("app_injected")
+        // Spec 167 D16: returns at once; the fill runs on the resolver's own IO scope after its delay.
+        hiddenTitleIdResolver.fillMissing()
+        // Spec 168 H3: returns at once; the content-filter tag file loads on the cache's IO scope, so Home's
+        // first draw finds the cached tags instead of holding every filtered title until a lookup starts.
+        titleTagCache.preload()
         // Spec 97 A2/N4: warm reads take the first decrypt and the first setting read off the
         // request path.
         val store = accessHeaderStore
@@ -73,11 +96,6 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
         // C-1: hydrate the AFR fps cache from disk (background load) so cold
         // rewatches take the preflight hit path (switch before prepare).
         com.nuvio.tv.core.player.AfrFpsCache.initFrameRateCachePersistence(this)
-        // Load locale synchronously so it's available before Activity.attachBaseContext.
-        // SharedPreferences reads are fast (cached in memory after first access).
-        val tag = getSharedPreferences(LocaleCache.PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(LocaleCache.PREFS_KEY_TAG, null)
-        LocaleCache.localeTag = tag ?: ""
         // Spec 101 D47: the startup applier's result, as a toast in the app's language (after the tag above;
         // one file check when there is none).
         RestoreNoticeToast.showIfAny(this)
@@ -97,12 +115,14 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
             LastExitReason.logLastExit(this@NuvioApplication)
         }
 
-        // X15: sweep leftovers of cut features (plugin runtime files, stale debrid/MDBList
-        // keys). Idempotent by existence, so it simply runs every process start; logs one line.
+        // X15: sweep leftovers of cut features (plugin runtime files, the stale pre-cut debrid keys
+        // in debrid_settings; never Spec 163's built-in Usenet stores). Idempotent by existence, so
+        // it simply runs every process start; logs one line.
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
             delay(LEGACY_CLEANUP_DELAY_MS)
             legacyFeatureDataCleanup.run()
         }
+        StartupLatencyTrace.mark("app_create_done")
     }
 
     private fun dirBytes(name: String): Long {
@@ -145,6 +165,12 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
         } catch (e: Exception) {
             android.util.Log.w(CACHE_TAG, "CACHE_SIZES failed: ${e.message}")
         }
+    }
+
+    // Spec 149 L3: logs the level and a snapshot (tag NuvioMem); trims nothing.
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        MemoryDiagnostics.onTrim(level)
     }
 
     override fun newImageLoader(context: android.content.Context): ImageLoader {

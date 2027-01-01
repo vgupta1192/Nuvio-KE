@@ -23,6 +23,14 @@ class AuthSessionValidationPolicyTest {
     )
 
     @Test
+    fun `keeps the session when the server refuses the app key itself`() {
+        assertFalse(isInvalidRemoteSessionResponse(401, "Invalid API key"))
+        assertFalse(isInvalidRemoteSessionResponse(401, "No API key found in request"))
+        assertFalse(isInvalidRemoteSessionResponse(null, "Unauthorized Invalid API key"))
+        assertTrue(isInvalidRemoteSessionResponse(401, "Unauthorized"))
+    }
+
+    @Test
     fun `every marker of either list classifies exactly as before the merge`() {
         val union = (preMergeRefreshMarkers + preMergeRemoteMarkers).distinct()
         for (marker in union + "network unreachable") {

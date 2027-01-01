@@ -140,7 +140,8 @@ class PlayerStreamLimitTest {
         installedAddonNames = setOf("A"),
         selectedAddons = emptySet(),
         preferredBingeGroup = preferredBingeGroup,
-        hiddenKeys = hiddenKeys
+        hiddenKeys = hiddenKeys,
+        p2pEnabled = true
     )
 
     // -- the episode-streams list --

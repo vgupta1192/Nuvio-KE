@@ -27,8 +27,11 @@ import kotlinx.coroutines.withTimeout
  * runs on its own scope, so leaving Settings does not stop it.
  */
 
-/** Never offered as To (D17): a transfer into Simkl waits for Spec 106 to prove its one-status-per-title handling. */
-internal val TRANSFER_DEFERRED_DESTINATIONS: Set<TrackingSource> = setOf(TrackingSource.SIMKL)
+/**
+ * Never offered as To (D17): a transfer into Simkl waits for Spec 106 to prove its one-status-per-title handling; into
+ * WeTrakr the same, beside Simkl (Spec 166 W2c).
+ */
+internal val TRANSFER_DEFERRED_DESTINATIONS: Set<TrackingSource> = setOf(TrackingSource.SIMKL, TrackingSource.WETRAKR)
 
 /** Where [from] may transfer to, given the [connected] trackers (Nuvio always takes part). */
 fun transferDestinations(from: TrackingSource, connected: Set<TrackingSource>): List<TrackingSource> =

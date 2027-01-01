@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -36,9 +37,11 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -422,17 +425,20 @@ private fun DpadPinGate(
             fontSize = 18.sp
         )
         Spacer(modifier = Modifier.height(30.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-            repeat(pinEntry.length) { index ->
-                Box(
-                    modifier = Modifier
-                        .size(16.dp)
-                        .background(
-                            // The entry clears on submit; the dots stay full while the server checks.
-                            if (working || index < pinEntry.pin.length) NuvioTheme.colors.TextPrimary else IdleDpadDot,
-                            CircleShape
-                        )
-                )
+        // The dots fill left to right with the keypad (Spec 192 D19 PIN1).
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                repeat(pinEntry.length) { index ->
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .background(
+                                // The entry clears on submit; the dots stay full while the server checks.
+                                if (working || index < pinEntry.pin.length) NuvioTheme.colors.TextPrimary else IdleDpadDot,
+                                CircleShape
+                            )
+                    )
+                }
             }
         }
         Spacer(modifier = Modifier.height(30.dp))

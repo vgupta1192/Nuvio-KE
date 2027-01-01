@@ -1,6 +1,7 @@
 package com.nuvio.tv.ui.screens.player
 
 import android.os.SystemClock
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -17,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -27,18 +29,20 @@ import androidx.compose.ui.unit.sp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
+import com.nuvio.tv.core.util.UiStrings
 import com.nuvio.tv.ui.components.CompactPanel
 import com.nuvio.tv.ui.components.PanelEyebrowText
 import com.nuvio.tv.ui.components.PanelRule
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.core.player.UsenetLiveStats
 import java.io.File
 
 /** Quality judgement for a stats row, drawn as the value's colour. NONE = informational. */
 enum class StatsDot { NONE, GOOD, WARN, BAD }
 
-/** One label/value row; [group] overrides the label-keyed section map (a label shared by two sections). */
+/** One label/value row; [group] overrides the label's own section (a label shared by two sections). */
 data class StatsRow(
-    val label: String,
+    val label: StatsLabel,
     val value: String,
     val dot: StatsDot = StatsDot.NONE,
     val marquee: Boolean = false,
@@ -57,14 +61,63 @@ data class PlaybackStatsSample(
 )
 
 /** Section a stats row belongs to; declaration order is display order within its [column] (0 = left). */
-enum class StatsGroup(val header: String, val column: Int) {
-    SOURCE("Source", 0),
-    VIDEO("Video", 0),
-    DISPLAY("Display", 0),
-    AUDIO("Audio", 1),
-    NETWORK("Network", 1),
-    P2P("P2P", 1),
-    SYSTEM("System", 1)
+enum class StatsGroup(@param:StringRes val header: Int, val column: Int) {
+    SOURCE(R.string.player_stats_section_source, 0),
+    VIDEO(R.string.player_stats_section_video, 0),
+    DISPLAY(R.string.player_stats_section_display, 0),
+    AUDIO(R.string.player_stats_section_audio, 1),
+    NETWORK(R.string.player_stats_section_network, 1),
+    P2P(R.string.player_stats_section_p2p, 1),
+    USENET(R.string.player_stats_section_usenet, 1),
+    SYSTEM(R.string.player_stats_section_system, 1)
+}
+
+/** A row's label (shown from [text]) and the section it goes to unless the row names another (Spec 192 T1a.1). */
+enum class StatsLabel(@param:StringRes val text: Int, val group: StatsGroup) {
+    ADDON(R.string.player_stats_label_addon, StatsGroup.SOURCE),
+    PROVIDER(R.string.player_stats_label_provider, StatsGroup.SOURCE),
+    SERVER(R.string.player_stats_label_server, StatsGroup.SOURCE),
+    FILE(R.string.player_stats_label_file, StatsGroup.SOURCE),
+    SIZE(R.string.player_stats_label_size, StatsGroup.SOURCE),
+    ENGINE(R.string.player_stats_label_engine, StatsGroup.VIDEO),
+    VIDEO(R.string.player_stats_label_video, StatsGroup.VIDEO),
+    CODEC(R.string.player_stats_label_codec, StatsGroup.VIDEO),
+    HDR(R.string.player_stats_label_hdr, StatsGroup.VIDEO),
+    COLOUR(R.string.player_stats_label_colour, StatsGroup.VIDEO),
+    MASTERING(R.string.player_stats_label_mastering, StatsGroup.VIDEO),
+    VIDEO_BITRATE(R.string.player_stats_label_video_bitrate, StatsGroup.VIDEO),
+    DV(R.string.player_stats_label_dv, StatsGroup.VIDEO),
+    DV_HDR(R.string.player_stats_label_dv_hdr, StatsGroup.VIDEO),
+    DECODER(R.string.player_stats_label_decoder, StatsGroup.VIDEO),
+    DROPPED(R.string.player_stats_label_dropped, StatsGroup.VIDEO),
+    FRAME_LEAD(R.string.player_stats_label_frame_lead, StatsGroup.VIDEO),
+    OUTPUT(R.string.player_stats_label_output, StatsGroup.DISPLAY),
+    FRAME_RATE(R.string.player_stats_label_frame_rate, StatsGroup.DISPLAY),
+    AUDIO(R.string.player_stats_label_audio, StatsGroup.AUDIO),
+    AUDIO_BITRATE(R.string.player_stats_label_audio_bitrate, StatsGroup.AUDIO),
+    UNDERRUNS(R.string.player_stats_label_underruns, StatsGroup.AUDIO),
+    ROUTE(R.string.player_stats_label_route, StatsGroup.AUDIO),
+    AUDIO_JITTER(R.string.player_stats_label_audio_jitter, StatsGroup.AUDIO),
+    BUFFER(R.string.player_stats_label_buffer, StatsGroup.NETWORK),
+    SPEED(R.string.player_stats_label_speed, StatsGroup.NETWORK),
+    PING(R.string.player_stats_label_ping, StatsGroup.NETWORK),
+    REQUEST(R.string.player_stats_label_request, StatsGroup.NETWORK),
+    RATE_LIMIT(R.string.player_stats_label_rate_limit, StatsGroup.NETWORK),
+    HEDGE(R.string.player_stats_label_hedge, StatsGroup.NETWORK),
+    LOAD_ERRORS(R.string.player_stats_label_load_errors, StatsGroup.NETWORK),
+    LOADED(R.string.player_stats_label_loaded, StatsGroup.NETWORK),
+    REBUFFERS(R.string.player_stats_label_rebuffers, StatsGroup.NETWORK),
+    POSITION_FREEZE(R.string.player_stats_label_position_freeze, StatsGroup.NETWORK),
+    PEERS(R.string.player_stats_label_peers, StatsGroup.P2P),
+    TORRENT(R.string.player_stats_label_torrent, StatsGroup.P2P),
+    SERVERS(R.string.player_stats_label_servers, StatsGroup.USENET),
+    ARTICLES(R.string.player_stats_label_articles, StatsGroup.USENET),
+    FIRST_BYTE(R.string.player_stats_label_first_byte, StatsGroup.USENET),
+    ERRORS(R.string.player_stats_label_errors, StatsGroup.USENET),
+    APP_CPU(R.string.player_stats_label_app_cpu, StatsGroup.SYSTEM),
+    MEMORY(R.string.player_stats_label_memory, StatsGroup.SYSTEM),
+    SOC_TEMP(R.string.player_stats_label_soc_temp, StatsGroup.SYSTEM),
+    CPU_CLOCK(R.string.player_stats_label_cpu_clock, StatsGroup.SYSTEM)
 }
 
 /** A titled group of stats rows, rendered under a small caps header. */
@@ -73,30 +126,83 @@ data class StatsSection(
     val rows: List<StatsRow>
 )
 
-private val STATS_GROUP_BY_LABEL: Map<String, StatsGroup> = buildMap {
-    listOf("Add-on", "Provider", "Server", "File", "Size")
-        .forEach { put(it, StatsGroup.SOURCE) }
-    listOf("Engine", "Video", "Codec", "HDR", "Colour", "Mastering", "V bitrate", "DV", "DV HDR", "Decoder", "Dropped", "Frame lead")
-        .forEach { put(it, StatsGroup.VIDEO) }
-    listOf("Output", "Frame rate")
-        .forEach { put(it, StatsGroup.DISPLAY) }
-    listOf("Audio", "A bitrate", "Underruns", "Route", "A jitter")
-        .forEach { put(it, StatsGroup.AUDIO) }
-    listOf("Buffer", "Speed", "Ping", "Request", "Rate limit", "Hedge", "Load errors", "Loaded", "Rebuffers", "Pos. freeze")
-        .forEach { put(it, StatsGroup.NETWORK) }
-    listOf("App CPU", "Memory", "SoC temp", "CPU clock")
-        .forEach { put(it, StatsGroup.SYSTEM) }
+/**
+ * Buckets a flat, emission-ordered row list into display sections. Order within a
+ * section is preserved from emission; a row's own [StatsRow.group] wins over its label's.
+ * Empty sections are dropped (no bare header).
+ */
+internal fun buildStatsSections(rows: List<StatsRow>): List<StatsSection> {
+    val byGroup = rows.groupBy { it.group ?: it.label.group }
+    return StatsGroup.entries.mapNotNull { g -> byGroup[g]?.let { StatsSection(g, it) } }
 }
 
 /**
- * Buckets a flat, emission-ordered row list into display sections. Order within a
- * section is preserved from emission; a row's own [StatsRow.group] wins, and an unmapped
- * label falls to SYSTEM so a newly added row can never silently vanish. Empty sections
- * are dropped (no bare header).
+ * Spec 163 U5 (mockup v1, D34): the Usenet section for the engine's live counters. Servers = the busiest main server's
+ * host, the rest counted ("+ N backup", "+ N"); Articles = completion and fetched (green) or missing (amber), red once the
+ * engine gave up; First byte = the busiest server's, amber from [PlaybackStatsThresholds.USENET_TTFB_WARN_MS] (NM's line);
+ * Errors only when any or failed: the failing server (amber) or the failure in short words (red). Rows with no data yet
+ * are left out.
  */
-internal fun buildStatsSections(rows: List<StatsRow>): List<StatsSection> {
-    val byGroup = rows.groupBy { it.group ?: STATS_GROUP_BY_LABEL[it.label] ?: StatsGroup.SYSTEM }
-    return StatsGroup.entries.mapNotNull { g -> byGroup[g]?.let { StatsSection(g, it) } }
+internal fun usenetStatsRows(stats: UsenetLiveStats, s: UiStrings): List<StatsRow> {
+    val servers = stats.servers
+    if (servers.isEmpty()) return emptyList()
+    val failed = stats.streamFailure != null
+    val rows = mutableListOf<StatsRow>()
+    val busiest = servers.filterNot { it.backup }.maxByOrNull { it.bytes } ?: servers.maxBy { it.bytes }
+    val backups = servers.count { it !== busiest && it.backup }
+    val others = servers.count { it !== busiest && !it.backup }
+    rows += StatsRow(
+        StatsLabel.SERVERS,
+        buildString {
+            append(busiest.host)
+            if (others > 0) append(" + ").append(others)
+            if (backups > 0) append(" + ").append(s.plural(R.plurals.player_stats_usenet_backup_servers, backups, backups))
+        }
+    )
+    val articles = servers.sumOf { it.articles }
+    val missing = servers.sumOf { it.missing }
+    if (articles > 0 || missing > 0) {
+        val value = if (missing == 0L) {
+            s.get(R.string.player_stats_usenet_articles_complete, articles)
+        } else {
+            // Floored, so a missing article never reads as 100%.
+            val permille = (articles * 1000L) / (articles + missing)
+            s.get(R.string.player_stats_usenet_articles_missing, permille / 10, permille % 10, missing)
+        }
+        val dot = when {
+            failed -> StatsDot.BAD
+            missing > 0 -> StatsDot.WARN
+            else -> StatsDot.GOOD
+        }
+        rows += StatsRow(StatsLabel.ARTICLES, value, dot)
+    }
+    (busiest.ttfbMs ?: servers.firstNotNullOfOrNull { it.ttfbMs })?.let { ttfb ->
+        val dot = if (ttfb >= PlaybackStatsThresholds.USENET_TTFB_WARN_MS) StatsDot.WARN else StatsDot.NONE
+        rows += StatsRow(StatsLabel.FIRST_BYTE, "$ttfb ms", dot)
+    }
+    val errors = servers.sumOf { it.errors }
+    if (errors > 0 || failed) {
+        val value = stats.streamFailure?.let { "$errors · ${usenetFailureWords(it, s)}" }
+            ?: "$errors · ${servers.maxBy { it.errors }.host}"
+        rows += StatsRow(StatsLabel.ERRORS, value, if (failed) StatsDot.BAD else StatsDot.WARN)
+    }
+    return rows
+}
+
+/** One poll of the engine's counters and the session URL it was for (the panel drops it after a switch). */
+data class UsenetStatsSample(val url: String, val stats: UsenetLiveStats) {
+    override fun toString(): String = "UsenetStatsSample(servers=${stats.servers.size})"
+}
+
+/** The engine's failure kind (`stream_failure.go`) in the panel's short words; an unknown kind as the engine sent it. */
+internal fun usenetFailureWords(kind: String, s: UiStrings): String = when (kind) {
+    "missing-article" -> s.get(R.string.player_stats_usenet_failure_missing_article)
+    "hole-limit" -> s.get(R.string.player_stats_usenet_failure_hole_limit)
+    "invalid-article" -> s.get(R.string.player_stats_usenet_failure_invalid_article)
+    "provider-authentication" -> s.get(R.string.player_stats_usenet_failure_authentication)
+    "provider-quota" -> s.get(R.string.player_stats_usenet_failure_quota)
+    "blank-content" -> s.get(R.string.player_stats_usenet_failure_blank_content)
+    else -> kind
 }
 
 /**
@@ -106,6 +212,8 @@ internal fun buildStatsSections(rows: List<StatsRow>): List<StatsSection> {
  */
 internal object PlaybackStatsThresholds {
     const val RECENT_EVENT_WINDOW_MS = 30_000L
+    /** Spec 163 U5: a news server's first byte from here on is slow (NM `SLOW_TTFB_MS`). */
+    const val USENET_TTFB_WARN_MS = 300L
     // Tuned for high-bitrate remuxes, where the loader cannot get 20 s ahead during
     // dense action even on an adequate link (the scene's instantaneous demand meets or
     // beats delivered rate), so the old 20/5 pair sat amber through most of such a film
@@ -224,7 +332,7 @@ fun PlaybackStatsOverlay(
                 for (column in 0..1) {
                     Column(modifier = Modifier.weight(1f)) {
                         sections.filter { it.group.column == column }.forEach { section ->
-                            StatsSectionHeader(section.group.header)
+                            StatsSectionHeader(stringResource(section.group.header))
                             section.rows.forEach { StatsRowLine(it) }
                         }
                         if (column == 0 && sample?.isExoPlayer == false) {
@@ -250,7 +358,8 @@ private fun statsTextStyle(): TextStyle =
 @Composable
 private fun StatsSectionHeader(text: String) {
     Text(
-        text = text.uppercase(),
+        // The app language's casing rules (Turkish dotted I); Kotlin's uppercase() is locale-free.
+        text = text.uppercase(LocalConfiguration.current.locales[0]),
         style = MaterialTheme.typography.labelSmall,
         fontWeight = FontWeight.SemiBold,
         letterSpacing = 1.6.sp,
@@ -271,7 +380,7 @@ private fun StatsRowLine(row: StatsRow) {
     val textStyle = statsTextStyle()
     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
-            text = row.label,
+            text = stringResource(row.label.text),
             style = textStyle,
             color = Color.White.copy(alpha = 0.72f),
             maxLines = 1,

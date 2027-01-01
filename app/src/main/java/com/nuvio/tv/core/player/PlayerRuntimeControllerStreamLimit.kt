@@ -75,7 +75,8 @@ internal fun playingStreamIndex(streams: List<Stream>, state: PlayerUiState): In
     currentStreamInfoHash = state.currentStreamInfoHash,
     currentStreamFileIdx = state.currentStreamFileIdx,
     currentStreamAddonName = state.currentStreamAddonName,
-    currentStreamUrl = state.currentStreamUrl
+    currentStreamUrl = state.currentStreamUrl,
+    currentStreamUsenetHandle = state.currentStreamUsenetHandle
 )
 
 /** The Sources list's hidden set (P4): [state]'s list under its runtime, never [playing] nor its exempt group. */

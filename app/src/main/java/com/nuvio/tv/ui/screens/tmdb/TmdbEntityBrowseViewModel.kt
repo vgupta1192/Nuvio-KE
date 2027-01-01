@@ -14,6 +14,7 @@ import com.nuvio.tv.core.tmdb.TmdbEntityRail
 import com.nuvio.tv.core.tmdb.TmdbEntityRailType
 import com.nuvio.tv.core.tmdb.TmdbMetadataService
 import com.nuvio.tv.core.tmdb.awaitKey
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
 import com.nuvio.tv.data.local.TmdbSettingsDataStore
 import com.nuvio.tv.data.repository.CatalogContentFilter
@@ -215,9 +216,9 @@ class TmdbEntityBrowseViewModel @Inject constructor(
                 } else {
                     _uiState.value = TmdbEntityBrowseUiState.Error(
                         if (entityName.isNotBlank()) {
-                            context.getString(R.string.tmdb_entity_error_load_named, entityName)
+                            context.appLanguageContext().getString(R.string.tmdb_entity_error_load_named, entityName)
                         } else {
-                            context.getString(R.string.tmdb_entity_error_load)
+                            context.appLanguageContext().getString(R.string.tmdb_entity_error_load)
                         }
                     )
                 }
@@ -225,7 +226,7 @@ class TmdbEntityBrowseViewModel @Inject constructor(
                 throw e
             } catch (e: Exception) {
                 _uiState.value = TmdbEntityBrowseUiState.Error(
-                    e.message ?: context.getString(R.string.tmdb_entity_error_load)
+                    e.message ?: context.appLanguageContext().getString(R.string.tmdb_entity_error_load)
                 )
             }
         }
@@ -289,23 +290,25 @@ class TmdbEntityBrowseViewModel @Inject constructor(
     }
 
     /** "Popular · Movies" (stage 8). */
-    private fun rowName(mediaType: TmdbEntityMediaType, railType: TmdbEntityRailType): String =
-        context.getString(
+    private fun rowName(mediaType: TmdbEntityMediaType, railType: TmdbEntityRailType): String {
+        val text = context.appLanguageContext()
+        return text.getString(
             R.string.tmdb_entity_row_title,
-            context.getString(
+            text.getString(
                 when (railType) {
                     TmdbEntityRailType.POPULAR -> R.string.tmdb_entity_rail_popular
                     TmdbEntityRailType.TOP_RATED -> R.string.tmdb_entity_rail_top_rated
                     TmdbEntityRailType.RECENT -> R.string.tmdb_entity_rail_recent
                 }
             ),
-            context.getString(
+            text.getString(
                 when (mediaType) {
                     TmdbEntityMediaType.MOVIE -> R.string.type_movies
                     TmdbEntityMediaType.TV -> R.string.type_series_plural
                 }
             )
         )
+    }
 
     private fun TmdbEntityBrowseData.withUpdatedRail(
         mediaType: TmdbEntityMediaType,

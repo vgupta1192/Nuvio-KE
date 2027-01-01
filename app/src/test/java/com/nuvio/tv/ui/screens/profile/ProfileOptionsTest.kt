@@ -1,5 +1,6 @@
 package com.nuvio.tv.ui.screens.profile
 
+import com.nuvio.tv.domain.model.AuthState
 import com.nuvio.tv.domain.model.UserProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -89,5 +90,35 @@ class ProfileOptionsTest {
             ProfileOptionTarget.Pin(ProfilePinOverlayState.Set(sara)),
             profileOptionTarget(ProfileOption.SET_PIN, sara, hasPin = false, verifiedPin = null)
         )
+    }
+
+    @Test
+    fun `picker focus goes to the used card, else the active profile, else the first item`() {
+        val primary = UserProfile(id = 1, name = "Arshad", avatarColorHex = "#E39B2D")
+        val kids = UserProfile(id = 3, name = "Kids", avatarColorHex = "#43A047")
+        val row = listOf(primary, sara, kids)
+        // Spec 144 D1: Back from Kids' options or PIN screen lands on Kids, not the active or first card.
+        assertEquals(2, pickerFocusIndex(row, canAddProfile = true, activeProfileId = 1, used = PickerCard.Profile(3)))
+        assertEquals(3, pickerFocusIndex(row, canAddProfile = true, activeProfileId = 1, used = PickerCard.Add))
+        // Nothing used yet: the active profile.
+        assertEquals(1, pickerFocusIndex(row, canAddProfile = true, activeProfileId = 2, used = null))
+        // A used card gone from the row (deleted; Add hidden at the limit) falls back to the active one.
+        assertEquals(1, pickerFocusIndex(row, canAddProfile = false, activeProfileId = 2, used = PickerCard.Profile(9)))
+        assertEquals(1, pickerFocusIndex(row, canAddProfile = false, activeProfileId = 2, used = PickerCard.Add))
+        // No active match: the first item; an empty row with Add focuses Add; nothing at all: -1.
+        assertEquals(0, pickerFocusIndex(row, canAddProfile = false, activeProfileId = 7, used = null))
+        assertEquals(0, pickerFocusIndex(emptyList(), canAddProfile = true, activeProfileId = 1, used = null))
+        assertEquals(-1, pickerFocusIndex(emptyList(), canAddProfile = false, activeProfileId = 1, used = PickerCard.Add))
+    }
+
+    @Test
+    fun `only Set PIN is unavailable, and only while signed out (Spec 202 D6)`() {
+        val account = AuthState.FullAccount("u", "a@example.com")
+        ProfileOption.entries.forEach { option ->
+            assertEquals(option.name, option != ProfileOption.SET_PIN, profileOptionEnabled(option, AuthState.SignedOut))
+            for (state in listOf(AuthState.Loading, account, account.copy(sessionPending = true))) {
+                assertEquals(option.name, true, profileOptionEnabled(option, state))
+            }
+        }
     }
 }

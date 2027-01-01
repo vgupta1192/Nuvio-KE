@@ -6,6 +6,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.Instant
+import java.time.temporal.ChronoUnit
 
 /** FR-26: which episodes each batch watched action marks or unmarks, and the L5-79 guard. */
 class BatchWatchedTargetsTest {
@@ -14,6 +16,9 @@ class BatchWatchedTargetsTest {
         id = id, title = id, released = null, thumbnail = null,
         season = season, episode = episode, overview = null
     )
+
+    private fun upcoming(season: Int, episode: Int) =
+        ep(season, episode).copy(released = Instant.now().plus(7, ChronoUnit.DAYS).toString())
 
     private fun completed(season: Int, episode: Int) = WatchProgress(
         contentId = "tt1", contentType = "series", name = "",
@@ -88,6 +93,47 @@ class BatchWatchedTargetsTest {
         val videos = listOf(ep(1, null, id = "noEpisode"), ep(null, 1, id = "noSeason"), ep(1, 1))
 
         assertEquals(listOf("s1e1"), targets(BatchWatchedRequest.MarkSeason(1), videos))
+    }
+
+    @Test
+    fun `marks skip episodes that have not aired, unmark covers them`() {
+        val flagged = ep(1, 4).copy(available = false)
+        val videos = listOf(ep(1, 1), ep(1, 2), upcoming(1, 3), flagged, upcoming(2, 1), ep(2, 2))
+
+        assertEquals(listOf("s1e1", "s1e2"), targets(BatchWatchedRequest.MarkSeason(1), videos))
+        assertEquals(listOf("s1e1", "s1e2"), targets(BatchWatchedRequest.MarkPreviousEpisodes(1, 5), videos))
+        // Season 2 has not started, so its undated episode is not out either.
+        assertEquals(listOf("s1e1", "s1e2"), targets(BatchWatchedRequest.MarkPreviousSeasons(3), videos))
+
+        val wronglyMarked = MetaDetailsUiState(watchedEpisodes = setOf(1 to 1, 1 to 3, 1 to 4))
+        assertEquals(
+            listOf("s1e1", "s1e3", "s1e4"),
+            targets(BatchWatchedRequest.UnmarkSeason(1), videos, wronglyMarked)
+        )
+    }
+
+    @Test
+    fun `an unaired season is told apart from one already watched`() {
+        val videos = listOf(ep(1, 1), upcoming(2, 1))
+        val state = MetaDetailsUiState(watchedEpisodes = setOf(1 to 1))
+
+        assertTrue(leavesUnairedUnwatched(BatchWatchedRequest.MarkSeason(2), "series", videos, state))
+        assertFalse(leavesUnairedUnwatched(BatchWatchedRequest.MarkSeason(1), "series", videos, state))
+    }
+
+    @Test
+    fun `a season is fully watched once its aired episodes are`() {
+        val videos = listOf(ep(1, 1), ep(1, 2), upcoming(1, 3), upcoming(2, 1), upcoming(2, 2))
+        fun fully(season: Int, vararg watched: Pair<Int, Int>) =
+            isSeasonFullyWatched(season, "series", videos, MetaDetailsUiState(watchedEpisodes = watched.toSet()))
+
+        assertTrue(fully(1, 1 to 1, 1 to 2))
+        assertFalse(fully(1, 1 to 1))
+        assertFalse(fully(1))
+        assertFalse(fully(2))
+        assertFalse(fully(3))
+        // Marks made before the season aired can still be cleared from its menu.
+        assertTrue(fully(2, 2 to 1, 2 to 2))
     }
 
     @Test

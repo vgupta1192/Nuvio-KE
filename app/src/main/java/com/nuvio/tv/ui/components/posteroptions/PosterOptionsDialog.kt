@@ -7,6 +7,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.res.stringResource
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import com.nuvio.tv.R
+import com.nuvio.tv.core.artwork.ArtworkPanelRequest
+import com.nuvio.tv.domain.artwork.artworkTitleKeys
+import com.nuvio.tv.ui.artwork.LocalArtworkPicks
 import com.nuvio.tv.ui.components.NuvioDialog
 import com.nuvio.tv.ui.components.PanelActionRow
 
@@ -25,7 +28,10 @@ fun PosterOptionsDialog(
     onToggleLibrary: () -> Unit,
     onToggleWatched: () -> Unit,
     // Library's History cards (u7 stage 7): one more row.
-    onRemoveFromHistory: (() -> Unit)? = null
+    onRemoveFromHistory: (() -> Unit)? = null,
+    /** Spec 211: the last row; null = this profile may not pick artwork, or the title cannot have a pick. */
+    onChangeArtwork: (() -> Unit)? = null,
+    isChangeArtworkPending: Boolean = false
 ) {
     val primaryFocusRequester = remember { FocusRequester() }
 
@@ -72,6 +78,14 @@ fun PosterOptionsDialog(
                 onClick = onRemoveFromHistory
             )
         }
+
+        if (onChangeArtwork != null) {
+            PanelActionRow(
+                label = stringResource(R.string.artwork_change),
+                onClick = onChangeArtwork,
+                enabled = !isChangeArtworkPending
+            )
+        }
     }
 }
 
@@ -89,14 +103,16 @@ fun PosterOptionsHost(
         val isSeries = target.apiType.equals("series", ignoreCase = true) ||
             target.apiType.equals("tv", ignoreCase = true) ||
             target.apiType.equals("anime", ignoreCase = true)
+        val picks = LocalArtworkPicks.current
+        val mayPick = picks.allowed && picks.profileId != null && artworkTitleKeys(target.apiType, target.id).isNotEmpty()
         PosterOptionsDialog(
             title = target.name,
             isInLibrary = state.isInLibrary,
-            isLibraryPending = state.isLibraryPending,
+            isLibraryPending = state.isLibraryPending || state.isResolving,
             isMovie = isMovie,
             isSeries = isSeries,
             isWatched = state.isWatched,
-            isWatchedPending = state.isWatchedPending,
+            isWatchedPending = state.isWatchedPending || state.isResolving,
             onDismiss = { controller.dismiss() },
             onDetails = {
                 onNavigateToDetail(target.id, target.apiType, state.addonBaseUrl)
@@ -119,7 +135,18 @@ fun PosterOptionsHost(
                     remove(state.originalItemId ?: target.id)
                     controller.dismiss()
                 }
-            }
+            },
+            onChangeArtwork = if (mayPick) {
+                {
+                    ArtworkPanelRequest.askFor(target.id, target.apiType)
+                    onNavigateToDetail(target.id, target.apiType, state.addonBaseUrl)
+                    controller.dismiss()
+                }
+            } else {
+                null
+            },
+            // The id can still change to the IMDb one, and the page opens under it.
+            isChangeArtworkPending = state.isResolving
         )
     }
 }

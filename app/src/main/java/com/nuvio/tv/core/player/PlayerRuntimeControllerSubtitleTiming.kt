@@ -1,20 +1,25 @@
 package com.nuvio.tv.core.player
 
+import androidx.media3.exoplayer.SeekParameters
 import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.Subtitle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.nuvio.tv.core.network.IPv4FirstDns
+import com.nuvio.tv.core.player.autosync.AutoSyncSubtitleCueParser
 import com.nuvio.tv.core.network.access.AccessHeaderInterceptor
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 internal val subtitleDownloadHttpClient: OkHttpClient by lazy {
@@ -54,20 +59,49 @@ internal fun subtitleRedirectCredentialInterceptor(
 private const val SUBTITLE_DOWNLOAD_MAX_ATTEMPTS = 3
 private const val SUBTITLE_DOWNLOAD_RETRY_DELAY_MS = 350L
 
-private const val MANUAL_SYNC_REACTION_COMPENSATION_MS = 300L
+internal const val MANUAL_SYNC_REACTION_COMPENSATION_MS = 300L
+
+/** Spec 133: Manual sync's "Replay 5 s". */
+private const val MANUAL_SYNC_REPLAY_MS = 5_000L
+
+/**
+ * The delay that shows the cue starting at [cueStartTimeMs] at video [captureMs], less the reaction allowance
+ * (Spec 133 D4: the timeline lands the line 0.3 s before now, as the list did). One home for the apply and the
+ * timeline's "OK moves subtitles N s" chip.
+ */
+internal fun manualSyncDelayMs(captureMs: Long, cueStartTimeMs: Long): Int =
+    (captureMs - cueStartTimeMs - MANUAL_SYNC_REACTION_COMPENSATION_MS)
+        .coerceIn(SUBTITLE_DELAY_MIN_MS.toLong(), SUBTITLE_DELAY_MAX_MS.toLong())
+        .toInt()
+
+/** Spec 133 D3: closing resumes only what Manual sync paused, and never a play already under way. */
+internal fun manualSyncResumesOnClose(resumeOnClose: Boolean, playIntent: Boolean): Boolean =
+    resumeOnClose && !playIntent
 
 internal fun PlayerRuntimeController.showSubtitleTimingDialog() {
+    // A second open would read the tool's own pause as "was paused" and drop the D3 resume.
+    if (_uiState.value.showSubtitleTimingDialog) return
+    // Spec 133: Manual sync works on a paused frame. Play intent, not isPlaying (a rebuffer reads not playing).
+    val playingOnEntry = hasActivePlayIntent()
+    // An uncommitted seek-bar preview would otherwise be written back into the timeline by Exo's paused tick and
+    // become the "now" OK applies against (Seek review F3's panels-mid-gesture case): drop it, as OnSeekBy does.
+    pendingPreviewSeekExpiryJob?.cancel()
+    pendingPreviewSeekPosition = null
+    _uiState.update { it.copy(pendingPreviewSeekPosition = null, previewThumbPositionMs = null) }
+    if (playingOnEntry) setManualSyncPaused(true) else refreshManualSyncNow()
     _uiState.update {
         it.copy(
             showSubtitleTimingDialog = true,
+            subtitleManualSyncResumeOnClose = playingOnEntry,
+            subtitleManualSyncPlayIntent = false,
             showSubtitleOverlay = false,
             showSubtitleDelayOverlay = false,
             showMoreDialog = false,
             showSpeedPanel = false,
+            showSleepPanel = false,
             showChaptersPanel = false,
             showAudioOverlay = false,
             showControls = false,
-            subtitleManualSyncCapturedVideoMs = null,
             subtitleManualSyncStatus = null
         )
     }
@@ -77,46 +111,89 @@ internal fun PlayerRuntimeController.showSubtitleTimingDialog() {
 internal fun PlayerRuntimeController.dismissSubtitleTimingDialog() {
     subtitleManualSyncLoadJob?.cancel()
     subtitleManualSyncLoadJob = null
-    _uiState.update { it.copy(showSubtitleTimingDialog = false, subtitleManualSyncStatus = null) }
+    val resume = _uiState.value.subtitleManualSyncResumeOnClose
+    _uiState.update {
+        it.copy(
+            showSubtitleTimingDialog = false,
+            subtitleManualSyncStatus = null,
+            subtitleManualSyncResumeOnClose = false
+        )
+    }
+    // D3: resume only what Manual sync paused; a play started inside the tool keeps playing.
+    if (manualSyncResumesOnClose(resume, hasActivePlayIntent())) setManualSyncPaused(false)
     scheduleHideControls()
 }
 
-internal fun PlayerRuntimeController.captureSubtitleManualSyncTime() {
-    val capturePositionMs = currentPlaybackPositionMs()?.coerceAtLeast(0L) ?: 0L
-    _uiState.update {
-        it.copy(
-            subtitleManualSyncCapturedVideoMs = capturePositionMs,
-            subtitleManualSyncStatus = null,
-            subtitleManualSyncError = null
-        )
+/** Spec 133: Play/Pause inside Manual sync, without the OSD or the pause overlay that OnPlayPause brings. */
+internal fun PlayerRuntimeController.toggleManualSyncPlayback() {
+    if (!_uiState.value.showSubtitleTimingDialog) return
+    setManualSyncPaused(hasActivePlayIntent())
+}
+
+/** Spec 133: "Replay 5 s"; PREVIOUS_SYNC, so it never lands short of 5 s back on a long GOP. */
+internal fun PlayerRuntimeController.replayManualSync() {
+    if (!_uiState.value.showSubtitleTimingDialog) return
+    val target = ((currentPlaybackPositionMs() ?: return) - MANUAL_SYNC_REPLAY_MS).coerceAtLeast(0L)
+    seekPlaybackTo(target, SeekParameters.PREVIOUS_SYNC)
+    updatePlaybackTimeline(currentPosition = target)
+}
+
+/**
+ * Pause/resume for Manual sync, mirroring OnPlayPause's engine split. The pause is the user's (userPausedManually),
+ * so track changes and error recovery keep it paused; it skips the pause overlay and the long-pause rewind stamp.
+ * Resume is skipped where OnPlayPause skips it: a stopped mpv start (Spec 85) and an Exo forced end (Spec 61 Q2).
+ */
+private fun PlayerRuntimeController.setManualSyncPaused(paused: Boolean) {
+    if (isUsingMpvEngine()) {
+        if (mpvView?.isStopped() == true) return
+        userPausedManually = paused
+        // As OnPlayPause's resume: a pause-overlay job armed during the tool's pause must not fire on a resume
+        // still buffering.
+        if (!paused) cancelPauseOverlay()
+        setPlaybackPaused(paused)
+        if (paused) {
+            stopProgressUpdates()
+            stopWatchProgressSaving()
+        } else {
+            startProgressUpdates()
+            startWatchProgressSaving()
+        }
+    } else {
+        if (!paused && exoEndOverrunHandled) return
+        userPausedManually = paused
+        if (!paused) cancelPauseOverlay()
+        setPlaybackPaused(paused)
     }
+    _uiState.update { it.copy(subtitleManualSyncPlayIntent = !paused) }
+    if (paused) refreshManualSyncNow()
+}
+
+/**
+ * The paused frame's position into the timeline Manual sync draws and applies against. The progress tick is up to
+ * 500 ms old at a pause, and mpv stops it while paused; Replay sets the timeline to its target itself (mpv's
+ * absolute time-pos seek lands on it; Exo's tick keeps running while paused and settles a keyframe landing).
+ */
+private fun PlayerRuntimeController.refreshManualSyncNow() {
+    updatePlaybackTimeline(currentPosition = currentPlaybackPositionMs() ?: return)
 }
 
 internal fun PlayerRuntimeController.applySubtitleManualSyncCue(cueStartTimeMs: Long) {
-    val capturePositionMs =
-        _uiState.value.subtitleManualSyncCapturedVideoMs ?: currentPlaybackPositionMs() ?: return
-    val newDelayMs = (capturePositionMs - cueStartTimeMs - MANUAL_SYNC_REACTION_COMPENSATION_MS)
-        .toInt()
-        .coerceIn(SUBTITLE_DELAY_MIN_MS, SUBTITLE_DELAY_MAX_MS)
+    // The "now" the timeline shows (its chip and arrow), so OK applies exactly what the panel promised; the
+    // timeline is refreshed from the engine on the tool's pause and open (refreshManualSyncNow).
+    val newDelayMs = manualSyncDelayMs(playbackTimeline.value.currentPosition, cueStartTimeMs)
 
-    subtitleDelayUs.set(newDelayMs.toLong() * 1000L)
+    // Spec 133 D3: the panel stays open to check the result. The shared setter also pushes the delay to mpv,
+    // which the old direct write skipped (mpv kept the old delay until the next seek), and persists it.
+    setSubtitleDelayMs(targetMs = newDelayMs, showOverlay = false)
     _uiState.update {
         it.copy(
-            subtitleDelayMs = newDelayMs,
-            showSubtitleTimingDialog = false,
-            showSubtitleDelayOverlay = true,
-            showControls = false,
-            subtitleManualSyncStatus = context.getString(
+            subtitleManualSyncStatus = textContext.getString(
                 R.string.subtitle_auto_sync_applied,
                 formatManualSyncDelay(newDelayMs)
             ),
             subtitleManualSyncError = null
         )
     }
-    // Remember the delay so it survives to the next session (issue #1063).
-    persistTrackPreference()
-    refreshActiveSubtitleTrackAfterTimingChange()
-    scheduleHideSubtitleDelayOverlay()
 }
 
 internal fun PlayerRuntimeController.reloadSubtitleManualSyncCues() {
@@ -129,7 +206,6 @@ internal fun PlayerRuntimeController.resetSubtitleManualSyncState(clearLoadedTra
     _uiState.update {
         it.copy(
             subtitleManualSyncCues = emptyList(),
-            subtitleManualSyncCapturedVideoMs = null,
             subtitleManualSyncStatus = null,
             subtitleManualSyncError = null,
             subtitleManualSyncLoading = false,
@@ -144,9 +220,8 @@ private fun PlayerRuntimeController.maybeLoadSubtitleManualSyncCues(force: Boole
         _uiState.update {
             it.copy(
                 subtitleManualSyncCues = emptyList(),
-                subtitleManualSyncCapturedVideoMs = null,
                 subtitleManualSyncLoading = false,
-                subtitleManualSyncError = context.getString(R.string.subtitle_auto_sync_select_addon_track),
+                subtitleManualSyncError = textContext.getString(R.string.subtitle_auto_sync_select_addon_track),
                 subtitleManualSyncLoadedTrackKey = null
             )
         }
@@ -170,22 +245,17 @@ private fun PlayerRuntimeController.maybeLoadSubtitleManualSyncCues(force: Boole
                 subtitleManualSyncError = null,
                 subtitleManualSyncStatus = null,
                 subtitleManualSyncCues = if (force) emptyList() else it.subtitleManualSyncCues,
-                subtitleManualSyncCapturedVideoMs = if (force) null else it.subtitleManualSyncCapturedVideoMs,
                 subtitleManualSyncLoadedTrackKey = selectedTrackKey
             )
         }
 
         try {
-            val rawSubtitleBody = downloadSubtitleBody(
-                selectedSubtitle.url,
-                selectedSubtitle.lang,
-                selectedSubtitle.headers
-            )
-            val parsedCues = PlayerSubtitleCueParser.parseFromText(
-                rawText = rawSubtitleBody,
-                sourceUrl = selectedSubtitle.url
-            )
-                .filter { cue -> cue.text.isNotBlank() }
+            val rawSubtitleBody = subtitleBody(selectedSubtitle)
+            // Off the main thread and cancellable, as AutoSync's own parse runs (AutomaticSubtitleSync).
+            val parsedCues = withContext(Dispatchers.Default) {
+                val parseContext = currentCoroutineContext()
+                manualSyncCuesFrom(rawSubtitleBody, selectedSubtitle.url) { parseContext.ensureActive() }
+            }
 
             if (_uiState.value.selectedAddonSubtitle?.manualSyncTrackKey() != selectedTrackKey) {
                 return@launch
@@ -196,7 +266,7 @@ private fun PlayerRuntimeController.maybeLoadSubtitleManualSyncCues(force: Boole
                     subtitleManualSyncLoading = false,
                     subtitleManualSyncCues = parsedCues,
                     subtitleManualSyncError = if (parsedCues.isEmpty()) {
-                        context.getString(com.nuvio.tv.R.string.subtitle_timing_file_no_lines)
+                        textContext.getString(com.nuvio.tv.R.string.subtitle_timing_file_no_lines)
                     } else {
                         null
                     },
@@ -213,12 +283,18 @@ private fun PlayerRuntimeController.maybeLoadSubtitleManualSyncCues(force: Boole
                 it.copy(
                     subtitleManualSyncLoading = false,
                     subtitleManualSyncCues = emptyList(),
-                    subtitleManualSyncError = e.message ?: context.getString(com.nuvio.tv.R.string.subtitle_timing_load_lines_failed),
+                    subtitleManualSyncError = e.message ?: textContext.getString(com.nuvio.tv.R.string.subtitle_timing_load_lines_failed),
                     subtitleManualSyncLoadedTrackKey = selectedTrackKey
                 )
             }
         }
     }
+}
+
+/** The text of [subtitle]: a phone's file from this TV (stored as UTF-8), any other downloaded. */
+internal suspend fun PlayerRuntimeController.subtitleBody(subtitle: Subtitle): String {
+    val path = subtitle.localFile ?: return downloadSubtitleBody(subtitle.url, subtitle.lang, subtitle.headers)
+    return withContext(Dispatchers.IO) { File(path).readText() }
 }
 
 /**
@@ -240,6 +316,8 @@ internal suspend fun PlayerRuntimeController.downloadSubtitleBody(
             try {
                 return@withContext executeSubtitleDownload(url, languageHint, headers)
             } catch (e: CancellationException) {
+                throw e
+            } catch (e: SubtitleTooLargeException) {
                 throw e
             } catch (e: Exception) {
                 lastError = e
@@ -410,19 +488,38 @@ private fun PlayerRuntimeController.executeSubtitleDownload(
 
     subtitleDownloadHttpClient.newCall(requestBuilder.build()).execute().use { response ->
         if (!response.isSuccessful) {
-            error(context.getString(com.nuvio.tv.R.string.subtitle_download_failed_http, response.code))
+            error(textContext.getString(com.nuvio.tv.R.string.subtitle_download_failed_http, response.code))
         }
-        val bodyBytes = response.body.bytes()
+        val bodyBytes = cappedSubtitleBytes(response.body)
         if (bodyBytes.isEmpty()) {
-            error(context.getString(com.nuvio.tv.R.string.subtitle_download_empty_content))
+            error(textContext.getString(com.nuvio.tv.R.string.subtitle_download_empty_content))
         }
         val body = SubtitleCharsetDetector.decode(bodyBytes, languageHint = languageHint)
         if (body.isBlank()) {
-            error(context.getString(com.nuvio.tv.R.string.subtitle_download_empty_content))
+            error(textContext.getString(com.nuvio.tv.R.string.subtitle_download_empty_content))
         }
         return body
     }
 }
+
+/**
+ * Manual sync's timeline lines (Spec 133 D5): AutoSync's parser, so ASS/SSA (dialogue only) and
+ * TTML files get a timeline too, not just SRT/WebVTT. The body is mojibake-sanitized first:
+ * AutoSync's parser does not, and Nuvio's old SRT/VTT parser did per cue. Right-to-left lines get
+ * the same repair as on screen.
+ */
+internal fun manualSyncCuesFrom(
+    rawBody: String,
+    sourceUrl: String,
+    cancellationCheck: (() -> Unit)? = null,
+): List<SubtitleSyncCue> =
+    PlayerSubtitleRtlFix.fixSyncCues(
+        AutoSyncSubtitleCueParser.parse(
+            text = SubtitleMojibakeSanitizer.sanitize(rawBody).toString(),
+            sourceUrl = sourceUrl,
+            cancellationCheck = cancellationCheck,
+        ).filter { cue -> cue.text.isNotBlank() }
+    )
 
 private fun Subtitle.manualSyncTrackKey(): String = "$id|$url"
 

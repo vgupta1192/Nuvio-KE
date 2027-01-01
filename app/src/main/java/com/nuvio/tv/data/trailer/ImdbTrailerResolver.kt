@@ -1,6 +1,7 @@
 package com.nuvio.tv.data.trailer
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
@@ -18,6 +19,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
@@ -67,6 +69,7 @@ class ImdbTrailerResolver @Inject constructor(
         const val TITLE_BUDGET_MS = 45_000L
         const val MAX_NULL_STREAK = 10     // scaled to 300ms polls (~3s of null probes)
         const val LOAD_ATTEMPTS = 3
+        const val NO_TRAILER_TTL_MS = 3 * 60 * 60 * 1000L
 
         const val RES_FLOOR = 720          // never serve below this from IMDb
         const val RES_CAP = 1080           // cap picks at 1080p even when 4K exists (throwaway hero backdrop)
@@ -84,6 +87,18 @@ class ImdbTrailerResolver @Inject constructor(
     private data class Page(val nextData: String?)
     private class NetFlag { @Volatile var tripped = false }
 
+    /** One attempt's outcome; [settled] = IMDb answered and has no acceptable trailer, so no retry. */
+    private class Attempt(val source: TrailerPlaybackSource?, val settled: Boolean = false)
+
+    /** IMDb id to when IMDb last said it has no acceptable trailer. */
+    private val noTrailerAtMs = ConcurrentHashMap<String, Long>()
+
+    /** Whether IMDb answered that [imdbId] has no acceptable trailer (a failed load is not an answer). */
+    fun hasNoTrailer(imdbId: String): Boolean {
+        val at = noTrailerAtMs[imdbId] ?: return false
+        return SystemClock.elapsedRealtime() - at < NO_TRAILER_TTL_MS
+    }
+
     /**
      * Resolve the IMDb hero trailer for [imdbId] (a `tt...` id). Returns a playback source pointing at a
      * signed CloudFront mp4 (>=720p, <=1080p), or null if discovery failed / the hero video has no
@@ -97,6 +112,7 @@ class ImdbTrailerResolver @Inject constructor(
             Log.w(TAG, "resolve called with non-imdb id: $imdbId")
             return null
         }
+        if (hasNoTrailer(imdbId)) return null
         repeat(LOAD_ATTEMPTS) { attempt ->
             val flag = NetFlag()
             val result = withTimeoutOrNull(TITLE_BUDGET_MS) {
@@ -111,7 +127,11 @@ class ImdbTrailerResolver @Inject constructor(
                     }
                 }
             }
-            if (result != null) return result
+            if (result?.source != null) return result.source
+            if (result?.settled == true) {
+                noTrailerAtMs[imdbId] = SystemClock.elapsedRealtime()
+                return null
+            }
             if (attempt < LOAD_ATTEMPTS - 1) {
                 Log.w(TAG, "[$imdbId] resolve attempt ${attempt + 1}/$LOAD_ATTEMPTS produced nothing; fresh WebView + retry")
                 delay(500)
@@ -142,7 +162,7 @@ class ImdbTrailerResolver @Inject constructor(
         }
     }
 
-    private suspend fun resolveInternal(imdbId: String, wv: WebView, flag: NetFlag): TrailerPlaybackSource? {
+    private suspend fun resolveInternal(imdbId: String, wv: WebView, flag: NetFlag): Attempt? {
         val titleUrl = "https://www.imdb.com/title/$imdbId/"
         val titlePage = loadAndSettle(wv, titleUrl, imdbId, flag)
         if (titlePage == null) {
@@ -155,7 +175,7 @@ class ImdbTrailerResolver @Inject constructor(
         val hero = withContext(Dispatchers.Default) { readHeroVideo(titlePage.nextData) }
         if (hero == null) {
             Log.w(TAG, "[$imdbId] no primaryVideos edge[0] hero node -> null (YouTube fallback)")
-            return null
+            return Attempt(null, settled = withContext(Dispatchers.Default) { isTitlePageData(titlePage.nextData) })
         }
         Log.i(TAG, "[$imdbId] hero video ${hero.vi} \"${hero.name ?: "?"}\" rt=${hero.runtime ?: "-"} inlineEncs=${hero.encodings.size}")
 
@@ -163,7 +183,7 @@ class ImdbTrailerResolver @Inject constructor(
         val inlineBest = pickBestMp4(hero.encodings)
         if (inlineBest != null && inlineBest.height >= RES_FLOOR) {
             Log.i(TAG, "[$imdbId] SELECTED ${hero.vi} (title-page) def=${inlineBest.def} h=${inlineBest.height}")
-            return TrailerPlaybackSource(videoUrl = normalise(inlineBest.url))
+            return Attempt(TrailerPlaybackSource(videoUrl = normalise(inlineBest.url)))
         }
 
         // Fallback: load only the hero's video page and parse its playback data (mp4 rung not inline).
@@ -184,10 +204,11 @@ class ImdbTrailerResolver @Inject constructor(
                 else -> "${best.height}p"
             }
             Log.i(TAG, "[$imdbId] hero ${hero.vi} best mp4 $why < ${RES_FLOOR}p floor -> null (YouTube fallback)")
-            return null
+            // No encodings, or only a bare mp4 URL of unknown height, may be a page IMDb did not finish.
+            return Attempt(null, settled = encodings.orEmpty().any { !it.mp4 || it.height > 0 })
         }
         Log.i(TAG, "[$imdbId] SELECTED ${hero.vi} (video-page) def=${best.def} h=${best.height}")
-        return TrailerPlaybackSource(videoUrl = normalise(best.url))
+        return Attempt(TrailerPlaybackSource(videoUrl = normalise(best.url)))
     }
 
     // ---- hero extraction (mirror IMDb: primaryVideos.edges[0]) ----
@@ -354,7 +375,8 @@ class ImdbTrailerResolver @Inject constructor(
                 return@repeat
             }
             nullStreak = 0
-            if (status.startsWith("ready:")) {
+            // "done": the document is complete, so its data will not grow a video any more.
+            if (status.startsWith("ready:") || status.startsWith("done:")) {
                 return Page(readNextData(wv))
             }
             // Monotonic progress signal: nav(0) < nonext(1) < wait+len(2+). Any forward move = progress.
@@ -374,7 +396,7 @@ class ImdbTrailerResolver @Inject constructor(
             }
         }
         val s = probe(wv, expectKey)
-        return if (s != null && (s.startsWith("wait:") || s.startsWith("ready:"))) {
+        return if (s != null && (s.startsWith("wait:") || s.startsWith("ready:") || s.startsWith("done:"))) {
             Page(readNextData(wv))
         } else null
     }
@@ -384,6 +406,7 @@ class ImdbTrailerResolver @Inject constructor(
      *   "nav"       navigation hasn't reached the expected URL yet
      *   "nonext"    navigated, but __NEXT_DATA__ not in the DOM yet
      *   "wait:N"    __NEXT_DATA__ present (length N), target data not yet
+     *   "done:N"    __NEXT_DATA__ present, the document complete and no target data in it -> settle
      *   "ready:N"   target data (playbackURLs / CDN mp4) present -> settle
      *   "err"/null  probe failed
      */
@@ -395,7 +418,7 @@ class ImdbTrailerResolver @Inject constructor(
             "if(!e)return 'nonext';" +
             "var t=e.textContent||'';" +
             "if(t.indexOf('imdb-video.media-imdb.com')>=0||t.indexOf('\"playbackURLs\"')>=0)return 'ready:'+t.length;" +
-            "return 'wait:'+t.length;" +
+            "return (document.readyState==='complete'?'done:':'wait:')+t.length;" +
             "}catch(x){return 'err';}})()"
     )
 
@@ -465,4 +488,11 @@ class ImdbTrailerResolver @Inject constructor(
         }
         return Regex("""(\d{3,4})""").find(d)?.value?.toIntOrNull() ?: 0
     }
+}
+
+/** Whether [nextData] is a title page's own data: complete JSON that names the title's videos, if only as an empty list. */
+internal fun isTitlePageData(nextData: String?): Boolean {
+    if (nextData == null || "\"primaryVideos\"" !in nextData) return false
+    val root = try { JSONObject(nextData) } catch (_: Exception) { return false }
+    return root.optJSONObject("props")?.optJSONObject("pageProps") != null
 }

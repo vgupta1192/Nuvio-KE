@@ -21,6 +21,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -30,11 +33,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
 private const val LOGO_HYDRATION_BATCH = 20
+private const val LOGO_HYDRATION_CONCURRENCY = 4
 
 /**
  * Pure planner for local-library logo backfill: the logo-less entries not
@@ -166,19 +172,30 @@ class LibraryRepositoryImpl @Inject constructor(
     }
 
 
+    /** Spec 180 S5: at most [LOGO_HYDRATION_CONCURRENCY] fetches at once, every logo found saved in one edit. */
     private suspend fun hydrateLibraryLogos(batch: List<LibraryEntry>) {
-        batch.forEach { entry ->
-            runCatching {
-                val result = metaRepository.getMetaFromPrimaryAddon(entry.type, entry.id)
-                    .firstOrNull { it is NetworkResult.Success }
-                val logo = (result as? NetworkResult.Success)?.data?.logo
-                if (logo != null) {
-                    libraryPreferences.updateLogo(entry.id, entry.type, logo)
-                }
-            }.onFailure { error ->
-                if (error is CancellationException) throw error
-                Log.w("LibraryRepo", "Logo hydration failed for ${entry.id}", error)
-            }
+        val permits = Semaphore(LOGO_HYDRATION_CONCURRENCY)
+        val found = coroutineScope {
+            batch.map { entry ->
+                async { permits.withPermit { fetchLogo(entry) } }
+            }.awaitAll()
+        }.filterNotNull()
+        try {
+            libraryPreferences.updateLogos(found)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("LibraryRepo", "Logo hydration save failed (${found.size} logos)", e)
         }
     }
+
+    private suspend fun fetchLogo(entry: LibraryEntry): LibraryPreferences.LogoUpdate? =
+        runCatching {
+            val result = metaRepository.getMetaFromPrimaryAddon(entry.type, entry.id)
+                .firstOrNull { it is NetworkResult.Success }
+            (result as? NetworkResult.Success)?.data?.logo?.let { LibraryPreferences.LogoUpdate(entry.id, entry.type, it) }
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
+            Log.w("LibraryRepo", "Logo hydration failed for ${entry.id}", error)
+        }.getOrNull()
 }

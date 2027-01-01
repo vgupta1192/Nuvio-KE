@@ -24,7 +24,9 @@ internal data class FetchedTags(
     val genreIds: List<Int>,
     val keywords: List<Pair<Int, String>>,
     val originalLanguage: String?,
-    val adult: Boolean
+    val adult: Boolean,
+    /** TMDB's IMDb id for the title, to confirm a catalog row's TMDB id (Spec 168 H2); never stored. */
+    val imdbId: String? = null
 )
 
 /** Where tags come from. TMDB today; MDBList joins in S9 (D13). */
@@ -50,7 +52,8 @@ internal class TmdbTitleTagSource(private val api: TmdbApi) : TitleTagSource {
             genreIds = body.genres.orEmpty().map { it.id },
             keywords = body.keywords?.all.orEmpty().mapNotNull { kw -> kw.name?.let { kw.id to it } },
             originalLanguage = body.originalLanguage,
-            adult = body.adult == true
+            adult = body.adult == true,
+            imdbId = (body.imdbId ?: body.externalIds?.imdbId)?.trim()?.takeIf { it.isNotEmpty() }
         )
     }
 

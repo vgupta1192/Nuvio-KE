@@ -317,6 +317,9 @@ internal class PlaybackSpeedAwareAudioSink(
     // wall time; a flush discards that queued audio, so nothing is left to settle.
     @Volatile private var govSpeedSettlePending: Boolean = false
 
+    /** The playing audio track's own format, set by the player's listener: this sink sees only PCM while it is decoded. */
+    @Volatile var sourceFormat: Format? = null
+
     fun setInitialPlaybackSpeed(speed: Float) {
         playbackSpeed = normalizeSpeed(speed)
         markPcmFallbackIfNeeded(currentInputFormat, playbackSpeed)
@@ -1043,8 +1046,8 @@ internal class PlaybackSpeedAwareAudioSink(
     }
 
     /**
-     * DefaultAudioSink's private audioTrack field, read by reflection; proguard-rules.pro keeps
-     * androidx.media3.** in full, so the field name survives R8. Called from the HUD sampler on
+     * DefaultAudioSink's private audioTrack field, read by reflection; proguard-rules.pro keeps this
+     * field by name (Spec 182 S2a), so it survives R8. Called from the HUD sampler on
      * main while the playback thread may release the track, so callers must treat any read off
      * the returned track as fallible. Fails closed only on reflection failure (L2-60): one
      * warning, then null for the rest of the session. Other exceptions propagate to the caller.
@@ -1328,7 +1331,17 @@ internal class PlaybackSpeedAwareAudioSink(
         // construction as part of error recovery) and notify so the track
         // selector re-evaluates bypass; the selector is configured with
         // setAllowInvalidateSelectionsOnRendererCapabilitiesChange(true).
-        if (playbackSpeed == 1f && forcePcmForCurrentSession && !startedWithForcedPcm) {
+        // The speed alone refuses bitstream too: a sink built (or given a bitstream track) at another
+        // speed holds PCM and never set the force, so the return to 1.0x notifies for it as well (Spec
+        // 215 L2-03). Only for a track the output now takes as bitstream: Media3 answers with a renderer
+        // reset and a seek to the current position, whatever the selection.
+        val bitstreamBack = previousSpeed != 1f && sourceFormat?.let {
+            isBitstreamFormat(it) && getFormatSupport(it) != AudioSink.SINK_FORMAT_UNSUPPORTED
+        } == true
+        // Not while Bluetooth holds it: every reset sets the speed again, so lifting here would ask for the next one.
+        if (playbackSpeed == 1f && !startedWithForcedPcm && !bluetoothForcePcm &&
+            (forcePcmForCurrentSession || bitstreamBack)
+        ) {
             forcePcmForCurrentSession = false
             notifyReason = "pcm-force lifted at 1.0x — passthrough re-negotiable"
         }

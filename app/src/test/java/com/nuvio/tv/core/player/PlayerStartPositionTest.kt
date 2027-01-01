@@ -90,4 +90,28 @@ class PlayerStartPositionTest {
         /** hvcC parameter sets as HevcConfig writes them: start code, then a VPS NAL header (type 32). */
         val hvcCParameterSets = byteArrayOf(0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01)
     }
+
+    @Test
+    fun `a start at or within five seconds of the real end is past the end`() {
+        assertTrue(PlayerStartPosition.pastTheEnd(128_759_440L, 2_548_966L))
+        assertTrue(PlayerStartPosition.pastTheEnd(2_546_000L, 2_548_966L))
+        assertTrue(PlayerStartPosition.pastTheEnd(2_543_966L, 2_548_966L))
+        assertFalse(PlayerStartPosition.pastTheEnd(2_543_965L, 2_548_966L))
+        assertFalse(PlayerStartPosition.pastTheEnd(1_200_000L, 2_548_966L))
+        assertFalse(PlayerStartPosition.pastTheEnd(0L, 2_548_966L))
+        assertFalse(PlayerStartPosition.pastTheEnd(128_759_440L, 0L))
+    }
+
+    @Test
+    fun `only a saved resume is judged against the end, never a carried live position`() {
+        assertEquals(2_546_000L, PlayerStartPosition.savedStartToCheck(carriedOver = null, startMs = 2_546_000L))
+        assertEquals(0L, PlayerStartPosition.savedStartToCheck(carriedOver = 2_546_000L, startMs = 2_546_000L))
+    }
+
+    @Test
+    fun `a saved target within 5 s of the end becomes 0`() {
+        assertEquals(0L, PlayerStartPosition.withinTheFile(2_546_000L, 2_548_966L))
+        assertEquals(1_200_000L, PlayerStartPosition.withinTheFile(1_200_000L, 2_548_966L))
+        assertEquals(2_546_000L, PlayerStartPosition.withinTheFile(2_546_000L, 0L))
+    }
 }

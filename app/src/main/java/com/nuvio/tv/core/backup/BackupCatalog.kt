@@ -1,5 +1,6 @@
 package com.nuvio.tv.core.backup
 
+import com.nuvio.tv.data.local.BuiltInSubtitleFont
 import com.nuvio.tv.data.local.MyPhotoKind
 
 /** Which part of a backup a store belongs to (R3). Secret groups travel only sealed (D2) or in a copy. */
@@ -64,6 +65,11 @@ object BackupCatalog {
     const val MY_PHOTOS = "my_photos"
     const val ADDON_STORE = "addon_preferences"
     const val LAYOUT_STORE = "layout_settings"
+    const val PLAYER_STORE = "player_settings"
+    const val TRACKING_STORE = "tracking_accounts"
+    const val SCOUT_STORE = "scout"
+    const val SUBTITLE_FONT_ID = "subtitle_font_id"
+    const val SIMKL_SENT = "simkl_sent"
 
     private fun profile(id: String, tvOnly: Boolean = false) =
         CatalogStore(id, BackupGroup.PROFILE, StoreKind.PROFILE_DATASTORE, tvOnly)
@@ -75,7 +81,7 @@ object BackupCatalog {
         // Settings, per profile (synced).
         profile("theme_settings"),
         profile(LAYOUT_STORE),
-        profile("player_settings"),
+        profile(PLAYER_STORE),
         profile("stream_badge_settings"),
         profile("trailer_settings"),
         profile("tmdb_settings"),
@@ -95,18 +101,29 @@ object BackupCatalog {
         profile("saved_stream_filters", tvOnly = true),
         profile("preferred_source", tvOnly = true),
         profile("audio_delay_route_preference", tvOnly = true),
+        // Before live_tv, which holds the marker that a limit exists: a restore cut between the two converges on its
+        // retry (Spec 220 D10, TvLimits).
+        profile("profile_live_channels", tvOnly = true),
         profile("live_tv", tvOnly = true),
         profile("profile_look", tvOnly = true),
+        // Limits: one already set on this TV stays (TvLimits).
         profile("profile_rating_cap", tvOnly = true),
         profile("profile_content_filters", tvOnly = true),
         // Spec 100: Picked for you switch, picks cache and detail ratings (not synced).
-        profile("scout", tvOnly = true),
+        profile(SCOUT_STORE, tvOnly = true),
         // Spec 105 S4: MDBList ratings switch and sources (the key is the tracker's, below).
         profile("mdblist_ratings", tvOnly = true),
+        // Spec 163 F6: whether built-in Usenet is on (no secret; its logins are a per-profile secret below).
+        profile("builtin_sources", tvOnly = true),
+        // Spec 211 P6: picked artwork (public TMDB paths and title ids, never an address).
+        profile("artwork_picks", tvOnly = true),
         CatalogStore(MY_PHOTOS, BackupGroup.PROFILE, StoreKind.PHOTOS, tvOnly = true),
         // Per-profile secrets.
-        CatalogStore("tracking_accounts", BackupGroup.PROFILE_SECRET, StoreKind.PROFILE_DATASTORE),
+        CatalogStore(TRACKING_STORE, BackupGroup.PROFILE_SECRET, StoreKind.PROFILE_DATASTORE),
         CatalogStore("rating_posters", BackupGroup.PROFILE_SECRET, StoreKind.PROFILE_DATASTORE),
+        // Spec 163 B1b (D9): built-in Usenet logins, sealed with this TV's key on disk; opened into the PIN box on
+        // export and sealed again with the restoring TV's key at staging (DeviceSealedStore).
+        CatalogStore("usenet_accounts", BackupGroup.PROFILE_SECRET, StoreKind.PROFILE_DATASTORE),
         // This TV.
         device("device_player_settings"),
         device("device_local_player_prefs"),
@@ -119,6 +136,10 @@ object BackupCatalog {
         device("app_locale", StoreKind.SHARED_PREFS),
         device("livetv/hidden.json", StoreKind.TEXT_FILE),
         device("livetv/epg-overrides.json", StoreKind.TEXT_FILE),
+        // Spec 225 D5: a channel's picture shape.
+        device("livetv/aspect.json", StoreKind.TEXT_FILE),
+        // Spec 176 G1: provider ids learned from tuned addon streams, carried so a restore keeps the guides they matched.
+        device("livetv/learned-provider-ids.json", StoreKind.TEXT_FILE),
         // TV-wide secrets.
         CatalogStore("tmdb_api_key", BackupGroup.TV_SECRET, StoreKind.DATASTORE),
         CatalogStore("livetv/sources.json", BackupGroup.TV_SECRET, StoreKind.TEXT_FILE),
@@ -129,8 +150,9 @@ object BackupCatalog {
     fun store(id: String): CatalogStore? = byId[id]
 
     /**
-     * Keys never exported, and kept from the target when its store is replaced (R4): sync
-     * bookkeeping, device-learned values, update-check state. Key names are unique across stores.
+     * Keys never exported (but see [isExported] for [SUBTITLE_FONT_ID]), and kept from the target when its store is
+     * replaced (R4; except [droppedOnRestore]): sync bookkeeping, device-learned values, update-check state. Key names
+     * are unique across stores.
      * `migration_*` flags are not here: they travel with their values (R2).
      */
     val excludedKeys: Set<String> = setOf(
@@ -143,7 +165,11 @@ object BackupCatalog {
         "last_successful_push_ms",
         "watch_progress_delta_cursor",
         "watch_progress_delta_initialized",
+        "watch_progress_unsent",
+        "watch_progress_pending_deletes",
         "last_successful_watched_push_ms",
+        "watched_items_unsent",
+        "watched_items_pending_deletes",
         "watched_items_delta_cursor",
         "watched_items_delta_initialized",
         // Device-learned (player_settings, device_player_settings).
@@ -154,8 +180,8 @@ object BackupCatalog {
         "assessment_revert_snapshot",
         "last_playback_diagnostics_json",
         // Spec 132 (733a0020 Q2): the subtitle font choice names a font file on this TV; restored
-        // elsewhere it would only show the missing line.
-        "subtitle_font_id",
+        // elsewhere it would only show the missing line. A font every TV has is the exception (fontTravels).
+        SUBTITLE_FONT_ID,
         "subtitle_font_name",
         // Update-check state (update_settings keeps only auto_check and test_releases).
         "last_ok_check_ms",
@@ -166,6 +192,41 @@ object BackupCatalog {
         "seen_version_name",
         "tip_links",
         "tip_attempt_ms",
+        // Spec 166 (tracking_accounts): WeTrakr rotates its refresh token on every refresh, so a restored copy is either
+        // spent (an older backup) or a twin whose next refresh revokes the other TV's sign-in. Sign in again instead.
+        "wetrakr",
+        // The ratings Nuvio sent to the profile's Simkl and WeTrakr accounts (scout, readable without the PIN): they
+        // belong to the TV's sign-ins, not to the backup's (Spec 201 L14-02). A restored Simkl sign-in drops its own.
+        SIMKL_SENT,
+        "wetrakr_sent",
+    )
+
+    /** The subtitle font choice's keys; the name is only the missing line's text for a phone-sent font. */
+    val subtitleFontKeys: Set<String> = setOf(SUBTITLE_FONT_ID, "subtitle_font_name")
+
+    /**
+     * True for a subtitle font choice that means the same on every TV: Default (a blank id) or a built-in font
+     * (Spec 172). Only those are exported and restored (Spec 201 L14-04); a phone-sent font stays on its TV.
+     */
+    fun fontTravels(id: Any?): Boolean = id is String && (id.isBlank() || BuiltInSubtitleFont.byId(id) != null)
+
+    /** Whether a backup may hold [key] with [value] (the raw value). */
+    fun isExported(key: String, value: Any?): Boolean =
+        key !in excludedKeys || (key == SUBTITLE_FONT_ID && fontTravels(value))
+
+    /**
+     * Excluded keys a restore drops instead of keeping the target's: which rows and removals the server has not got yet
+     * describes the rows being replaced. Without them every restored row counts as unsent and uploads at the next
+     * sign-in, and no old removal hides one.
+     */
+    val droppedOnRestore: Set<String> = setOf(
+        "library_pending_deletes",
+        "last_successful_push_ms",
+        "watch_progress_unsent",
+        "watch_progress_pending_deletes",
+        "last_successful_watched_push_ms",
+        "watched_items_unsent",
+        "watched_items_pending_deletes",
     )
 
     /** Stores and files a backup never holds, by the name or `files/` path the guard finds, with why. */
@@ -188,21 +249,28 @@ object BackupCatalog {
         "addon_manifest_cache" to "cache",
         "member_catalogs" to "cache",
         "failed_releases" to "cache",
+        "watch_next_rows.json" to "which rows this TV's launcher holds (Spec 228): on another TV it would hide titles",
         "cw_enrichment" to "derived cache, deleted for restored profiles (R4)",
+        "calendar" to "cache (Spec 175 Simkl TV calendar, fetched again; deleted with its profile)",
         "catalog_rows_v1.json" to "cache (cacheDir)",
         "afr_fps_cache_v1.txt" to "cache",
         "content_filter_title_tags.json" to "cache (Spec 117 title tags, rebuilt from TMDB)",
         "cacert.pem" to "player TLS bundle, written by the app",
         "user-subtitle-fonts" to "the TV's own subtitle fonts (Spec 132 D3/733a0020: files stay on this TV)",
         "fonts" to "mpv's copy of the chosen subtitle font (Spec 132), rewritten at each mpv start",
+        "builtin-subtitle-fonts" to "copies of the app's own subtitle fonts (Spec 172 S1), rewritten from the APK",
+        "phone-subtitles" to "subtitle files sent from a phone (Spec 222 D10): files stay on this TV, can be sent again, and a phone restore is limited to 20 MB",
         "torrserver" to "TorrServer runtime folder",
         "cs_extensions" to "legacy folder, deleted by LegacyFeatureDataCleanup",
         "report/playback-errors.json" to "diagnostics",
         "addon_tls/addon_cert_pins" to "device trust (certificate pins)",
         "network_privacy/access_headers.bin" to "Keystore-bound, not portable (D2)",
+        "builtin_sources_key" to "Spec 163 marker that this TV's built-in Usenet Keystore key exists: Keystore-bound, not portable",
         "simkl_app_id" to "this TV's Simkl app id (Spec 106 D9: a new device sets it up again; any change signs every profile out)",
-        "simkl_sync" to "Simkl snapshots (cache, pulled again) and pending marks (tied to this TV's Simkl grant, cleared on any change)",
-        "mdblist_sync" to "MDBList snapshots (Spec 105 S2a: cache, pulled again; cleared on any key change) and the TVDB map cache " +
+        "wetrakr_app_id" to "this TV's WeTrakr app key (Spec 166 D2: a new device sets it up again; any change signs every profile out)",
+        "simkl_sync" to "Simkl snapshots (cache, pulled again) and pending marks (tied to this TV's Simkl grant, cleared on any change, a restored one included)",
+        "wetrakr_sync" to "WeTrakr snapshots (Spec 166 W1c: cache, pulled again) and pending marks (W1e); both tied to the profile's WeTrakr grant, cleared on any change",
+        "mdblist_sync" to "MDBList snapshots (Spec 105 S2a: cache, pulled again; cleared on any key change, a restored one included) and the TVDB map cache " +
             "tvdb_maps.json (S6: app-wide, fetched again; kept across key changes) and the scores cache ratings.json (S4: app-wide, 12 h)",
         "livetv/channels.json" to "cache",
         "livetv/epg-*.json" to "cache",
@@ -230,11 +298,15 @@ object BackupCatalog {
      * (private) pattern narrowed to the known kinds.
      */
     private val photoNamePattern: Regex = Regex(
-        "(?:" + MyPhotoKind.entries.joinToString("|") { Regex.escape(it.prefix) } + ")" +
+        "(" + MyPhotoKind.entries.joinToString("|") { Regex.escape(it.prefix) } + ")" +
             """-(\d{1,19})-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg"""
     )
 
-    /** True for a name the gallery lists: the pattern, and millis that fit a Long (`MyPhotosStore.parse`). */
-    fun isPhotoName(name: String): Boolean =
-        photoNamePattern.matchEntire(name)?.groupValues?.get(1)?.toLongOrNull() != null
+    /** The kind of a name the gallery lists: the pattern, and millis that fit a Long (`MyPhotosStore.parse`); null for any other. */
+    fun photoKind(name: String): MyPhotoKind? {
+        val (prefix, millis) = photoNamePattern.matchEntire(name)?.destructured ?: return null
+        return if (millis.toLongOrNull() == null) null else MyPhotoKind.entries.first { it.prefix == prefix }
+    }
+
+    fun isPhotoName(name: String): Boolean = photoKind(name) != null
 }

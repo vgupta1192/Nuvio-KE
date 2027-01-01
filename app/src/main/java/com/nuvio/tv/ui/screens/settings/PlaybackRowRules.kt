@@ -28,7 +28,10 @@ internal enum class PlaybackRow {
     MAT,
     DV5_TO_DV81,
     INJECT_HDR10,
+    /** Outline colour and Outline width (Spec 172 S4): both draw only under Text edge Outline. */
     OUTLINE_COLOR,
+    /** Background corners (Spec 213): only ExoPlayer rounds the box, so Auto keeps the row live. */
+    SUBTITLE_BOX_CORNERS,
     /** Target buffer size and Allow larger target buffer. */
     TARGET_BUFFER,
     /** Wait after display switch (Spec 62 H1, D10): only Frame rate matching switches the display mode. */
@@ -94,6 +97,11 @@ internal fun playbackRowDimReason(row: PlaybackRow, settings: PlayerSettings): I
         PlaybackRow.OUTLINE_COLOR ->
             R.string.playback_needs_outline_edge
                 .takeUnless { settings.subtitleStyle.edgeStyle == SubtitleEdgeStyle.OUTLINE }
+        PlaybackRow.SUBTITLE_BOX_CORNERS -> when {
+            !settings.internalPlayerEngine.usesExoPlayer -> R.string.playback_corners_not_with_libmpv
+            subtitleOpacityPercent(settings.subtitleStyle.backgroundColor) == 0 -> R.string.playback_needs_sub_background
+            else -> null
+        }
         PlaybackRow.TARGET_BUFFER ->
             R.string.playback_not_with_managed_budget.takeIf { settings.bufferBudgetManaged }
         PlaybackRow.AFR_SETTLE_HOLD ->

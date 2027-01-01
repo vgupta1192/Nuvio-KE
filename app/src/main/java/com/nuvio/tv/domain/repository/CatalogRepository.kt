@@ -3,12 +3,14 @@ package com.nuvio.tv.domain.repository
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.domain.model.CatalogRow
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Semaphore
 
 interface CatalogRepository {
     /**
      * One addon catalog page, filtered for the active profile's rating cap and, with [packGate], its
      * content filters (Spec 117 P5). Home passes `packGate = false`: it applies the packs when it
-     * draws (P5b).
+     * draws (P5b). With [networkLimit], each network call takes one of its permits; stored rows are
+     * emitted without one.
      */
     fun getCatalog(
         addonBaseUrl: String,
@@ -21,7 +23,8 @@ interface CatalogRepository {
         skipStep: Int = 100,
         extraArgs: Map<String, String> = emptyMap(),
         supportsSkip: Boolean = false,
-        packGate: Boolean = true
+        packGate: Boolean = true,
+        networkLimit: Semaphore? = null
     ): Flow<NetworkResult<CatalogRow>>
 
     /**

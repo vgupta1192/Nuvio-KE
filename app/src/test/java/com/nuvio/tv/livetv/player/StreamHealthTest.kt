@@ -3,6 +3,7 @@ package com.nuvio.tv.livetv.player
 import com.nuvio.tv.livetv.model.LiveStream
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -88,23 +89,35 @@ class StreamHealthTest {
     }
 
     @Test
+    fun `a re-tune tries the stream that played last first, even while it cools (Spec 220 L13-03)`() {
+        val (a, b, c) = listOf("a", "b", "c").map { LiveStream("http://$it/1.m3u8") }
+        val watched = StreamHealth.failed(StreamHealth.played(t0 - 10 * min), FailureKind.NETWORK, t0)
+        val records = mapOf(StreamHealth.key(b) to StreamHealth.played(t0 - 20 * min), StreamHealth.key(c) to watched)
+        assertEquals(listOf(b, a, c), StreamHealth.order(listOf(a, b, c), records, t0 + 1))
+        assertEquals(listOf(c, b, a), StreamHealth.lastPlayedFirst(listOf(b, a, c), records))
+        assertEquals(listOf(a, b), StreamHealth.lastPlayedFirst(listOf(a, b), emptyMap()))
+    }
+
+    @Test
     fun `store persists, skips repeat healthy writes, and evicts the oldest`() = runTest {
         val dir = tmp.newFolder("livetv")
-        val store = StreamHealthStore(dir, UnconfinedTestDispatcher(testScheduler), maxRecords = 2)
+        val store = StreamHealthStore(dir, UnconfinedTestDispatcher(testScheduler), backgroundScope, maxRecords = 2)
         val a = LiveStream("http://a/1.m3u8")
         val b = LiveStream("http://b/1.m3u8")
         val c = LiveStream("http://c/1.m3u8")
         store.recordFailed(a, FailureKind.NETWORK, t0)
         store.recordPlayed(b, t0 + min)
+        written()
         store.recordPlayed(b, t0 + 2 * min) // memory only: healthy and written within the hour
-        val reread = StreamHealthStore(dir, UnconfinedTestDispatcher(testScheduler), maxRecords = 2)
+        val reread = StreamHealthStore(dir, UnconfinedTestDispatcher(testScheduler), backgroundScope, maxRecords = 2)
         reread.load()
         assertEquals(t0 + min, reread.records.value["http://b/1.m3u8"]?.lastPlayedMs)
         assertEquals(1, reread.records.value["http://a/1.m3u8"]?.failures)
 
         store.recordFailed(c, FailureKind.DEAD, t0 + 3 * min)
+        written()
         assertEquals(setOf("http://b/1.m3u8", "http://c/1.m3u8"), store.records.value.keys)
-        val evicted = StreamHealthStore(dir, UnconfinedTestDispatcher(testScheduler), maxRecords = 2)
+        val evicted = StreamHealthStore(dir, UnconfinedTestDispatcher(testScheduler), backgroundScope, maxRecords = 2)
         evicted.load()
         assertEquals(setOf("http://b/1.m3u8", "http://c/1.m3u8"), evicted.records.value.keys)
     }
@@ -112,20 +125,47 @@ class StreamHealthTest {
     @Test
     fun `skipped writes leave the file at most an hour stale, and a play after a failure is written`() = runTest {
         val dir = tmp.newFolder("livetv")
-        val store = StreamHealthStore(dir, UnconfinedTestDispatcher(testScheduler))
+        val store = StreamHealthStore(dir, UnconfinedTestDispatcher(testScheduler), backgroundScope)
         val a = LiveStream("http://a/1.m3u8")
         store.recordPlayed(a, t0)
+        written()
         // Zapping back every 20 minutes: the file catches up once the written play is an hour old.
-        for (step in 1..4) store.recordPlayed(a, t0 + step * 20 * min)
+        for (step in 1..4) {
+            store.recordPlayed(a, t0 + step * 20 * min)
+            written()
+        }
         assertEquals(t0 + 60 * min, reread(dir)["http://a/1.m3u8"]?.lastPlayedMs)
 
         store.recordFailed(a, FailureKind.NETWORK, t0 + 61 * min)
         store.recordPlayed(a, t0 + 62 * min)
+        written()
         assertEquals(StreamHealthRecord(lastPlayedMs = t0 + 62 * min), reread(dir)["http://a/1.m3u8"])
     }
 
+    @Test
+    fun `a run of zaps is one write, seconds after the first (Spec 220 L13-08)`() = runTest {
+        val dir = tmp.newFolder("livetv")
+        val file = java.io.File(dir, "health.json")
+        val store = StreamHealthStore(dir, UnconfinedTestDispatcher(testScheduler), backgroundScope)
+        store.load()
+        for (n in 1..5) store.recordPlayed(LiveStream("http://a/$n.m3u8"), t0 + n)
+        advanceTimeBy(StreamHealthStore.WRITE_DELAY_MS - 1)
+        assertFalse(file.exists())
+        assertEquals(5, store.records.value.size)
+        advanceTimeBy(2)
+        assertEquals(5, reread(dir).size)
+
+        // The next change schedules its own write.
+        store.recordFailed(LiveStream("http://a/6.m3u8"), FailureKind.NETWORK, t0 + min)
+        written()
+        assertEquals(6, reread(dir).size)
+    }
+
+    /** Lets the delayed write happen. */
+    private fun kotlinx.coroutines.test.TestScope.written() = advanceTimeBy(StreamHealthStore.WRITE_DELAY_MS + 1)
+
     private suspend fun kotlinx.coroutines.test.TestScope.reread(dir: java.io.File): Map<String, StreamHealthRecord> {
-        val fresh = StreamHealthStore(dir, UnconfinedTestDispatcher(testScheduler))
+        val fresh = StreamHealthStore(dir, UnconfinedTestDispatcher(testScheduler), backgroundScope)
         fresh.load()
         return fresh.records.value
     }

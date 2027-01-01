@@ -1,5 +1,6 @@
 package com.nuvio.tv.ui.screens.settings
 
+import com.nuvio.tv.core.util.APP_LOCALE_TAGS
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -40,19 +41,38 @@ class AppLocaleListTest {
     @Test
     fun `every picker language but English has translated strings`() {
         val missing = APP_LOCALE_TAGS.filter { it != "en" }.filterNot { tag ->
-            val parts = tag.split("-")
-            val language = currentToLegacy[parts[0]] ?: parts[0]
-            val folders = if (parts.size == 1) {
-                listOf("values-$language")
-            } else {
-                listOf("values-$language-r${parts[1]}", "values-b+$language+${parts[1]}")
-            }
-            // Any XML file: values-hu holds its strings as string.xml (resource files merge by folder).
-            folders.any { folder ->
-                File(resDir, folder).listFiles { file -> file.extension == "xml" }?.isNotEmpty() == true
-            }
+            folderNames(tag).any { File(resDir, it) in stringFolders() }
         }
 
         assertEquals(emptyList<String>(), missing)
     }
+
+    /**
+     * Spec 192 D6: a translated language the picker does not list can never be chosen on the Shield. Any folder
+     * holding strings outside the picker's folder names fails here, qualified ones (values-fa-ldrtl) included.
+     */
+    @Test
+    fun `every translated folder is offered by the picker`() {
+        val offered = APP_LOCALE_TAGS.flatMap(::folderNames).toSet()
+        val translated = stringFolders().map { it.name }.filter { it != "values" }
+
+        assertTrue("no translated folders under ${resDir.absolutePath}", translated.isNotEmpty())
+        assertEquals(emptyList<String>(), translated.filterNot { it in offered }.sorted())
+    }
+
+    /** The folder names Android may use for a picker tag: legacy language codes, region as -rXX or b+ form. */
+    private fun folderNames(tag: String): List<String> {
+        val parts = tag.split("-")
+        val language = currentToLegacy[parts[0]] ?: parts[0]
+        return if (parts.size == 1) {
+            listOf("values-$language")
+        } else {
+            listOf("values-$language-r${parts[1]}", "values-b+$language+${parts[1]}")
+        }
+    }
+
+    /** `values*` folders holding a strings file (strings.xml; any `string*.xml`, since resources merge by folder). */
+    private fun stringFolders(): List<File> = resDir.listFiles { file -> file.isDirectory && file.name.startsWith("values") }
+        .orEmpty()
+        .filter { dir -> dir.listFiles { file -> file.name.startsWith("string") && file.extension == "xml" }?.isNotEmpty() == true }
 }

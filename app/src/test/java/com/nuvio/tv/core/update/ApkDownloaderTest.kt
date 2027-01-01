@@ -26,6 +26,9 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
+/** The installed app's signer digest in these tests. */
+internal val SIGNERS = setOf("12".repeat(32))
+
 /**
  * Spec 52 P8: the APK download over MockWebServer into a temp folder, with the archive reader
  * faked: what reaches the installer, and that every other end leaves no file behind.
@@ -37,11 +40,11 @@ class ApkDownloaderTest {
 
     private val server = MockWebServer().apply { start() }
     private val bytes = ByteArray(200_000) { (it * 31).toByte() }
-    private var archive: ApkIdentity? = ApkIdentity("com.nuvio.tv.ke", 1392)
+    private var archive: ApkIdentity? = ApkIdentity("com.nuvio.tv.ke", 1392, SIGNERS)
 
     private val dir by lazy { File(tmp.root, UPDATES_DIR) }
     private val downloader by lazy {
-        ApkDownloader(OkHttpClient.Builder().retryOnConnectionFailure(false).build(), dir, "com.nuvio.tv.ke") { archive }
+        ApkDownloader(OkHttpClient.Builder().retryOnConnectionFailure(false).build(), dir, "com.nuvio.tv.ke", { SIGNERS }) { archive }
     }
 
     @After
@@ -125,7 +128,7 @@ class ApkDownloaderTest {
     fun `the download client does not follow a redirect that changes the scheme`() = runBlocking<Unit> {
         server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "https://localhost:1/x.apk"))
         val redirectsOnSameScheme = ApkDownloader(
-            apkDownloadClient(OkHttpClient.Builder().retryOnConnectionFailure(false).build()), dir, "com.nuvio.tv.ke"
+            apkDownloadClient(OkHttpClient.Builder().retryOnConnectionFailure(false).build()), dir, "com.nuvio.tv.ke", { SIGNERS }
         ) { archive }
         assertEquals(DownloadResult.Failed, redirectsOnSameScheme.download(release()) {})
         assertEquals(1, server.requestCount)
@@ -134,12 +137,53 @@ class ApkDownloaderTest {
 
     @Test
     fun `an archive of another app, another version or none at all is rejected and deleted`() = runBlocking<Unit> {
-        for (identity in listOf(ApkIdentity("com.other.app", 1392), ApkIdentity("com.nuvio.tv.ke", 1391), null)) {
+        for (identity in listOf(ApkIdentity("com.other.app", 1392, SIGNERS), ApkIdentity("com.nuvio.tv.ke", 1391, SIGNERS), null)) {
             archive = identity
             serve()
             assertEquals(DownloadResult.Rejected, downloader.download(release()) {})
             assertNoFiles()
         }
+    }
+
+    @Test
+    fun `an archive signed by anyone else is rejected and deleted`() = runBlocking<Unit> {
+        archive = ApkIdentity("com.nuvio.tv.ke", 1392, setOf("ab".repeat(32)))
+        serve()
+        assertEquals(DownloadResult.Rejected, downloader.download(release()) {})
+        assertNoFiles()
+    }
+
+    @Test
+    fun `unreadable installed signers reject any archive, a readable one included`() = runBlocking<Unit> {
+        val noOwnSigners = ApkDownloader(
+            OkHttpClient.Builder().retryOnConnectionFailure(false).build(), dir, "com.nuvio.tv.ke", { emptySet() }
+        ) { archive }
+        for (signers in listOf(SIGNERS, emptySet())) {
+            archive = ApkIdentity("com.nuvio.tv.ke", 1392, signers)
+            serve()
+            assertEquals(DownloadResult.Rejected, noOwnSigners.download(release()) {})
+            assertNoFiles()
+        }
+    }
+
+    @Test
+    fun `signers match only as the same non-empty set`() {
+        val other = "ab".repeat(32)
+        assertTrue(signersMatch(SIGNERS, SIGNERS))
+        assertTrue(signersMatch(SIGNERS + other, setOf(other) + SIGNERS))
+        assertFalse(signersMatch(SIGNERS, setOf(other)))
+        assertFalse(signersMatch(SIGNERS, SIGNERS + other))
+        assertFalse(signersMatch(SIGNERS + other, SIGNERS))
+        assertFalse(signersMatch(emptySet(), emptySet()))
+        assertFalse(signersMatch(SIGNERS, emptySet()))
+    }
+
+    @Test
+    fun `a certificate digest is the lowercase hex SHA-256 apksigner prints`() {
+        assertEquals(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            certDigest("abc".toByteArray())
+        )
     }
 
     @Test

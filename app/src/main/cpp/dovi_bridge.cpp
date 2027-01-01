@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "nal_pipeline.h"
+#include "dovi_rpu_guard.h"
 
 #define LOG_TAG "DoviBridgeNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -32,17 +33,39 @@ static inline bool dovi_has_error(const DoviRpuOpaque* rpu) {
     return error != nullptr && error[0] != '\0';
 }
 
+// A8 Y1-1 (ysosrs 91ed74d65): RPUs the guard refuses never reach libdovi, whose bundled build
+// aborts the process on a panic (dovi_rpu_guard.h). Logged only when both parse forms are refused
+// (one form failing is normal); throttled to the first and every 100th.
+static std::atomic<uint64_t> g_rpuGuardRefusals{0};
+
+static void log_rpu_refused(int escapedVerdict, int rawVerdict) {
+    const uint64_t n = g_rpuGuardRefusals.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1 || n % 100 == 0) {
+        LOGW("DV7_NATIVE: RPU refused before libdovi (reason=%d/%d, refused=%llu)",
+             escapedVerdict, rawVerdict, static_cast<unsigned long long>(n));
+    }
+}
+
 // Tries the unspec62 NAL parser (RPU with its 7C 01 NAL header) first, then the raw RPU
-// parser. Stateless on purpose: every call tries both, so concurrent loaders cannot race
-// and a header-less RPU cannot switch the header-bearing path off for later ones.
+// parser, each only on an RPU the guard passes for that form. Stateless on purpose: every call
+// tries both, so concurrent loaders cannot race and a header-less RPU cannot switch the
+// header-bearing path off for later ones.
 static inline DoviRpuOpaque* dovi_parse_any_rpu(const uint8_t* data, size_t len) {
     if (data == nullptr || len == 0U) return nullptr;
-    DoviRpuOpaque* parsed = dovi_parse_unspec62_nalu(data, len);
-    if (parsed != nullptr && !dovi_has_error(parsed)) return parsed;
-    if (parsed != nullptr) dovi_rpu_free(parsed);
-    parsed = dovi_parse_rpu(data, len);
-    if (parsed != nullptr && !dovi_has_error(parsed)) return parsed;
-    if (parsed != nullptr) dovi_rpu_free(parsed);
+    const int escapedVerdict = dovi_guard::check(data, len, true, nullptr);
+    if (escapedVerdict == dovi_guard::kOk) {
+        DoviRpuOpaque* parsed = dovi_parse_unspec62_nalu(data, len);
+        if (parsed != nullptr && !dovi_has_error(parsed)) return parsed;
+        if (parsed != nullptr) dovi_rpu_free(parsed);
+    }
+    const int rawVerdict = dovi_guard::check(data, len, false, nullptr);
+    if (rawVerdict == dovi_guard::kOk) {
+        DoviRpuOpaque* parsed = dovi_parse_rpu(data, len);
+        if (parsed != nullptr && !dovi_has_error(parsed)) return parsed;
+        if (parsed != nullptr) dovi_rpu_free(parsed);
+    } else if (escapedVerdict != dovi_guard::kOk) {
+        log_rpu_refused(escapedVerdict, rawVerdict);
+    }
     return nullptr;
 }
 

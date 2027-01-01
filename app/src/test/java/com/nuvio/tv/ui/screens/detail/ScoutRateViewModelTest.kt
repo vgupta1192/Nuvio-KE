@@ -3,7 +3,10 @@ package com.nuvio.tv.ui.screens.detail
 import com.nuvio.tv.MainDispatcherRule
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.scout.ScoutPicksRepository
+import com.nuvio.tv.core.scout.ScoutRateMessage
+import com.nuvio.tv.core.tracking.TrackingProviderId
 import com.nuvio.tv.core.scout.ScoutRating
+import com.nuvio.tv.core.scout.ScoutRatingSender
 import com.nuvio.tv.core.tmdb.TmdbApiKeyProvider
 import com.nuvio.tv.core.tmdb.TmdbKeyState
 import com.nuvio.tv.core.tmdb.TmdbService
@@ -11,6 +14,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -46,9 +50,15 @@ class ScoutRateViewModelTest {
     private var lookupFails = false
     private val tmdb = mockk<TmdbService> {
         coEvery { ensureTmdbId("tt1", "movie") } answers { if (lookupFails) throw IllegalStateException("offline") else "45745" }
+        every { cachedTmdbId("tt1") } returns 45745
     }
 
-    private fun viewModel() = ScoutRateViewModel(repository, profiles, tmdb, keys).apply { bind("tt1", "tt1", false, "Sintel") }
+    private var simklSays: ScoutRateMessage? = null
+    private val sender = mockk<ScoutRatingSender> {
+        every { send(any(), any(), any(), any(), any(), any()) } answers { CompletableDeferred(simklSays) }
+    }
+
+    private fun viewModel() = ScoutRateViewModel(repository, profiles, tmdb, keys, sender).apply { bind("tt1", "tt1", false, "Sintel") }
 
     @Test
     fun `a choice saves for the active profile and the current choice again clears it`() {
@@ -98,7 +108,7 @@ class ScoutRateViewModelTest {
 
     @Test
     fun `nothing is saved before a title is bound`() {
-        val vm = ScoutRateViewModel(repository, profiles, tmdb, keys)
+        val vm = ScoutRateViewModel(repository, profiles, tmdb, keys, sender)
 
         vm.choose(ScoutRating.LOVE)
 
@@ -110,8 +120,8 @@ class ScoutRateViewModelTest {
         coEvery { tmdb.ensureTmdbId(any(), any()) } answers { firstArg<String>().removePrefix("tmdb:").removePrefix("tt") }
         every { repository.rating(any(), any(), any(), any()) } returns MutableStateFlow(null)
 
-        ScoutRateViewModel(repository, profiles, tmdb, keys).apply { bind("tmdb:5", "tt1", false, "Sintel") }.choose(ScoutRating.LIKE)
-        ScoutRateViewModel(repository, profiles, tmdb, keys).apply { bind("kitsu:9", " tt9 ", true, "Agent 327") }.choose(ScoutRating.LIKE)
+        ScoutRateViewModel(repository, profiles, tmdb, keys, sender).apply { bind("tmdb:5", "tt1", false, "Sintel") }.choose(ScoutRating.LIKE)
+        ScoutRateViewModel(repository, profiles, tmdb, keys, sender).apply { bind("kitsu:9", " tt9 ", true, "Agent 327") }.choose(ScoutRating.LIKE)
 
         coVerify { tmdb.ensureTmdbId("tmdb:5", "movie") }
         coVerify { repository.setRating(1, "tmdb:5", false, "Sintel", ScoutRating.LIKE, "tt1", 5, any()) }
@@ -130,5 +140,46 @@ class ScoutRateViewModelTest {
 
         vm.choose(ScoutRating.LIKE)
         assertEquals(null, vm.rating.value)
+    }
+
+    @Test
+    fun `a saved choice goes to Simkl and its message shows until shown`() {
+        simklSays = ScoutRateMessage.Rated(7, TrackingProviderId.SIMKL)
+        val vm = viewModel()
+
+        vm.choose(ScoutRating.LIKE)
+
+        io.mockk.verify { sender.send(1, "tt1", "tt1", 45745, false, ScoutRating.LIKE) }
+        assertEquals(ScoutRateMessage.Rated(7, TrackingProviderId.SIMKL), vm.message.value)
+        // An older message's timer leaves a newer one up.
+        vm.messageShown(ScoutRateMessage.Removed(TrackingProviderId.SIMKL))
+        assertEquals(ScoutRateMessage.Rated(7, TrackingProviderId.SIMKL), vm.message.value)
+        vm.messageShown(ScoutRateMessage.Rated(7, TrackingProviderId.SIMKL))
+        assertEquals(null, vm.message.value)
+    }
+
+    @Test
+    fun `a clear goes to Simkl with the ids known without a lookup, and a send that throws says nothing`() {
+        val vm = viewModel()
+        vm.choose(ScoutRating.LOVE)
+        every { sender.send(any(), any(), any(), any(), any(), null) } returns
+            CompletableDeferred<ScoutRateMessage?>().apply { completeExceptionally(IllegalStateException("boom")) }
+
+        vm.choose(ScoutRating.LOVE)
+
+        io.mockk.verify { sender.send(1, "tt1", "tt1", 45745, false, null) }
+        // The sender names its own failures (ScoutRatingSenderTest); one escaping it leaves no message.
+        assertEquals(null, vm.message.value)
+    }
+
+    @Test
+    fun `a choice that saved nothing never goes to Simkl`() {
+        lookupFails = true
+        val vm = viewModel()
+
+        vm.choose(ScoutRating.LIKE)
+
+        io.mockk.verify(exactly = 0) { sender.send(any(), any(), any(), any(), any(), any()) }
+        assertEquals(null, vm.message.value)
     }
 }

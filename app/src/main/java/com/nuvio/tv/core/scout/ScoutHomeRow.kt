@@ -53,7 +53,8 @@ class ScoutHomeRow @Inject constructor(
     private val ratingCap: ActiveRatingCap,
     private val contentFilter: CatalogContentFilter,
     private val filterSettings: ActiveContentFilter,
-    private val tagLookup: TitleTagLookup
+    private val tagLookup: TitleTagLookup,
+    private val trackerSource: ScoutTrackerSource
 ) {
     // A build outlives Home: a cancelled one would still use up the day's attempt (ScoutPicksRepository).
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -77,9 +78,10 @@ class ScoutHomeRow @Inject constructor(
                 // would cost a second build).
                 val language = tmdbSettings.storedSettings.first().language
                 if (ratingCap.current() != null) return@launch
-                // A switch while reading: this history (or that cap) may be the other profile's.
+                val tracker = trackerSource.signals(profileId)
+                // A switch while reading: this history, its tracker signals (or that cap) may be the other profile's.
                 if (profileManager.activeProfileId.value != profileId) return@launch
-                repository.refreshIfDue(profileId, watched, progress, language)
+                repository.refreshIfDue(profileId, watched, progress, language, tracker = tracker)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {

@@ -22,10 +22,19 @@ import com.nuvio.tv.ui.screens.tip.TipQrCard
 import com.nuvio.tv.ui.screens.tip.TipQrCardTop
 import com.nuvio.tv.ui.theme.NuvioTheme
 
-/** Spec 124: the Nuvio KE subreddit, the About row's QR (D2). */
-internal const val COMMUNITY_URL = "https://www.reddit.com/r/nuvioke/"
+/** Spec 157: Nuvio KE's GitHub Discussions, the About row's QR (was r/nuvioke, Spec 124 D2; banned 2026-11). */
+internal const val COMMUNITY_URL = "https://github.com/Arshad-Kamal/Nuvio-KE/discussions"
 
-/** `.l8r` (sandbox spec-124-community-row v1, stage a1-about): r/nuvioke, its line and a chevron; no icon (D6). */
+/** [text] with a line break before its last `/`; unchanged when it has no `/` after its first character. */
+internal fun breakBeforeLastSegment(text: String): String {
+    val at = text.lastIndexOf('/')
+    return if (at <= 0) text else text.substring(0, at) + "\n" + text.substring(at)
+}
+
+/**
+ * `.l8r` (sandbox spec-157-community-discussions v1, stage a1-about): Nuvio KE Discussions, its line
+ * and a chevron; no icon (Spec 124 D6).
+ */
 @Composable
 internal fun AboutCommunityRow(onOpen: () -> Unit, modifier: Modifier = Modifier) {
     MarqueeFormRow(
@@ -40,9 +49,10 @@ internal fun AboutCommunityRow(onOpen: () -> Unit, modifier: Modifier = Modifier
 }
 
 /**
- * Stage b1-reddit: the tip card's layout (Spec 81) with the subreddit's pitch on the left and the
+ * Stage b1-discussions: the tip card's layout (Spec 81) with the forum's pitch on the left and the
  * QR of [link] on the right, its link written out and Done, focused on open. Done and Back call
- * [onDismiss].
+ * [onDismiss]. The link is wider than the card, so it breaks before its last path segment onto a
+ * second line (Spec 157 D2: github.com/Arshad-Kamal/Nuvio-KE + /discussions).
  */
 @Composable
 internal fun CommunityDialog(link: String, onDismiss: () -> Unit) {
@@ -61,6 +71,7 @@ internal fun CommunityDialog(link: String, onDismiss: () -> Unit) {
                     eyebrow = stringResource(R.string.community_scan_eyebrow),
                     line = stringResource(R.string.community_scan_line),
                     link = link,
+                    linkText = breakBeforeLastSegment(link.removePrefix("https://")),
                     qrDescription = stringResource(R.string.cd_community_qr),
                     qrMargin = tokens.communityQrMargin
                 )

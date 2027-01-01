@@ -480,4 +480,20 @@ class PlayerErrorRecoveryPolicyTest {
         assertTrue(classify(PlaybackException("x", IOException("short chunk"), io)).containerCorruption)
         assertFalse(classify(PlaybackException("x", SocketException("reset"), io)).containerCorruption)
     }
+
+    @Test
+    fun `a link failure is a lost connection or a status that may clear`() {
+        val network = PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+        val badStatus = PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+        assertTrue(isLinkFailure(PlaybackException("x", IOException("wrap", SocketException("reset")), network)))
+        assertTrue(isLinkFailure(PlaybackException("x", SocketTimeoutException(), network)))
+        for (code in intArrayOf(429, 500, 503)) assertTrue("$code", isLinkFailure(PlaybackException("x", http(code), badStatus)))
+        // A chunk source's plain 2000 around the status reads the same.
+        assertTrue(isLinkFailure(PlaybackException("x", IOException("chunk", http(502)), PlaybackException.ERROR_CODE_IO_UNSPECIFIED)))
+
+        // Each of these has a remedy of its own on the ladder.
+        for (code in intArrayOf(403, 404, 410, 416)) assertFalse("$code", isLinkFailure(PlaybackException("x", http(code), badStatus)))
+        assertFalse(isLinkFailure(PlaybackException("x", IOException("short"), PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED)))
+        assertFalse(isLinkFailure(renderer(MimeTypes.VIDEO_H265, PlaybackException.ERROR_CODE_DECODER_INIT_FAILED)))
+    }
 }

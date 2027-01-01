@@ -43,6 +43,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.sync.Semaphore
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SearchViewModelConcurrencyTest {
@@ -671,7 +672,8 @@ class SearchViewModelConcurrencyTest {
             skipStep: Int,
             extraArgs: Map<String, String>,
             supportsSkip: Boolean,
-            packGate: Boolean
+            packGate: Boolean,
+            networkLimit: Semaphore?
         ): Flow<NetworkResult<CatalogRow>> = flow {
             val query = extraArgs.getValue("search")
             emit(NetworkResult.Loading)
@@ -705,6 +707,40 @@ class SearchViewModelConcurrencyTest {
         }
 
         override suspend fun clearCaches() = Unit
+    }
+
+    // Spec 217 L12-04: a process kill keeps the saved state, not the view model.
+
+    @Test
+    fun `a restored Search runs its last search again, on-Enter addons included`() = runTest {
+        val (repo, requests, catalogs) = onEnterSetup()
+        val saved = SavedStateHandle()
+        val before = newViewModel(repo, catalogs, savedStateHandle = saved)
+        before.onEvent(SearchEvent.QueryChanged("Deep"))
+        before.onEvent(SearchEvent.SubmitSearch)
+        advanceUntilIdle()
+        val asked = requests.toList()
+        requests.clear()
+
+        val restored = newViewModel(repo, catalogs, savedStateHandle = saved)
+        assertEquals(false, restored.searchFinished.value)
+        assertEquals(true, restored.uiState.value.isSearching)
+        advanceUntilIdle()
+
+        assertEquals("Deep", restored.uiState.value.query)
+        assertEquals(asked.toSet(), requests.toSet())
+        assertEquals(itemIds(before), itemIds(restored))
+        assertEquals(true, restored.searchFinished.value)
+    }
+
+    @Test
+    fun `a search whose addon lookup failed is finished`() = runTest {
+        val (repo, _, catalogs) = onEnterSetup()
+        repo.failLookups = true
+        val viewModel = newViewModel(repo, catalogs)
+        viewModel.onEvent(SearchEvent.QueryChanged("Deep"))
+        advanceUntilIdle()
+        assertEquals(true, viewModel.searchFinished.value)
     }
 
     private fun newViewModel(
@@ -797,7 +833,8 @@ class SearchViewModelConcurrencyTest {
             skipStep: Int,
             extraArgs: Map<String, String>,
             supportsSkip: Boolean,
-            packGate: Boolean
+            packGate: Boolean,
+            networkLimit: Semaphore?
         ): Flow<NetworkResult<CatalogRow>> = flow {
             requests += addonId to extraArgs.getValue("search")
             emit(NetworkResult.Loading)
@@ -849,7 +886,8 @@ class SearchViewModelConcurrencyTest {
             skipStep: Int,
             extraArgs: Map<String, String>,
             supportsSkip: Boolean,
-            packGate: Boolean
+            packGate: Boolean,
+            networkLimit: Semaphore?
         ): Flow<NetworkResult<CatalogRow>> = flow {
             val query = extraArgs.getValue("search")
             queries += query
@@ -905,7 +943,8 @@ class SearchViewModelConcurrencyTest {
             skipStep: Int,
             extraArgs: Map<String, String>,
             supportsSkip: Boolean,
-            packGate: Boolean
+            packGate: Boolean,
+            networkLimit: Semaphore?
         ): Flow<NetworkResult<CatalogRow>> = flow {
             val query = extraArgs.getValue("search")
             if (skip == 0) {

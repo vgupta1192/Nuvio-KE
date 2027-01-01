@@ -60,6 +60,7 @@ import com.nuvio.tv.ui.screens.detail.formatReleaseDate
 import com.nuvio.tv.ui.screens.detail.seasonLabel
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.BlurTransformation
 import com.nuvio.tv.ui.util.formatHeroRuntime
 import com.nuvio.tv.ui.util.localizeEpisodeTitle
@@ -275,7 +276,7 @@ private fun PlayerEpisodeRow(
             ) {
                 Text(
                     text = title,
-                    style = styles.rowTitle,
+                    style = styles.rowTitle.forContent(),
                     color = NuvioPrimitives.white,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -301,7 +302,7 @@ private fun PlayerEpisodeRow(
                 episode.overview?.takeIf { it.isNotBlank() }?.let {
                     Text(
                         text = it,
-                        style = styles.caption.copy(fontWeight = FontWeight.Normal),
+                        style = styles.caption.copy(fontWeight = FontWeight.Normal).forContent(),
                         color = marquee.onImage2,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis

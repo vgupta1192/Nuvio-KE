@@ -60,7 +60,11 @@ internal fun RatingLimitPanel(
         width = tokens.optionsPanelWidth
     ) {
         PanelEyebrow(text = stringResource(R.string.profile_rating_limit_label))
-        ProfilePanelHead(title = name, subtitle = stringResource(R.string.rating_limit_this_tv)) {
+        ProfilePanelHead(
+            title = name,
+            subtitle = stringResource(R.string.rating_limit_this_tv),
+            titleIsContent = profileName.isNotBlank()
+        ) {
             ProfileAvatarCircle(name = profileName, colorHex = avatarColorHex, size = tokens.optionsAvatarSize, art = avatarArt)
         }
         PanelRule()

@@ -10,7 +10,7 @@ class MissingUpstreamsTest {
     private val templates = MissingUpstreamsTemplates(
         one = "%1\$s didn't answer",
         list = "%1\$s and %2\$s didn't answer",
-        more = "%1\$s and %2\$d more didn't answer"
+        more = { "%1\$s and %2\$d more didn't answer" }
     )
 
     private fun text(vararg names: String, max: Int = 2) = missingUpstreamsText(names.toList(), max, templates)

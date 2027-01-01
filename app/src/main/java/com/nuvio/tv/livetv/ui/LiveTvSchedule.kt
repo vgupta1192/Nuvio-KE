@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.nuvio.tv.livetv.data.localDayStartMs
 import com.nuvio.tv.livetv.parse.EpgProgramme
+import com.nuvio.tv.livetv.parse.isNoDataTitle
 import java.time.ZoneId
 
 /** Where a schedule row sits against now (Spec 67 G2): past rows dim, the airing one shows its progress. */
@@ -34,13 +35,14 @@ data class ScheduleDay(
 }
 
 /**
- * The schedule column's state (Spec 67 G2): the channel's [row], its guide's name ([guideName], the
- * guide-ends line), its [today] and [tomorrow] lists, derived at [nowMs] (the airing row's minutes left).
+ * The schedule column's state (Spec 67 G2): the channel's [row], its guide's id and stored name
+ * ([guideId], [guideName]: the guide-ends line), its [today] and [tomorrow] lists, derived at [nowMs] (the airing row's minutes left).
  * [openId] is new for every open, so a reopen of the same channel focuses the column again.
  */
 data class LiveSchedule(
     val openId: Int,
     val row: LiveRow,
+    val guideId: String?,
     val guideName: String?,
     val today: ScheduleDay,
     val tomorrow: ScheduleDay,
@@ -61,10 +63,13 @@ object LiveTvSchedule {
     fun cleaned(programmes: List<EpgProgramme>): List<EpgProgramme> {
         val seen = HashSet<Triple<Long, Long, String>>()
         return programmes
-            .filter { !it.title.trim().equals(NO_DATA, ignoreCase = true) }
+            .filter { !isNoData(it) }
             .sortedBy { it.startMs }
             .filter { seen.add(Triple(it.startMs, it.stopMs, it.title)) }
     }
+
+    /** Filler in a guide cached before the parser dropped it ([isNoDataTitle]). */
+    fun isNoData(p: EpgProgramme): Boolean = isNoDataTitle(p.title)
 
     /** Today ([dayOffset] 0) or tomorrow (1) of [programmes] at [nowMs] in [zone]. */
     fun day(programmes: List<EpgProgramme>, nowMs: Long, zone: ZoneId, dayOffset: Int): ScheduleDay {
@@ -105,8 +110,6 @@ object LiveTvSchedule {
         lastStartMs == null -> day.focusIndex
         else -> day.items.indexOfFirst { it.programme.startMs >= lastStartMs }.let { if (it < 0) day.items.size - 1 else it }
     }
-
-    private const val NO_DATA = "No Data"
 }
 
 /**

@@ -18,7 +18,7 @@ class TopBarTabsTest {
     fun `live tv follows home, show in top bar adds discover right after search`() {
         assertEquals(
             listOf("home", "live_tv", "search", "discover", "library", "settings"),
-            topBarTabRoutes(DiscoverLocation.IN_SIDEBAR, liveTvEnabled = true)
+            topBarTabRoutes(DiscoverLocation.IN_SIDEBAR, liveTvEnabled = true, calendarEnabled = false)
         )
     }
 
@@ -26,22 +26,37 @@ class TopBarTabsTest {
     fun `show in search keeps discover out of the bar`() {
         assertEquals(
             listOf("home", "live_tv", "search", "library", "settings"),
-            topBarTabRoutes(DiscoverLocation.IN_SEARCH, liveTvEnabled = true)
+            topBarTabRoutes(DiscoverLocation.IN_SEARCH, liveTvEnabled = true, calendarEnabled = false)
         )
     }
 
     @Test
     fun `discover off and not-yet-loaded location keep discover out of the bar`() {
         val withoutDiscover = listOf("home", "live_tv", "search", "library", "settings")
-        assertEquals(withoutDiscover, topBarTabRoutes(DiscoverLocation.OFF, liveTvEnabled = true))
-        assertEquals(withoutDiscover, topBarTabRoutes(null, liveTvEnabled = true))
+        assertEquals(withoutDiscover, topBarTabRoutes(DiscoverLocation.OFF, liveTvEnabled = true, calendarEnabled = false))
+        assertEquals(withoutDiscover, topBarTabRoutes(null, liveTvEnabled = true, calendarEnabled = false))
     }
 
     @Test
     fun `live tv off or not yet loaded keeps the live tv tab out of the bar (Spec 34 D17)`() {
         val withoutLiveTv = listOf("home", "search", "library", "settings")
-        assertEquals(withoutLiveTv, topBarTabRoutes(DiscoverLocation.OFF, liveTvEnabled = false))
-        assertEquals(withoutLiveTv, topBarTabRoutes(DiscoverLocation.OFF, liveTvEnabled = null))
+        assertEquals(withoutLiveTv, topBarTabRoutes(DiscoverLocation.OFF, liveTvEnabled = false, calendarEnabled = false))
+        assertEquals(withoutLiveTv, topBarTabRoutes(DiscoverLocation.OFF, liveTvEnabled = null, calendarEnabled = false))
+    }
+
+    @Test
+    fun `calendar follows library before settings only when enabled (Spec 175 D1, D11)`() {
+        assertEquals(
+            listOf("home", "live_tv", "search", "discover", "library", "calendar", "settings"),
+            topBarTabRoutes(DiscoverLocation.IN_SIDEBAR, liveTvEnabled = true, calendarEnabled = true)
+        )
+        assertEquals(
+            listOf("home", "search", "library", "calendar", "settings"),
+            topBarTabRoutes(DiscoverLocation.OFF, liveTvEnabled = false, calendarEnabled = true)
+        )
+        val withoutCalendar = listOf("home", "search", "library", "settings")
+        assertEquals(withoutCalendar, topBarTabRoutes(DiscoverLocation.OFF, liveTvEnabled = false, calendarEnabled = false))
+        assertEquals(withoutCalendar, topBarTabRoutes(DiscoverLocation.OFF, liveTvEnabled = false, calendarEnabled = null))
     }
 
     @Test

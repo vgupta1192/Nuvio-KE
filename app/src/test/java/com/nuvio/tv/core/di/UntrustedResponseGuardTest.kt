@@ -370,6 +370,42 @@ class UntrustedResponseGuardTest {
     }
 
     @Test
+    fun `the in-place buffer walk reads only its range, across segments, like the byte-wise feed`() {
+        // Spec 181 S1: a prefix the walk must skip (it would trip the depth limit), then a body
+        // spanning several okio segments (8,192 bytes each) whose bracket runs straddle the first
+        // and a later boundary, so a skipped or doubled boundary byte flips the result.
+        val prefix = "[".repeat(UNTRUSTED_JSON_MAX_DEPTH + 1)
+        val segment = 8_192
+        val toFirstBoundary = " ".repeat(segment - prefix.length - UNTRUSTED_JSON_MAX_DEPTH / 2)
+        val toLaterBoundary = " ".repeat(segment * 2 - UNTRUSTED_JSON_MAX_DEPTH)
+        val atCap = toFirstBoundary + "[".repeat(UNTRUSTED_JSON_MAX_DEPTH) + toLaterBoundary +
+            "]".repeat(UNTRUSTED_JSON_MAX_DEPTH) + "[".repeat(UNTRUSTED_JSON_MAX_DEPTH)
+        val overCap = toFirstBoundary + "[".repeat(UNTRUSTED_JSON_MAX_DEPTH + 1)
+        for ((body, expected) in listOf(atCap to true, overCap to false)) {
+            val buffer = Buffer().writeUtf8(prefix).writeUtf8(body)
+            val walked = JsonNestingDepthCounter(UNTRUSTED_JSON_MAX_DEPTH)
+                .accept(buffer, prefix.length.toLong(), body.length.toLong())
+            val byteWise = JsonNestingDepthCounter(UNTRUSTED_JSON_MAX_DEPTH)
+                .let { c -> body.toByteArray().all { c.accept(it) } }
+            assertEquals(expected, byteWise)
+            assertEquals(byteWise, walked)
+            assertEquals(prefix.length.toLong() + body.length, buffer.size)
+        }
+        // One counter fed in several ranges (the interceptor's per-read calls) reuses its cursor.
+        val ranges = Buffer().writeUtf8(prefix).writeUtf8(atCap)
+        val split = prefix.length.toLong() + segment
+        val reused = JsonNestingDepthCounter(UNTRUSTED_JSON_MAX_DEPTH)
+        assertTrue(reused.accept(ranges, prefix.length.toLong(), split - prefix.length))
+        assertTrue(reused.accept(ranges, split, 0))
+        assertTrue(reused.accept(ranges, split, ranges.size - split))
+        // It ends at the cap, so one more bracket (the prefix's first byte) is rejected.
+        assertTrue(!reused.accept(ranges, 0, 1))
+        // A range shorter than the buffer stops at its end: the over-cap bracket lies past it.
+        val buffer = Buffer().writeUtf8(overCap)
+        assertTrue(JsonNestingDepthCounter(UNTRUSTED_JSON_MAX_DEPTH).accept(buffer, 0, overCap.length - 1L))
+    }
+
+    @Test
     fun `addon meta error bodies keep the 2MB cap`() {
         // Retrofit heap-buffers non-2xx bodies whole; only a successful meta needs 16 MB.
         server.enqueue(

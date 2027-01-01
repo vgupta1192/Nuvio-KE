@@ -127,6 +127,14 @@ class MdbListHomeRows(
         .distinctUntilChanged()
         .flowOn(Dispatchers.Default)
 
+    /**
+     * Spec 166 D24: whether the active profile's Home shows MDBList's Watchlist row (not capped, not hidden), so MDBList
+     * stays in use for the tracking scheduler while it is neither source. No request; true before Home's first read
+     * (errs toward syncing). Reads the active profile's hidden keys and cap.
+     */
+    suspend fun watchlistOnHome(): Boolean =
+        ratingCap.current() == null && MdbListHomeList.WATCHLIST_KEY !in layout.disabledHomeCatalogKeys.first()
+
     /** What was read for the active profile with its working key; null when that is nothing Home shows. */
     private fun shownState(): Flow<Loaded?> = combine(profileManager.activeProfileId, workingKey, loaded) { profileId, key, state ->
         state?.takeIf { key != null && it.profileId == profileId && it.key == key && !it.capped }

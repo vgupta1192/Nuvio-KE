@@ -30,6 +30,7 @@ class GateFixture(packs: List<FilterPack>, preview: Boolean = false) {
     private val lookup = mockk<TitleTagLookup> {
         every { state(any()) } answers { states[firstArg<TitleRef>().id] ?: TagState.WordsOnly }
         every { tmdbKey(any()) } returns null
+        every { request(any<TitleRef>(), any(), any()) } returns Unit
         coEvery { awaitDecided(any(), any(), any()) } coAnswers {
             waits += firstArg<Collection<TitleRef>>().map { it.id } to thirdArg<Long>()
             onWait()

@@ -1,12 +1,8 @@
 package com.nuvio.tv.core.server
 
-import android.util.Log
 import com.nuvio.tv.data.local.UserSubtitleFontAddResult
 import com.nuvio.tv.data.local.UserSubtitleFontStore
 import fi.iki.elonen.NanoHTTPD
-import java.io.IOException
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -30,7 +26,7 @@ class SubtitleFontServer internal constructor(
     port: Int
 ) : NanoHTTPD(hostname, port) {
 
-    private val receiving = AtomicBoolean(false)
+    private val upload = NamedFileUpload(UserSubtitleFontStore.MAX_BYTES)
 
     /** The QR address on this device's [ip]. */
     fun url(ip: String): String = "http://$ip:$listeningPort$PATH_PREFIX$token/"
@@ -42,7 +38,7 @@ class SubtitleFontServer internal constructor(
         session.rejectUntrustedRequest()?.let { return it }
         val path = pathAfterToken(session.uri, PATH_PREFIX, token)
             // A POST from a page whose panel has closed or reopened: drained, so its browser reads "expired".
-            ?: return if (session.method == Method.POST) session.earlyAnswer(Response.Status.NOT_FOUND, EXPIRED) else notFoundResponse()
+            ?: return if (session.method == Method.POST) upload.refuse(session, Response.Status.NOT_FOUND, EXPIRED) else notFoundResponse()
         return when {
             session.method == Method.GET && path.isEmpty() -> page()
             session.method == Method.POST && path == "font" -> receive(session)
@@ -56,36 +52,16 @@ class SubtitleFontServer internal constructor(
         }
 
     private fun receive(session: IHTTPSession): Response {
-        if (fontCount() >= UserSubtitleFontStore.CAP) return session.earlyAnswer(Response.Status.CONFLICT, FULL)
-        if (!receiving.compareAndSet(false, true)) return session.earlyAnswer(Response.Status.CONFLICT, BUSY)
-        try {
-            val name = session.parameters["name"]?.singleOrNull()
-                ?.takeIf { it.isNotBlank() && it.length <= MAX_NAME_CHARS }
-                ?: return session.earlyAnswer(Response.Status.BAD_REQUEST, BAD_REQUEST)
-            val bytes = when (val body = session.readCappedBytes(UserSubtitleFontStore.MAX_BYTES)) {
-                is CappedBody.Bytes -> body.bytes
-                CappedBody.NoLength -> return result(Response.Status.LENGTH_REQUIRED, BAD_REQUEST)
-                CappedBody.TooLarge -> return result(Response.Status.PAYLOAD_TOO_LARGE, TOO_BIG)
-                CappedBody.Short -> return result(Response.Status.BAD_REQUEST, BAD_REQUEST)
-            }
-            // NanoHTTPD runs each request on its own thread: the blocking bridge into the store.
-            return when (val added = runBlocking { addFont(name, bytes) }) {
+        if (fontCount() >= UserSubtitleFontStore.CAP) return upload.refuse(session, Response.Status.CONFLICT, FULL)
+        return upload.receive(session) { name, bytes ->
+            when (val added = addFont(name, bytes)) {
                 is UserSubtitleFontAddResult.Added -> saved(SAVED, added.font.family, fontCount())
                 is UserSubtitleFontAddResult.AlreadyThere -> saved(ALREADY, added.font.family, fontCount())
-                UserSubtitleFontAddResult.Full -> result(Response.Status.CONFLICT, FULL)
-                UserSubtitleFontAddResult.TooBig -> result(Response.Status.PAYLOAD_TOO_LARGE, TOO_BIG)
-                UserSubtitleFontAddResult.NotAFont -> result(UnprocessableEntity, NOT_A_FONT)
-                UserSubtitleFontAddResult.Failed -> result(Response.Status.INTERNAL_ERROR, FAILED)
+                UserSubtitleFontAddResult.Full -> uploadAnswer(Response.Status.CONFLICT, FULL)
+                UserSubtitleFontAddResult.TooBig -> uploadAnswer(Response.Status.PAYLOAD_TOO_LARGE, TOO_BIG)
+                UserSubtitleFontAddResult.NotAFont -> uploadAnswer(UnprocessableEntity, NOT_A_FONT)
+                UserSubtitleFontAddResult.Failed -> uploadAnswer(Response.Status.INTERNAL_ERROR, FAILED)
             }
-        } catch (e: IOException) {
-            Log.w(TAG, "Font upload dropped: ${e.javaClass.simpleName}")
-            return result(Response.Status.BAD_REQUEST, BAD_REQUEST)
-        } catch (e: RuntimeException) {
-            // The store failing unexpectedly (a SecurityException, say): the phone still gets an answer.
-            Log.w(TAG, "Font upload failed: ${e.javaClass.simpleName}")
-            return result(Response.Status.INTERNAL_ERROR, FAILED)
-        } finally {
-            receiving.set(false)
         }
     }
 
@@ -100,18 +76,7 @@ class SubtitleFontServer internal constructor(
             }.toString()
         )
 
-    private fun result(status: Response.IStatus, word: String): Response =
-        jsonResponse(status, buildJsonObject { put("result", word) }.toString())
-
-    /** An answer before the body is read (404, 409, 400), after draining a body within the cap. */
-    private fun IHTTPSession.earlyAnswer(status: Response.IStatus, word: String): Response {
-        drainDeclaredBody(UserSubtitleFontStore.MAX_BYTES)
-        return result(status, word)
-    }
-
     companion object {
-        private const val TAG = "SubtitleFontServer"
-
         /** First port tried: after Spec 106's paste-key pages (8160-8169); nothing else claims 817x. */
         const val DEFAULT_PORT = 8170
 
@@ -119,15 +84,12 @@ class SubtitleFontServer internal constructor(
         const val SAVED = "saved"
         const val ALREADY = "already"
         const val FULL = "full"
-        const val BUSY = "busy"
-        const val TOO_BIG = "too_big"
+        const val BUSY = NamedFileUpload.BUSY
+        const val TOO_BIG = NamedFileUpload.TOO_BIG
         const val NOT_A_FONT = "not_font"
-        const val FAILED = "failed"
-        const val EXPIRED = "expired"
-        const val BAD_REQUEST = "bad_request"
-
-        /** A phone file name is far shorter; the store keeps at most 120 UTF-8 bytes of it. */
-        private const val MAX_NAME_CHARS = 1024
+        const val FAILED = NamedFileUpload.FAILED
+        const val EXPIRED = NamedFileUpload.EXPIRED
+        const val BAD_REQUEST = NamedFileUpload.BAD_REQUEST
 
         private const val PATH_PREFIX = "/f/"
 

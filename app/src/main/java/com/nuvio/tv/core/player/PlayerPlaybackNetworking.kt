@@ -11,6 +11,7 @@ import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.EventListener
 import okhttp3.HttpUrl
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -53,6 +54,9 @@ internal object PlayerPlaybackNetworking {
     private var lastWarmAtMs: Long = 0L
 
     private const val WARM_DEDUP_WINDOW_MS = 60_000L
+
+    /** Spec 163 U5 (H2): the Usenet engine's read timeout (NM `LOOPBACK_READ_TIMEOUT_SECONDS`); every other stream 15 s. */
+    internal const val ENGINE_READ_TIMEOUT_SECONDS = 65L
 
     /**
      * In-memory cookie jar for the playback clients (every one built from [cookieClientBuilder]), so cookies a
@@ -278,9 +282,10 @@ internal object PlayerPlaybackNetworking {
         // suffix range, so it no longer waits for the head body to drain
         // (which the 15 Aug capture priced at 88-500 ms too late for the
         // reopen consult). Self-sufficient: its own Content-Range yields both
-        // window start and total. A non-206 / opaque response is a no-op and
-        // the head-triggered fallback tail below still runs.
-        enqueueConcurrentSuffixTail(target, headers)
+        // window start and total. Only when it fails or is rejected does the
+        // fallback tail run, once the head has given the total.
+        val tailFallback = TailFallback { total -> enqueueTailPrewarm(target, headers, total) }
+        enqueueConcurrentSuffixTail(target, headers, onUnusable = tailFallback::onSuffixUnusable)
         val request = try {
             val builder = okhttp3.Request.Builder().url(target)
             headers?.forEach { (name, value) -> builder.header(name, value) }
@@ -307,10 +312,9 @@ internal object PlayerPlaybackNetworking {
             // it is exactly the probe's bootstrap window, and its 206
             // Content-Range reveals the total length, so both are captured
             // into PrefetchWindowStore for the press to consume (probe
-            // skipped entirely). The second socket is then warmed with the
-            // LAST 1 MiB -- the Matroska Cues the extractor reads next --
-            // instead of a duplicate head, killing the tail continuation
-            // leg too. A failure or a non-206 falls back to a duplicate
+            // skipped entirely). The second socket carries the tail, the
+            // Matroska Cues the extractor reads next: the suffix request
+            // above, or its fallback. A non-206 head falls back to a duplicate
             // head warm: the pre-nt8 two-socket behaviour, store untouched.
             prewarmHttpClient.newCall(request).enqueue(object : okhttp3.Callback {
                 override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
@@ -334,7 +338,7 @@ internal object PlayerPlaybackNetworking {
                                 createdAtUptimeMs = android.os.SystemClock.uptimeMillis()
                             )
                         )
-                        enqueueTailPrewarm(target, headers, window.total)
+                        tailFallback.onHeadTotal(window.total)
                     } else {
                         // Range-hostile or failed head: keep the second socket.
                         try {
@@ -375,33 +379,37 @@ internal object PlayerPlaybackNetworking {
      * B-2: request the last TAIL_WINDOW_BYTES via an open-ended suffix range
      * (Range: bytes=-N), concurrently with the head warm and without needing
      * the file total in advance. The 206's Content-Range gives the window
-     * start and the total, so the stored entry is complete. A non-206 or an
-     * opaque Content-Range leaves the store untouched, and the head-triggered
-     * enqueueTailPrewarm then serves as the fallback.
+     * start and the total, so the stored entry is complete. A failure, a non-206
+     * or an opaque Content-Range leaves the store untouched and calls
+     * [onUnusable], which lets enqueueTailPrewarm serve as the fallback.
      */
-    private fun enqueueConcurrentSuffixTail(target: String, headers: Map<String, String>?) {
+    private fun enqueueConcurrentSuffixTail(target: String, headers: Map<String, String>?, onUnusable: () -> Unit) {
         val tailWindow = PrefetchWindowStore.TAIL_WINDOW_BYTES
         val suffixRequest = try {
             val builder = okhttp3.Request.Builder().url(target)
             headers?.forEach { (name, value) -> builder.header(name, value) }
             builder.header("Range", "bytes=-$tailWindow").header("Accept-Encoding", "identity").build()
         } catch (_: Exception) {
+            onUnusable()
             return
         }
         try {
             prewarmHttpClient.newCall(suffixRequest).enqueue(object : okhttp3.Callback {
                 override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
-                    // No-op: the head-triggered fallback tail still runs.
+                    onUnusable()
                 }
 
                 override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
                     val window = PrewarmWindowReader.read(response, maxBytes = tailWindow, start = null) {
                         logPrewarmRejection("suffix-tail", it)
-                    } ?: return
+                    }
                     // Accept only a full-size suffix so the stored window matches
                     // what peekTail/materialise expect (a file smaller than the
                     // window is left to the head-triggered path, which skips it).
-                    if (window.bytes.size.toLong() != tailWindow) return
+                    if (window == null || window.bytes.size.toLong() != tailWindow) {
+                        onUnusable()
+                        return
+                    }
                     PrefetchWindowStore.putTail(
                         ParallelRangeDataSource.BootstrapCacheEntry(
                             requestUri = android.net.Uri.parse(target),
@@ -417,20 +425,41 @@ internal object PlayerPlaybackNetworking {
                 }
             })
         } catch (_: Exception) {
+            onUnusable()
         }
     }
 
     /**
-     * nt8: warm the second socket with the extractor's NEXT read -- the
-     * tail window -- and capture it. Rejects short bodies (the window must
+     * One prewarm's fallback tail: runs once both the suffix request proved unusable and the head gave the
+     * total, whichever comes last. Starting it on the head alone fetched the 4 MiB tail twice, as the small
+     * head always lands while the suffix is still downloading (Spec 204 L3-05).
+     */
+    private class TailFallback(private val enqueue: (total: Long) -> Unit) {
+        private var suffixUnusable = false
+        private var headTotal: Long? = null
+
+        fun onSuffixUnusable() = update { suffixUnusable = true }
+
+        fun onHeadTotal(total: Long) = update { headTotal = total }
+
+        /** Each side reports once, so only the later one finds both set. */
+        private fun update(change: () -> Unit) {
+            val total = synchronized(this) {
+                change()
+                headTotal.takeIf { suffixUnusable }
+            }
+            total?.let(enqueue)
+        }
+    }
+
+    /**
+     * nt8: the fallback for an unusable suffix request: fetch the tail window, the
+     * extractor's NEXT read, by position and capture it. Rejects short bodies (the window must
      * be exact for position arithmetic) and skips files small enough that
      * the head window already covers them.
      */
     private fun enqueueTailPrewarm(target: String, headers: Map<String, String>?, total: Long) {
-        // B-2: skip when the concurrent suffix-range tail already stored a
-        // window for this URI, so a suffix-honouring source warms the tail
-        // once, not twice. When the concurrent tail was range-rejected this is
-        // false and the head-triggered path runs exactly as before.
+        // An earlier press may have stored this URI's tail; it is still good.
         if (PrefetchWindowStore.hasFreshTail(android.net.Uri.parse(target))) return
         val tailWindow = PrefetchWindowStore.TAIL_WINDOW_BYTES
         val tailStart = total - tailWindow
@@ -506,39 +535,72 @@ internal object PlayerPlaybackNetworking {
         )
     }
 
-    fun createHttpClient(defaultHeaders: Map<String, String> = emptyMap()): OkHttpClient {
+    fun createHttpClient(
+        defaultHeaders: Map<String, String> = emptyMap(),
+        engineReadTimeout: Boolean = false
+    ): OkHttpClient {
         val builder = cookieClientBuilder()
-        if (defaultHeaders.any { it.key.equals("Authorization", ignoreCase = true) }) {
-            // OkHttp strips the Authorization header on cross-host redirects.
-            // WebDAV servers behind reverse proxies commonly redirect to a
-            // different host/port, causing auth to be lost. A network
-            // interceptor ensures the header is always present on every
-            // outgoing request — same behavior as mpv/curl.
-            val authValue = defaultHeaders.entries
-                .first { it.key.equals("Authorization", ignoreCase = true) }
-                .value
-            builder.addNetworkInterceptor { chain ->
-                val request = chain.request()
-                if (request.header("Authorization") == null) {
-                    chain.proceed(
-                        request.newBuilder()
-                            .header("Authorization", authValue)
-                            .build()
-                    )
-                } else {
-                    chain.proceed(request)
-                }
-            }
-        }
+        // Spec 163 U5 (H2): the Usenet engine (loopback) can wait on a news server before a range's first byte.
+        if (engineReadTimeout) builder.readTimeout(ENGINE_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        val streamHeaders = defaultHeaders.filterKeys { !it.equals("Range", ignoreCase = true) }
+        // First in the network chain, so the inherited AccessHeaderInterceptor runs after it: a saved site's
+        // header still wins over the stream's (Spec 97).
+        if (streamHeaders.isNotEmpty()) builder.networkInterceptors().add(0, redirectHeaderInterceptor(streamHeaders))
         return builder
             .let { NuvioExoPlayerPerformanceHelper.applyNetworkOptimizations(it) }
             .build()
             .also { logPoolIdentity("datasource", it) }
     }
 
+    /**
+     * A8 Y2-2 (ysosrs 5c1de6687), a NETWORK interceptor, so it runs on every redirect hop: puts back a stream
+     * header the hop lacks (OkHttp drops Authorization when the host changes; one the hop has, such as the
+     * jar's Cookie, stays). Credential headers ([REDIRECT_CREDENTIAL_HEADERS]) go only where
+     * [redirectCredentialsAllowed] lets them; elsewhere the stream's own credential values are removed, so a
+     * cookie the jar holds for that host still goes. Upstream sets every header on every hop.
+     */
+    internal fun redirectHeaderInterceptor(headers: Map<String, String>): Interceptor = Interceptor { chain ->
+        val request = chain.request()
+        val allowed = redirectCredentialsAllowed(chain.call().request().url, request.url)
+        val next = request.newBuilder()
+        for ((key, value) in headers) {
+            if (allowed || !isRedirectCredential(key)) {
+                if (request.header(key) == null) next.header(key, value)
+            } else {
+                val kept = request.headers(key).filter { it != value }
+                next.removeHeader(key)
+                kept.forEach { next.addHeader(key, it) }
+            }
+        }
+        chain.proceed(next.build())
+    }
+
+    /** Same host, and the same port or http moving up to https on it; never https down to http. */
+    internal fun redirectCredentialsAllowed(origin: HttpUrl, target: HttpUrl): Boolean {
+        if (!origin.host.equals(target.host, ignoreCase = true)) return false
+        if (origin.isHttps && !target.isHttps) return false
+        return origin.port == target.port || (!origin.isHttps && target.isHttps)
+    }
+
+    internal fun isRedirectCredential(key: String) = REDIRECT_CREDENTIAL_HEADERS.any { it.equals(key, ignoreCase = true) }
+
+    private val REDIRECT_CREDENTIAL_HEADERS = listOf(
+        "Authorization",
+        "Proxy-Authorization",
+        "Cookie",
+        "X-Plex-Token",
+        "X-Emby-Token",
+        "X-Emby-Authorization",
+        "X-MediaBrowser-Token",
+        "X-Profile-Token"
+    )
+
     @UnstableApi
-    fun createHttpDataSourceFactory(defaultHeaders: Map<String, String> = emptyMap()): DataSource.Factory {
-        val client = createHttpClient(defaultHeaders)
+    fun createHttpDataSourceFactory(
+        defaultHeaders: Map<String, String> = emptyMap(),
+        engineReadTimeout: Boolean = false
+    ): DataSource.Factory {
+        val client = createHttpClient(defaultHeaders, engineReadTimeout)
         val httpFactory = OkHttpDataSource.Factory(client).apply {
             setDefaultRequestProperties(defaultHeaders)
             setUserAgent(PlayerMediaSourceFactory.defaultUserAgentUnlessSet(defaultHeaders))
@@ -549,8 +611,9 @@ internal object PlayerPlaybackNetworking {
     @UnstableApi
     fun createDataSourceFactory(
         context: android.content.Context,
-        defaultHeaders: Map<String, String> = emptyMap()
+        defaultHeaders: Map<String, String> = emptyMap(),
+        engineReadTimeout: Boolean = false
     ): DataSource.Factory {
-        return DefaultDataSource.Factory(context, createHttpDataSourceFactory(defaultHeaders))
+        return DefaultDataSource.Factory(context, createHttpDataSourceFactory(defaultHeaders, engineReadTimeout))
     }
 }

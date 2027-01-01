@@ -474,14 +474,49 @@ class PlayerStartupWatchdogPolicyTest {
         assertEquals(NONE, holds(error = true, watchdogBox = true, host = null))
     }
 
+    private fun box(
+        fire: PlayerStartupWatchdogPolicy.FireReason = PlayerStartupWatchdogPolicy.FireReason.TracksNotRead,
+        fromWatchdog: Boolean = true,
+    ) = PlaybackFailure(
+        com.nuvio.tv.core.stream.FailureCause.NO_DATA,
+        "box",
+        facts = FailureFacts(watchdogFire = fire.takeIf { fromWatchdog }),
+        fromStartupWatchdog = fromWatchdog,
+    )
+
     @Test
-    fun aLateErrorAfterTheBoxsGraceStopKeepsTheBoxForATorrentOnly() {
+    fun aLateLinkFailureKeepsABoxThatBlamesTheSource() {
+        // Spec 204 L3-08: an HTTP link that resets each connection runs out of retries inside the box's grace.
+        fun keeps(
+            box: PlaybackFailure? = box(),
+            linkFailure: Boolean = true,
+            graceStopped: Boolean = false,
+            torrent: Boolean = false,
+            firstFrame: Boolean = false,
+        ) = PlayerStartupWatchdogPolicy.keepsBoxOnLateError(torrent, graceStopped, box, firstFrame, linkFailure)
+
+        for (reason in PlayerStartupWatchdogPolicy.FireReason.entries) {
+            assertEquals(reason.toString(), PlayerStartupWatchdogPolicy.failsOver(reason), keeps(box = box(reason)))
+        }
+        assertTrue(keeps(graceStopped = true))
+        assertTrue(keeps(torrent = true))
+        // A file, decoder or sound error has a rung that may still rescue the start.
+        assertFalse(keeps(linkFailure = false))
+        assertFalse(keeps(box = null))
+        assertFalse(keeps(box = box(fromWatchdog = false)))
+        assertFalse(keeps(firstFrame = true))
+    }
+
+    @Test
+    fun aLateErrorOfAnyKindAfterTheBoxsGraceStopKeepsTheBoxForATorrentOnly() {
         fun keeps(
             torrent: Boolean = true,
             graceStopped: Boolean = true,
             watchdogBox: Boolean = true,
             firstFrame: Boolean = false,
-        ) = PlayerStartupWatchdogPolicy.keepsBoxOnLateError(torrent, graceStopped, watchdogBox, firstFrame)
+        ) = PlayerStartupWatchdogPolicy.keepsBoxOnLateError(
+            torrent, graceStopped, box(fromWatchdog = watchdogBox), firstFrame, linkFailure = false
+        )
 
         // F1: the error MSG_STOP's lag lets through, or a later re-prepare's, never reaches the auto-retry.
         assertTrue(keeps())

@@ -94,7 +94,7 @@ class ManualBackups internal constructor(
                     ?: return@withContext BackupExportResult.Failed("save failed")
                 // A prune that fails leaves an extra old backup; the save stands.
                 storage { prune(folder) }
-                BackupExportResult.Saved(saved)
+                BackupExportResult.Saved(saved, written.photosLeftOut)
             } finally {
                 temp.delete()
             }

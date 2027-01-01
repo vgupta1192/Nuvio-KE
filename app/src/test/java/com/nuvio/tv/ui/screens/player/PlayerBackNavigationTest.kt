@@ -1,8 +1,13 @@
 package com.nuvio.tv.ui.screens.player
 
+import com.nuvio.tv.core.player.NextEpisodeInfo
+import com.nuvio.tv.core.player.PlayerExitReason
+import com.nuvio.tv.core.player.PlayerUiState
+import com.nuvio.tv.core.player.PostPlayMode
 import com.nuvio.tv.data.local.StreamAutoPlayMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -107,5 +112,52 @@ class PlayerBackNavigationTest {
         assertFalse(playerRestoredAfterProcessDeath(launchStartedAtMs = null, processStartElapsedMs = 4_600_000L))
         // 0 is no launch time (a route fixture), never a launch before the process.
         assertFalse(playerRestoredAfterProcessDeath(launchStartedAtMs = 0L, processStartElapsedMs = 4_600_000L))
+    }
+
+    private val next = NextEpisodeInfo("e2", 1, 2, "Two", null, null, null, hasAired = true, unairedMessage = null)
+    private val ended = PlayerUiState(
+        playbackEnded = true,
+        nextEpisode = next,
+        streamAutoPlayMode = StreamAutoPlayMode.FIRST_STREAM,
+        streamAutoPlayNextEpisodeEnabled = false
+    )
+
+    /** Spec 232 F52. */
+    @Test
+    fun `an ended episode asks to continue when the viewer pressed nothing`() {
+        assertEquals(next, ended.endPromptShown)
+        assertEquals("the resting card is no press", next, ended.copy(postPlayMode = PostPlayMode.AutoPlay(next)).endPromptShown)
+        assertEquals("a panel he opened himself", next, ended.copy(showEpisodesPanel = true).endPromptShown)
+        assertNull(ended.copy(playbackEnded = false).endPromptShown)
+        assertNull(ended.copy(streamAutoPlayNextEpisodeEnabled = true).endPromptShown)
+        assertNull(ended.copy(nextEpisode = next.copy(hasAired = false)).endPromptShown)
+        assertNull(ended.copy(pendingExitReason = PlayerExitReason.SleepTimer).endPromptShown)
+        assertNull(ended.copy(previousEpisodeSearch = next).endPromptShown)
+        assertNull(ended.copy(error = io.mockk.mockk()).endPromptShown)
+    }
+
+    /** Spec 232 F51: with auto-play On nothing but the hold keeps the next episode from opening over the panel. */
+    @Test
+    fun `an ended title moves on by itself unless something is found, asked, picked or already leaving`() {
+        val autoPlay = ended.copy(streamAutoPlayNextEpisodeEnabled = true)
+        assertTrue(autoPlay.leavesAtEnd(heldForPick = false))
+        assertFalse(autoPlay.leavesAtEnd(heldForPick = true))
+        assertFalse(autoPlay.copy(playbackEnded = false).leavesAtEnd(heldForPick = false))
+        assertFalse(autoPlay.copy(postPlayMode = PostPlayMode.AutoPlay(next, searching = true)).leavesAtEnd(heldForPick = false))
+        assertFalse(autoPlay.copy(previousEpisodeSearch = next).leavesAtEnd(heldForPick = false))
+        assertFalse(autoPlay.copy(pendingExitReason = PlayerExitReason.SleepTimer).leavesAtEnd(heldForPick = false))
+        assertFalse("it asks", ended.leavesAtEnd(heldForPick = false))
+    }
+
+    @Test
+    fun `it waits for the viewer's own Next, and still comes when that is left without a pick`() {
+        val searching = ended.copy(postPlayMode = PostPlayMode.AutoPlay(next, searching = true))
+        val panel = ended.copy(showEpisodesPanel = true, showEpisodeStreams = true, episodePickerByViewerSwitch = true)
+        for (state in listOf(searching, panel, panel.copy(showEpisodeStreams = false))) {
+            assertNull(state.endPromptShown)
+            assertEquals("the end stays held", next, state.endPromptDue)
+        }
+        assertEquals(next, searching.copy(postPlayMode = null).endPromptShown)
+        assertEquals(next, panel.copy(showEpisodesPanel = false).endPromptShown)
     }
 }

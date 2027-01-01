@@ -59,6 +59,7 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.tv.material3.Icon
@@ -172,12 +173,11 @@ internal fun SettingsNote(text: String, modifier: Modifier = Modifier, color: Co
 /**
  * A multi-line card drawn like a form row (fill at rest, glass + ring while focus is in it), for
  * Device assessment and Dolby Vision content. Always a focus stop so D-pad scrolling reaches all of
- * it; [onClick] null = read-only (OK does nothing).
+ * it.
  */
 @Composable
 internal fun SettingsCard(
     modifier: Modifier = Modifier,
-    onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val tokens = NuvioTheme.marquee.formRow
@@ -187,10 +187,11 @@ internal fun SettingsCard(
             .fillMaxWidth()
             .onFocusChanged { lit = it.hasFocus }
             .formRowSurface(lit)
+            // The focus stop: read-only, so OK does nothing.
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = { onClick?.invoke() }
+                onClick = {}
             )
             .padding(horizontal = tokens.paddingHorizontal, vertical = tokens.paddingVertical),
         verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xxs),
@@ -350,7 +351,8 @@ internal fun SettingsSwitchRow(
 
 /**
  * `.l8seg` row: Left / Right move the selection (consumed even at the ends, so focus never
- * leaves sideways), OK moves to the next option and wraps.
+ * leaves sideways), OK moves to the next option and wraps. The choices keep their full width; the
+ * text wraps beside them (Spec 205 D6).
  */
 @Composable
 internal fun SettingsSegmentRow(
@@ -373,7 +375,8 @@ internal fun SettingsSegmentRow(
         helper = rowSubtitle(subtitle, thisTv),
         onClick = { if (options.isNotEmpty()) onSelect((selectedIndex + 1) % options.size) },
         enabled = enabled,
-        minHeight = tokens.rowMinHeight
+        minHeight = tokens.rowMinHeight,
+        trailingFirst = true
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(tokens.segmentGap)) {
             options.forEachIndexed { index, option ->
@@ -573,7 +576,8 @@ internal fun SettingsPill(
                 selected -> NuvioPrimitives.white
                 else -> marquee.onImage2
             },
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

@@ -163,15 +163,9 @@ class RenderTimeSubtitlesTest {
         }
         val input = DefaultExtractorInput(reader, 0, file.size.toLong())
         val holder = PositionHolder()
-        try {
-            repeat(50) {
-                if (formats.size == expectedTracks) return formats
-                if (extractor.read(input, holder) == Extractor.RESULT_END_OF_INPUT) return formats
-            }
-        } catch (e: ParserException) {
-            // android.util.SparseArray is a no-op stub in JVM tests, so the extractor finds no tracks when Tracks
-            // ends; every format has been published by then.
-            if (formats.size != expectedTracks) throw e
+        repeat(50) {
+            if (formats.size == expectedTracks) return formats
+            if (extractor.read(input, holder) == Extractor.RESULT_END_OF_INPUT) return formats
         }
         assertEquals(expectedTracks, formats.size)
         return formats

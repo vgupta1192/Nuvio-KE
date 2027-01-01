@@ -47,7 +47,7 @@ class MdbListRatingsTest {
 
     @Test
     fun `scores read every known source once, letterboxd from its score, and leave out unknown or empty ones`() {
-        val scores = parseMdbListScores(matrix)!!.values
+        val scores = parseMdbListTitle(matrix)!!.scores.values
         assertEquals(8.7, scores[MdbListRatingSource.IMDB]!!, 0.0)
         assertEquals(4.2, scores[MdbListRatingSource.LETTERBOXD]!!, 0.0001)
         assertEquals(85.0, scores[MdbListRatingSource.POPCORN]!!, 0.0)
@@ -56,13 +56,13 @@ class MdbListRatingsTest {
     }
 
     @Test
-    fun `out-of-range values are dropped and a reply without ratings is none`() {
-        val scores = parseMdbListScores("""{"ratings":[{"source":"imdb","value":87},{"source":"tomatoes","value":-1},
-            {"source":"letterboxd","value":4.5},{"source":"audience","value":"x"}]}""")!!.values
+    fun `out-of-range values are dropped, a reply without ratings has no score, and a non-object is none`() {
+        val scores = parseMdbListTitle("""{"ratings":[{"source":"imdb","value":87},{"source":"tomatoes","value":-1},
+            {"source":"letterboxd","value":4.5},{"source":"audience","value":"x"}]}""")!!.scores.values
         assertEquals(mapOf(MdbListRatingSource.LETTERBOXD to 4.5), scores)
-        assertNull(parseMdbListScores("""{"title":"x"}"""))
-        assertNull(parseMdbListScores("[]"))
-        assertNull(parseMdbListScores("not json"))
+        assertTrue(parseMdbListTitle("""{"title":"x"}""")!!.scores.values.isEmpty())
+        assertNull(parseMdbListTitle("[]"))
+        assertNull(parseMdbListTitle("not json"))
     }
 
     @Test
@@ -118,7 +118,7 @@ class MdbListRatingsTest {
     @Test
     fun `a save keeps the newest MAX_ENTRIES and drops expired entries, in memory and on disk`() = runTest {
         val cache = cache()
-        val scores = parseMdbListScores(matrix)!!
+        val scores = parseMdbListTitle(matrix)!!
         cache.put("expired", scores)
         clock.now += MdbListRatingsCache.TTL_MS
         repeat(MdbListRatingsCache.MAX_ENTRIES + 1) { i ->
@@ -130,32 +130,70 @@ class MdbListRatingsTest {
         val again = MdbListRatingsCache(file, Dispatchers.Unconfined, backgroundScope) { clock.now }
         assertNull(again.get("k0"))
         assertNull(again.get("expired"))
-        assertEquals(7, again.get("k${MdbListRatingsCache.MAX_ENTRIES}")!!.values.size)
-        assertEquals(7, again.get("k1")!!.values.size)
+        assertEquals(7, again.get("k${MdbListRatingsCache.MAX_ENTRIES}")!!.scores.values.size)
+        assertEquals(7, again.get("k1")!!.scores.values.size)
         // The live cache dropped the oldest too (memory trimmed with the file).
         assertNull(cache.get("k0"))
     }
 
     @Test
-    fun `an answer with no score is not cached`() = runTest {
+    fun `an answer with no score is cached too, so it costs one call per TTL (Spec 190)`() = runTest {
         connected()
         val ratings = MdbListRatings(session, cache())
         engine.reply(200, """{"ratings":[]}""")
         assertNull(ratings.scores(1, "tt0133093", "movie"))
-        engine.reply(200, """{"ratings":[]}""")
         assertNull(ratings.scores(1, "tt0133093", "movie"))
-        assertEquals(2, engine.calls.size)
+        assertEquals(1, engine.calls.size)
+    }
+
+    @Test
+    fun `age_rating is read only as a JSON integer`() {
+        assertEquals(13, parseMdbListTitle("""{"age_rating":13,"ratings":[]}""")!!.ageRating)
+        assertEquals(0, parseMdbListTitle("""{"age_rating":0}""")!!.ageRating)
+        assertNull(parseMdbListTitle("""{"age_rating":"13"}""")!!.ageRating)
+        assertNull(parseMdbListTitle("""{"age_rating":null}""")!!.ageRating)
+        assertNull(parseMdbListTitle("""{"age_rating":12.5}""")!!.ageRating)
+        assertNull(parseMdbListTitle("""{"title":"x"}""")!!.ageRating)
+    }
+
+    @Test
+    fun `the age comes from the same cached reply as the scores`() = runTest {
+        connected()
+        val ratings = MdbListRatings(session, cache())
+        engine.reply(200, """{"age_rating":11,"ratings":[{"source":"imdb","value":7.1}]}""")
+        assertEquals(1, ratings.scores(1, "tt0133093", "movie")!!.values.size)
+        assertEquals(11, ratings.ageRating(1, "tt0133093", "movie"))
+        assertEquals(1, engine.calls.size)
+    }
+
+    @Test
+    fun `a profile without its own key gets no age, not even a cached one (D4)`() = runTest {
+        connected()
+        val ratings = MdbListRatings(session, cache())
+        engine.reply(200, """{"age_rating":11,"ratings":[]}""")
+        assertEquals(11, ratings.ageRating(1, "tt0133093", "movie"))
+        assertNull(ratings.ageRating(2, "tt0133093", "movie"))
+        accounts.save(1, TrackingProviderId.MDBLIST, TrackingAccount(accessToken = "abc123def456ghi789", revoked = true))
+        assertNull(ratings.ageRating(1, "tt0133093", "movie"))
+        assertEquals(1, engine.calls.size)
+    }
+
+    @Test
+    fun `a cache file from before the age was kept starts empty`() = runTest {
+        file.parentFile!!.mkdirs()
+        file.writeText("""{"movie:tt0133093":{"scores":{"values":{"IMDB":8.7}},"storedAt":${clock.now}}}""")
+        assertNull(cache().get("movie:tt0133093"))
     }
 
     @Test
     fun `the cache survives a restart through its file`() = runTest {
         val first = cache()
-        first.put("movie:tt0133093", parseMdbListScores(matrix)!!)
+        first.put("movie:tt0133093", parseMdbListTitle(matrix)!!)
         advanceTimeBy(MdbListRatingsCache.SAVE_DELAY_MS + 1)
         runCurrent()
         assertTrue(file.isFile)
         val again = MdbListRatingsCache(file, Dispatchers.Unconfined, backgroundScope) { clock.now }
-        assertEquals(7, again.get("movie:tt0133093")!!.values.size)
+        assertEquals(7, again.get("movie:tt0133093")!!.scores.values.size)
     }
 
     @Test
@@ -164,11 +202,11 @@ class MdbListRatingsTest {
         file.writeText("{not json")
         val cache = cache()
         assertNull(cache.get("movie:tt0133093"))
-        cache.put("movie:tt0133093", parseMdbListScores(matrix)!!)
+        cache.put("movie:tt0133093", parseMdbListTitle(matrix)!!)
         advanceTimeBy(MdbListRatingsCache.SAVE_DELAY_MS + 1)
         runCurrent()
         val again = MdbListRatingsCache(file, Dispatchers.Unconfined, backgroundScope) { clock.now }
-        assertEquals(7, again.get("movie:tt0133093")!!.values.size)
+        assertEquals(7, again.get("movie:tt0133093")!!.scores.values.size)
     }
 
     @Test
@@ -200,5 +238,25 @@ class MdbListRatingsTest {
         assertTrue(accounts.mdbListConnected().first())
         accounts.save(1, TrackingProviderId.MDBLIST, TrackingAccount(accessToken = "abc123def456ghi789", revoked = true))
         assertFalse(accounts.mdbListConnected().first())
+    }
+
+    @Test
+    fun `a 404 is kept as no score and no age, so it costs one call per TTL`() = runTest {
+        connected()
+        val ratings = MdbListRatings(session, cache())
+        engine.reply(404, """{"error":"not found"}""")
+        assertNull(ratings.ageRating(1, "tt0133093", "movie"))
+        assertNull(ratings.scores(1, "tt0133093", "movie"))
+        assertEquals(mapOf(("tt0133093" to "movie") to MdbListRatings.CachedAge.Known(null)), ratings.cachedAgeRatings(1, listOf("tt0133093" to "movie")))
+        assertEquals(1, engine.calls.size)
+    }
+
+    @Test
+    fun `only a movie or series type asks for an age (an anime tmdb id may name another title)`() = runTest {
+        connected()
+        val ratings = MdbListRatings(session, cache())
+        assertNull(ratings.ageRating(1, "tmdb:603", "anime"))
+        assertEquals(mapOf(("tmdb:603" to "tv") to MdbListRatings.CachedAge.Unavailable), ratings.cachedAgeRatings(1, listOf("tmdb:603" to "tv")))
+        assertTrue(engine.calls.isEmpty())
     }
 }

@@ -12,8 +12,12 @@ import coil3.gif.GifDecoder
 import coil3.memory.MemoryCache
 import coil3.request.allowHardware
 import coil3.request.crossfade
+import com.nuvio.tv.core.artwork.ArtworkPickFallbackInterceptor
+import com.nuvio.tv.core.artwork.MadePosterFetcher
+import com.nuvio.tv.core.artwork.posterPhotoMapper
 import com.nuvio.tv.core.posters.RatingPosterFallbackInterceptor
 import com.nuvio.tv.core.posters.RatingPosterSettings
+import com.nuvio.tv.data.local.MyPhotosStore
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -21,6 +25,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import okhttp3.OkHttpClient
 import okio.Path.Companion.toOkioPath
+import java.io.File
 import javax.inject.Singleton
 
 /**
@@ -59,8 +64,13 @@ object ImageLoaderModule {
     ): ImageLoader {
         return ImageLoader.Builder(context)
             .components {
+                // Spec 211 P4: a failed pick falls back to what the title shows without it, which can be a rating poster.
+                add(ArtworkPickFallbackInterceptor())
                 // Spec 114 P0-3: a failed rating poster falls back to the addon's own.
                 add(RatingPosterFallbackInterceptor())
+                // Spec 212 C7: a poster the viewer made, drawn from its parts.
+                add(MadePosterFetcher.Factory(), coil3.Uri::class)
+                add(posterPhotoMapper(File(context.filesDir, MyPhotosStore.DIR_NAME)))
                 // Size-aware TMDB downscaler: the Bingecat catalogue serves original-size
                 // TMDB image URLs (multi-MB, 600-1200ms to decode). Rewrite them to a bucket
                 // matching the resolved display target. Only touches image.tmdb.org

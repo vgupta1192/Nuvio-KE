@@ -74,7 +74,7 @@ private fun loadBundledSubtitleTypeface(context: Context, isBold: Boolean): Type
 /**
  * Makes [file] hold exactly [bytes]: left alone when it already does, otherwise written to a
  * sibling temp file and renamed over it, so a reader never sees a partial font. Callers run on the
- * main thread (applySubtitleLook), so the shared temp name is not raced.
+ * main thread (applySubtitleLook; BuiltInSubtitleFont.file, Spec 172), so the shared temp name is not raced.
  */
 @VisibleForTesting(otherwise = VisibleForTesting.PRIVATE)
 internal fun writeIfChanged(file: File, bytes: ByteArray) {

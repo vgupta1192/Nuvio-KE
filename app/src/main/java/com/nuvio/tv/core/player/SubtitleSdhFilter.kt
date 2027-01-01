@@ -10,8 +10,10 @@ internal object SubtitleSdhFilter {
         "(?:\\((?=[A-Za-z0-9 '#.,\\\"\\\\\\-\\r\\n]*\\))(?![0-9]*\\))[^)]*\\)|" +
             "\uFF08(?=[A-Za-z0-9 '#.,\\\"\\\\\\-\\r\\n]*\uFF09)(?![0-9]*\uFF09)[^\uFF09]*\uFF09)[ \\t]*"
     )
+    /** A right-to-left line arrives wrapped in these ([PlayerSubtitleRtlFix]). */
+    private const val DIRECTION_MARKS = "\u202B\u200F\u202C"
     private val speakerLabel = Regex(
-        "(?m)^([ \\t]*-[ \\t]*)?([A-Za-z0-9 ()'#.,]+|\\[[^]\\r\\n]*]):(?=\\s|$)[ \\t]*"
+        "(?m)^([$DIRECTION_MARKS]*(?:[ \\t]*-[ \\t]*)?)([A-Za-z0-9 ()'#.,]+|\\[[^]\\r\\n]*]):(?=[\\s$DIRECTION_MARKS]|$)[ \\t]*"
     )
     private val labelWords = Regex("[ \\t]+")
 
@@ -30,7 +32,7 @@ internal object SubtitleSdhFilter {
         filtered = squareBrackets.replace(filtered, "")
         filtered = parentheses.replace(filtered, "")
         return filtered.lines()
-            .filter { line -> line.any { !it.isWhitespace() && it != '-' } }
+            .filter { line -> line.any { !it.isWhitespace() && it != '-' && it !in DIRECTION_MARKS } }
             .joinToString("\n")
             .takeIf(String::isNotBlank)
     }

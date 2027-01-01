@@ -16,7 +16,8 @@ import kotlinx.coroutines.flow.map
  */
 enum class TrackingProviderId(val storageId: String) {
     MDBLIST("mdblist"),
-    SIMKL("simkl");
+    SIMKL("simkl"),
+    WETRAKR("wetrakr");
 
     companion object {
         fun fromStorage(value: String?): TrackingProviderId? {
@@ -118,7 +119,8 @@ class TrackingProviderRegistry @Inject constructor(
         }
     }
 
-    fun connectedScrobblers(): List<TrackingScrobbler> = providers()
-        .filter { it.isAuthenticated.value && TrackingCapability.SCROBBLE in it.descriptor.capabilities }
+    /** The trackers set up on this TV that take plays, whoever is connected to them. */
+    fun scrobblers(): List<TrackingScrobbler> = providers()
+        .filter { TrackingCapability.SCROBBLE in it.descriptor.capabilities && it.setup.let { s -> s == null || s.savedHint.value != null } }
         .mapNotNull(TrackingProvider::scrobbler)
 }

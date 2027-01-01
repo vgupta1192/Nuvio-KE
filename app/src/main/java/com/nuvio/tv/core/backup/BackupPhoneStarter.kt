@@ -6,7 +6,7 @@ import android.text.format.Formatter
 import com.nuvio.tv.BuildConfig
 import com.nuvio.tv.R
 import com.nuvio.tv.core.server.DeviceIpAddress
-import com.nuvio.tv.core.server.withAppLocale
+import com.nuvio.tv.core.util.withAppLocale
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.runBlocking

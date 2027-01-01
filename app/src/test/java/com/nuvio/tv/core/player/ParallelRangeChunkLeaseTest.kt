@@ -6,6 +6,8 @@ import androidx.media3.common.C
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.upstream.Allocation
+import io.mockk.clearMocks
+import io.mockk.clearStaticMockk
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
@@ -27,6 +29,7 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -68,6 +71,7 @@ class ParallelRangeChunkLeaseTest {
     private val file = Random(7).nextBytes(2 * 1024 * 1024)
     private val clockOffsetMs = AtomicLong()
     private val opened = ConcurrentHashMap.newKeySet<ParallelRangeDataSource>()
+    private val uris = ConcurrentLinkedQueue<Uri>()
     private lateinit var allocateBefore: (Int) -> Allocation?
     private lateinit var freeBefore: (Allocation) -> Unit
 
@@ -91,7 +95,10 @@ class ParallelRangeChunkLeaseTest {
         ParallelRangeDataSource.allocateChunk = allocateBefore
         ParallelRangeDataSource.freeChunk = freeBefore
         runCatching { server.shutdown() }
+        // MockK keeps recorded calls and answers for the whole test run, and with them this test's 2 MB file.
+        clearStaticMockk(Uri::class, SystemClock::class)
         unmockkStatic(Uri::class, SystemClock::class)
+        uris.forEach { clearMocks(it) }
     }
 
     // -- PooledBuffer lease semantics --
@@ -189,12 +196,12 @@ class ParallelRangeChunkLeaseTest {
 
     // -- byte-exact readers over a real server --
 
-    private fun uriOf(url: String): Uri = mockk(relaxed = true) {
+    private fun uriOf(url: String): Uri = mockk<Uri>(relaxed = true) {
         every { this@mockk.toString() } returns url
         every { host } returns "127.0.0.1"
         every { path } returns "/file"
         every { getQueryParameter(any()) } returns null
-    }
+    }.also(uris::add)
 
     private fun serve() {
         server.dispatcher = object : Dispatcher() {

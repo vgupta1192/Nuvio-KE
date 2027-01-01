@@ -2,11 +2,13 @@ package com.nuvio.tv.data.remote.api
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.http.GET
 import retrofit2.http.Headers
 import retrofit2.http.Path
 import retrofit2.http.Query
+import retrofit2.http.Streaming
 
 interface TmdbApi {
     
@@ -43,18 +45,28 @@ interface TmdbApi {
         @Query("language") language: String = "en-US"
     ): Response<TmdbVideosResponse>
 
+    /**
+     * [appendToResponse] folds sub-requests into this one (Spec 181 P8; each keeps its own query
+     * parameters, so [includeImageLanguage] reaches appended `images`); they land in
+     * [TmdbDetailsResponse]'s appended fields. Null parameters are left off the URL.
+     */
     @GET("movie/{movie_id}")
     suspend fun getMovieDetails(
         @Path("movie_id") movieId: Int,
         @Query("api_key") apiKey: String,
-        @Query("language") language: String? = null
+        @Query("language") language: String? = null,
+        @Query("append_to_response") appendToResponse: String? = null,
+        @Query("include_image_language") includeImageLanguage: String? = null
     ): Response<TmdbDetailsResponse>
 
+    /** As [getMovieDetails]. */
     @GET("tv/{tv_id}")
     suspend fun getTvDetails(
         @Path("tv_id") tvId: Int,
         @Query("api_key") apiKey: String,
-        @Query("language") language: String? = null
+        @Query("language") language: String? = null,
+        @Query("append_to_response") appendToResponse: String? = null,
+        @Query("include_image_language") includeImageLanguage: String? = null
     ): Response<TmdbDetailsResponse>
 
     /** Spec 117 P4: one request for a title's content-filter tags (genres, language, adult, keywords). */
@@ -65,27 +77,16 @@ interface TmdbApi {
         @Query("append_to_response") appendToResponse: String = "keywords"
     ): Response<TmdbTagDetailsResponse>
 
-    /** As [getMovieTags]; a series' keywords arrive under `keywords.results`. */
+    /**
+     * As [getMovieTags]; a series' keywords arrive under `keywords.results`, its IMDb id (a movie's is top-level
+     * `imdb_id`) under `external_ids` (Spec 168 H2: confirms a catalog row's TMDB id in the same call).
+     */
     @GET("tv/{tv_id}")
     suspend fun getTvTags(
         @Path("tv_id") tvId: Int,
         @Query("api_key") apiKey: String,
-        @Query("append_to_response") appendToResponse: String = "keywords"
+        @Query("append_to_response") appendToResponse: String = "keywords,external_ids"
     ): Response<TmdbTagDetailsResponse>
-
-    @GET("movie/{movie_id}/credits")
-    suspend fun getMovieCredits(
-        @Path("movie_id") movieId: Int,
-        @Query("api_key") apiKey: String,
-        @Query("language") language: String? = null
-    ): Response<TmdbCreditsResponse>
-
-    @GET("tv/{tv_id}/aggregate_credits")
-    suspend fun getTvAggregateCredits(
-        @Path("tv_id") tvId: Int,
-        @Query("api_key") apiKey: String,
-        @Query("language") language: String? = null
-    ): Response<TmdbAggregateCreditsResponse>
 
     @GET("movie/{movie_id}/images")
     suspend fun getMovieImages(
@@ -101,17 +102,24 @@ interface TmdbApi {
         @Query("include_image_language") includeImageLanguage: String = "en,null"
     ): Response<TmdbImagesResponse>
 
-    @GET("movie/{movie_id}/release_dates")
-    suspend fun getMovieReleaseDates(
+    /**
+     * Every picture of a title in every language (Spec 211 P8): TMDB sends all of them when no language is named. The
+     * body is a [TmdbArtworkResponse]; streaming, so the caller reads only as much as it caps and must close it.
+     */
+    @Streaming
+    @GET("movie/{movie_id}/images")
+    suspend fun getMovieArtwork(
         @Path("movie_id") movieId: Int,
         @Query("api_key") apiKey: String
-    ): Response<TmdbMovieReleaseDatesResponse>
+    ): Response<ResponseBody>
 
-    @GET("tv/{tv_id}/content_ratings")
-    suspend fun getTvContentRatings(
+    /** As [getMovieArtwork]. */
+    @Streaming
+    @GET("tv/{tv_id}/images")
+    suspend fun getTvArtwork(
         @Path("tv_id") tvId: Int,
         @Query("api_key") apiKey: String
-    ): Response<TmdbTvContentRatingsResponse>
+    ): Response<ResponseBody>
 
     @GET("movie/{movie_id}/recommendations")
     suspend fun getMovieRecommendations(
@@ -325,17 +333,41 @@ data class TmdbDetailsResponse(
     @SerialName("poster_path") val posterPath: String? = null,
     @SerialName("last_air_date") val lastAirDate: String? = null,
     @SerialName("status") val status: String? = null,
-    @SerialName("belongs_to_collection") val belongsToCollection: TmdbCollectionSummary? = null
+    @SerialName("belongs_to_collection") val belongsToCollection: TmdbCollectionSummary? = null,
+    // `append_to_response` sub-requests (Spec 181 P8); null when not requested.
+    @SerialName("credits") val credits: TmdbCreditsResponse? = null,
+    @SerialName("aggregate_credits") val aggregateCredits: TmdbAggregateCreditsResponse? = null,
+    @SerialName("images") val images: TmdbImagesResponse? = null,
+    @SerialName("release_dates") val releaseDates: TmdbMovieReleaseDatesResponse? = null,
+    @SerialName("content_ratings") val contentRatings: TmdbTvContentRatingsResponse? = null,
+    @SerialName("videos") val videos: TmdbAppendedVideos? = null
 )
 
-/** Spec 117: the fields content filters read from `movie|tv/{id}?append_to_response=keywords`. */
+/** `videos` as appended to a details call: unlike the `/videos` endpoint it carries no `id`. */
+@Serializable
+data class TmdbAppendedVideos(
+    @SerialName("results") val results: List<TmdbVideoResult>? = null
+)
+
+/**
+ * Spec 117: the fields content filters read from `movie|tv/{id}?append_to_response=keywords` (tv adds
+ * `,external_ids`); [imdbId] (movies) and [externalIds] (series) carry the title's IMDb id (Spec 168 H2).
+ */
 @Serializable
 data class TmdbTagDetailsResponse(
     @SerialName("id") val id: Int,
     @SerialName("genres") val genres: List<TmdbGenre>? = null,
     @SerialName("original_language") val originalLanguage: String? = null,
     @SerialName("adult") val adult: Boolean? = null,
-    @SerialName("keywords") val keywords: TmdbKeywordsBlock? = null
+    @SerialName("keywords") val keywords: TmdbKeywordsBlock? = null,
+    @SerialName("imdb_id") val imdbId: String? = null,
+    @SerialName("external_ids") val externalIds: TmdbAppendedExternalIds? = null
+)
+
+/** `external_ids` as appended to a details call: unlike the `/external_ids` endpoint it carries no `id`. */
+@Serializable
+data class TmdbAppendedExternalIds(
+    @SerialName("imdb_id") val imdbId: String? = null
 )
 
 /** Movies list keywords under `keywords`, series under `results`. */
@@ -451,6 +483,24 @@ data class TmdbCrewMember(
 data class TmdbImagesResponse(
     @SerialName("logos") val logos: List<TmdbImage>? = null,
     @SerialName("backdrops") val backdrops: List<TmdbImage>? = null
+)
+
+/** The answer of [TmdbApi.getMovieArtwork] and [TmdbApi.getTvArtwork]. */
+@Serializable
+data class TmdbArtworkResponse(
+    @SerialName("backdrops") val backdrops: List<TmdbArtwork>? = null,
+    @SerialName("posters") val posters: List<TmdbArtwork>? = null,
+    @SerialName("logos") val logos: List<TmdbArtwork>? = null
+)
+
+@Serializable
+data class TmdbArtwork(
+    @SerialName("file_path") val filePath: String? = null,
+    @SerialName("iso_639_1") val iso6391: String? = null,
+    @SerialName("width") val width: Int? = null,
+    @SerialName("height") val height: Int? = null,
+    @SerialName("vote_average") val voteAverage: Double? = null,
+    @SerialName("vote_count") val voteCount: Int? = null
 )
 
 @Serializable

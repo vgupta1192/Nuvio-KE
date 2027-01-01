@@ -5,7 +5,9 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.domain.model.WatchProgress
 import com.nuvio.tv.domain.model.progressKey
@@ -32,8 +34,12 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
+
+/** False for a mark made without a real duration: the watched item carries it, the server takes no such row. */
+internal fun WatchProgress.isUploadable(): Boolean = !(position <= 1L && duration == 1L)
 
 @Singleton
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -91,7 +97,11 @@ class WatchProgressPreferences @Inject constructor(
     private fun archiveStore(profileId: Int = profileManager.activeProfileId.value) =
         factory.get(profileId, WATCH_PROGRESS_ARCHIVE_FEATURE)
 
+    // Written by versions before the unsent list; only read, to build that list once (changesLocked).
     private val lastSuccessfulPushMsKey = longPreferencesKey("last_successful_push_ms")
+    // The two lists of UnsentChanges. In the recent store, so a save or removal and its place on them are one edit.
+    private val unsentKey = stringSetPreferencesKey("watch_progress_unsent")
+    private val pendingDeletesKey = stringSetPreferencesKey("watch_progress_pending_deletes")
     private val deltaCursorKey = longPreferencesKey("watch_progress_delta_cursor")
     private val deltaInitializedKey = booleanPreferencesKey("watch_progress_delta_initialized")
     private val storageMutex = Mutex()
@@ -120,16 +130,97 @@ class WatchProgressPreferences @Inject constructor(
         }
     }
 
-    /** Persisted timestamp of the last successful push to remote. */
-    suspend fun getLastSuccessfulPushMs(profileId: Int = profileManager.activeProfileId.value): Long {
-        val prefs = metadataStore(profileId).data.first()
-        return prefs[lastSuccessfulPushMsKey] ?: 0L
+    /**
+     * The rows the server has not got yet, of [keys] or all of them (Spec 201 D7). A saved row joins the list in
+     * the edit that saves it and leaves it when it was sent ([markSent]) or a pull shows the server has it, so a row
+     * the server lacks was removed elsewhere unless it is listed here.
+     */
+    suspend fun unsentEntries(
+        keys: Set<String>? = null,
+        profileId: Int = profileManager.activeProfileId.value
+    ): Map<String, WatchProgress> = storageMutex.withLock {
+        ensureStorageLocked(profileId)
+        val buckets = readBucketsLocked(profileId)
+        val rows = mergeWatchProgressBuckets(buckets.recent, buckets.archive)
+        val unsent = changesLocked(profileId, rows).unsent
+        rows.filterKeys { it in unsent && (keys == null || it in keys) }
     }
 
-    suspend fun setLastSuccessfulPushMs(timestampMs: Long, profileId: Int = profileManager.activeProfileId.value) {
-        metadataStore(profileId).edit { prefs ->
-            prefs[lastSuccessfulPushMsKey] = timestampMs
+    /** Takes [sent] off the unsent list, except a row saved again since it was read. */
+    suspend fun markSent(sent: Map<String, WatchProgress>, profileId: Int = profileManager.activeProfileId.value) {
+        storageMutex.withLock {
+            ensureStorageLocked(profileId)
+            val current = readBucketsLocked(profileId)
+            val rows = mergeWatchProgressBuckets(current.recent, current.archive)
+            val changes = changesLocked(profileId, rows)
+            changes.retainUnsent { key ->
+                val pushed = sent[key] ?: return@retainUnsent true
+                val stored = rows[key] ?: return@retainUnsent false
+                stored.lastWatched != pushed.lastWatched || stored.position != pushed.position
+            }
+            writeBucketsLocked(profileId, current, current, changes)
         }
+    }
+
+    /** The removals the server has not got yet, of [keys] or all of them: key to the time it was removed here. */
+    suspend fun pendingDeletes(
+        keys: Set<String>? = null,
+        profileId: Int = profileManager.activeProfileId.value
+    ): Map<String, Long> = storageMutex.withLock {
+        ensureStorageLocked(profileId)
+        storedDeletes(profileId).pendingDeletes(keys)
+    }
+
+    /** The title-wide entries of whole-title removals ([UnsentChanges]). */
+    suspend fun titleRemovals(profileId: Int = profileManager.activeProfileId.value): Map<String, Long> =
+        storageMutex.withLock {
+            ensureStorageLocked(profileId)
+            storedDeletes(profileId).titleRemovals()
+        }
+
+    /** Drops [done] ([pendingDeletes] that were sent, [titleRemovals] a pull has applied), except one removed again since. */
+    suspend fun settleDeletes(done: Map<String, Long>, profileId: Int = profileManager.activeProfileId.value) {
+        if (done.isEmpty()) return
+        storageMutex.withLock {
+            ensureStorageLocked(profileId)
+            val deletes = storedDeletes(profileId).apply { settled(done) }
+            recentStore(profileId).edit { it[pendingDeletesKey] = deletes.encodeDeletes() }
+        }
+    }
+
+    /** The pending deletes alone; its unsent list is not read. */
+    private suspend fun storedDeletes(profileId: Int): UnsentChanges =
+        UnsentChanges(emptySet(), recentStore(profileId).data.first()[pendingDeletesKey].orEmpty())
+
+    /**
+     * Both stored lists. An unsent list that is absent (not merely empty) was never built: the first run after the
+     * update that added it, or a wiped or restored store. Then it is every row newer than the old push watermark, the
+     * rule that decided "not sent yet" before (0 = every row).
+     */
+    private suspend fun changesLocked(profileId: Int, rows: Map<String, WatchProgress>): UnsentChanges {
+        val stored = recentStore(profileId).data.first()
+        val unsent = stored[unsentKey] ?: run {
+            val watermark = metadataStore(profileId).data.first()[lastSuccessfulPushMsKey] ?: 0L
+            rows.filter { (key, row) ->
+                row.lastWatched > watermark && row.isUploadable() &&
+                    !(isSeriesMirror(key, row) && row.progressKey in rows)
+            }.keys
+        }
+        return UnsentChanges(unsent, stored[pendingDeletesKey].orEmpty())
+    }
+
+    /** A title-level row that repeats an episode: built by a pull from the latest episode, never saved by a play. */
+    private fun isSeriesMirror(key: String, row: WatchProgress): Boolean =
+        key == row.contentId && row.season != null && row.episode != null
+
+    /** A placeholder is never uploaded, so a delete queued for the old resume point stays queued. */
+    private fun UnsentChanges.saved(progress: WatchProgress) {
+        if (progress.isUploadable()) saved(progress.progressKey) else uploaded(progress.progressKey)
+    }
+
+    private fun MutablePreferences.write(changes: UnsentChanges) {
+        this[unsentKey] = changes.unsent.toSet()
+        this[pendingDeletesKey] = changes.encodeDeletes()
     }
 
     suspend fun getDeltaCursor(profileId: Int = profileManager.activeProfileId.value): Long {
@@ -193,13 +284,20 @@ class WatchProgressPreferences @Inject constructor(
      * Get watch progress for a specific content item
      */
     fun getProgress(contentId: String, profileId: Int = profileManager.activeProfileId.value): Flow<WatchProgress?> {
+        // Spec 180 S4: both buckets read in place (no merged copy), off the collector's thread, and
+        // emitted only when this title's answer changed.
         return progressSnapshots(profileId).map { snapshot ->
-            val map = mergeWatchProgressBuckets(snapshot.recent, snapshot.archive)
             // Try direct key first (movies), then find latest episode entry (series).
-            map[contentId] ?: map.values
-                .filter { it.contentId == contentId }
-                .maxByOrNull { it.lastWatched }
-        }
+            snapshot.recent[contentId] ?: snapshot.archive[contentId] ?: run {
+                // The first entry with the newest lastWatched in merged order, as maxByOrNull picked.
+                var latest: WatchProgress? = null
+                forEachMergedProgress(snapshot.recent, snapshot.archive) {
+                    val best = latest
+                    if (it.contentId == contentId && (best == null || it.lastWatched > best.lastWatched)) latest = it
+                }
+                latest
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
     }
 
     /**
@@ -216,12 +314,16 @@ class WatchProgressPreferences @Inject constructor(
      * Get all episode progress for a series
      */
     fun getAllEpisodeProgress(contentId: String, profileId: Int = profileManager.activeProfileId.value): Flow<Map<Pair<Int, Int>, WatchProgress>> {
+        // Spec 180 S4: as getProgress; a later entry for the same episode wins, as associateBy did.
         return progressSnapshots(profileId).map { snapshot ->
-            val map = mergeWatchProgressBuckets(snapshot.recent, snapshot.archive)
-            map.values
-                .filter { it.contentId == contentId && it.season != null && it.episode != null }
-                .associateBy { (it.season!! to it.episode!!) }
-        }
+            val episodes = LinkedHashMap<Pair<Int, Int>, WatchProgress>()
+            forEachMergedProgress(snapshot.recent, snapshot.archive) {
+                val season = it.season
+                val episode = it.episode
+                if (it.contentId == contentId && season != null && episode != null) episodes[season to episode] = it
+            }
+            episodes
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
     }
 
     /**
@@ -235,20 +337,26 @@ class WatchProgressPreferences @Inject constructor(
             ensureStorageLocked(profileId)
             val recent = readBucket(recentStore(profileId), profileId, true)
             val key = progress.progressKey
-            if (key in recent) {
+            if (key in recent && recentStore(profileId).data.first()[unsentKey] != null) {
                 recentStore(profileId).edit { preferences ->
                     val map = parseProgressMap(preferences[watchProgressEntriesKey] ?: "{}").toMutableMap()
                     upsertProgressEntries(map, listOf(progress))
                     preferences[watchProgressEntriesKey] = encodeProgressMap(map)
+                    val changes = UnsentChanges(preferences[unsentKey].orEmpty(), preferences[pendingDeletesKey].orEmpty())
+                    changes.saved(progress)
+                    preferences.write(changes)
                 }
             } else {
                 val archive = readBucket(archiveStore(profileId), profileId, false)
                 val entries = mergeWatchProgressBuckets(recent, archive)
+                val changes = changesLocked(profileId, entries)
+                changes.saved(progress)
                 upsertProgressEntries(entries, listOf(progress))
                 writeBucketsLocked(
                     profileId = profileId,
                     current = WatchProgressBuckets(recent, archive),
-                    updated = splitWatchProgressEntries(entries)
+                    updated = splitWatchProgressEntries(entries),
+                    changes = changes
                 )
             }
         }
@@ -263,82 +371,63 @@ class WatchProgressPreferences @Inject constructor(
             ensureStorageLocked(profileId)
             val current = readBucketsLocked(profileId)
             val entries = mergeWatchProgressBuckets(current.recent, current.archive)
+            val changes = changesLocked(profileId, entries)
+            progressList.forEach { changes.saved(it) }
             upsertProgressEntries(entries, progressList)
-            writeBucketsLocked(profileId, current, splitWatchProgressEntries(entries))
+            writeBucketsLocked(profileId, current, splitWatchProgressEntries(entries), changes)
         }
     }
 
     /**
-     * Remove watch progress for a specific item
+     * Removes one episode's progress, or the whole title's without [season] and [episode]. [recordDeletes] (signed in)
+     * queues the removal for the server in the same edit; signed out it must not reach an account that signs in later.
+     *
+     * @return the keys whose delete was queued.
      */
     suspend fun removeProgress(
         contentId: String,
         season: Int? = null,
         episode: Int? = null,
+        recordDeletes: Boolean,
         profileId: Int = profileManager.activeProfileId.value
-    ) {
-        storageMutex.withLock {
-            ensureStorageLocked(profileId)
-            val current = readBucketsLocked(profileId)
-            val recent = current.recent.toMutableMap()
-            val archive = current.archive.toMutableMap()
-            val beforeSize = recent.size + archive.size
-            Log.d(
-                TAG,
-                "removeProgress start contentId=$contentId season=$season episode=$episode entriesBefore=$beforeSize"
-            )
+    ): Set<String> =
+        remove(contentId, if (season != null && episode != null) listOf(season to episode) else null, recordDeletes, profileId)
 
-            if (season != null && episode != null) {
-                // Remove specific episode progress + the series-level entry
-                // so the item disappears from continue watching
-                val key = watchProgressKey(contentId, season, episode)
-                recent.remove(key)
-                recent.remove(contentId)
-                archive.remove(key)
-                archive.remove(contentId)
-                Log.d(TAG, "removeProgress episodeKey=$key existsAfter=${key in recent || key in archive}")
-            } else {
-                // Remove all progress for this content
-                val keysToRemove = (recent.keys + archive.keys).filter { key ->
-                    key == contentId || key.startsWith("${contentId}_s")
-                }.distinct()
-                Log.d(TAG, "removeProgress removingKeys=${keysToRemove.joinToString()}")
-                keysToRemove.forEach { key ->
-                    recent.remove(key)
-                    archive.remove(key)
-                }
-            }
-
-            val updated = WatchProgressBuckets(recent, archive)
-            Log.d(TAG, "removeProgress complete contentId=$contentId entriesAfter=${recent.size + archive.size}")
-            writeBucketsLocked(profileId, current, updated)
-        }
-    }
-
-    /**
-     * Remove watch progress for multiple episodes in a single DataStore transaction.
-     */
+    /** As [removeProgress], for several episodes in one edit. */
     suspend fun removeProgressBatch(
         contentId: String,
         episodes: List<Pair<Int, Int>>,
+        recordDeletes: Boolean,
         profileId: Int = profileManager.activeProfileId.value
-    ) {
-        if (episodes.isEmpty()) return
-        storageMutex.withLock {
-            ensureStorageLocked(profileId)
-            val current = readBucketsLocked(profileId)
-            val recent = current.recent.toMutableMap()
-            val archive = current.archive.toMutableMap()
-            for ((season, episode) in episodes) {
-                val key = watchProgressKey(contentId, season, episode)
-                recent.remove(key)
-                archive.remove(key)
-            }
-            recent.remove(contentId)
-            archive.remove(contentId)
-            Log.d(TAG, "removeProgressBatch contentId=$contentId removed=${episodes.size} episodes entriesAfter=${recent.size + archive.size}")
-            writeBucketsLocked(profileId, current, WatchProgressBuckets(recent, archive))
+    ): Set<String> =
+        if (episodes.isEmpty()) emptySet() else remove(contentId, episodes, recordDeletes, profileId)
+
+    /** [episodes] null = the whole title. The title-level row goes too, so the title leaves Continue Watching. */
+    private suspend fun remove(
+        contentId: String,
+        episodes: List<Pair<Int, Int>>?,
+        recordDeletes: Boolean,
+        profileId: Int
+    ): Set<String> = storageMutex.withLock {
+        ensureStorageLocked(profileId)
+        val current = readBucketsLocked(profileId)
+        val rows = mergeWatchProgressBuckets(current.recent, current.archive)
+        val changes = changesLocked(profileId, rows)
+        val episodeKeys = episodes?.map { (season, episode) -> watchProgressKey(contentId, season, episode) }
+            ?: rows.filterValues { it.contentId == contentId }.keys
+        val keys = episodeKeys.toSet() + contentId
+        if (recordDeletes) {
+            // A row from a device whose clock runs ahead must not outlive its own removal, nor stretch another's.
+            val now = System.currentTimeMillis()
+            keys.forEach { changes.removed(it, maxOf(now, rows[it]?.lastWatched ?: 0L)) }
+            // The server's title-level row mirrors the newest episode, so its removal covers all that went.
+            changes.removed(contentId, maxOf(now, keys.maxOf { rows[it]?.lastWatched ?: 0L }))
+            if (episodes == null) changes.titleRemoved(contentId, now)
         }
+        val updated = WatchProgressBuckets(current.recent - keys, current.archive - keys)
+        Log.d(TAG, "remove: contentId=$contentId episodes=${episodes?.size ?: "all"} before=${rows.size} after=${updated.recent.size + updated.archive.size}")
+        writeBucketsLocked(profileId, current, updated, changes, recentFirst = true)
+        if (recordDeletes) keys else emptySet()
     }
 
     /**
@@ -465,7 +554,8 @@ class WatchProgressPreferences @Inject constructor(
             }
             // Same buckets, lastWatched unchanged: no recent/archive rebalancing needed.
             if (updatedCount > 0) {
-                writeBucketsLocked(profileId, current, WatchProgressBuckets(recent, archive))
+                val changes = changesLocked(profileId, mergeWatchProgressBuckets(current.recent, current.archive))
+                writeBucketsLocked(profileId, current, WatchProgressBuckets(recent, archive), changes)
             }
             updatedCount
         }
@@ -486,121 +576,93 @@ class WatchProgressPreferences @Inject constructor(
     }
 
     /**
-     * Merges remote entries into local storage. Newer lastWatched wins per key.
+     * Applies a full reply of the server. A local row it lacks was removed on another device, unless it is unsent
+     * ([unsentEntries]) or no newer than [cutOffAt], where a cut-off reply ends and proves nothing (Spec 201 L16-01);
+     * per key [mergeRemoteRow] decides. An empty reply changes nothing while local rows exist.
      *
      * @param profileId Explicit profile to write to. Prevents race conditions
      *   when the active profile changes between pull and merge operations.
+     * @return false when an empty reply was ignored.
      */
     suspend fun mergeRemoteEntries(
         remoteEntries: Map<String, WatchProgress>,
-        lastSuccessfulPushMs: Long = 0L,
-        profileId: Int = profileManager.activeProfileId.value,
-        removeMissingRemoteEntries: Boolean = true
-    ): Boolean {
-        var preservedLocalItems = false
-        Log.d("WatchProgressPrefs", "mergeRemoteEntries: ${remoteEntries.size} remote entries, lastPushMs=$lastSuccessfulPushMs, profile=$profileId, removeMissing=$removeMissingRemoteEntries")
-        storageMutex.withLock {
-            ensureStorageLocked(profileId)
-            val current = readBucketsLocked(profileId)
-            val local = mergeWatchProgressBuckets(current.recent, current.archive)
-            Log.d("WatchProgressPrefs", "mergeRemoteEntries: ${local.size} existing local entries")
-
-            // Remove local entries that no longer exist on remote - but protect
-            // entries created after the last successful push (they haven't reached
-            // remote yet, so their absence doesn't mean deletion on another device).
-            if (removeMissingRemoteEntries && remoteEntries.isNotEmpty()) {
-                val removedKeys = local.keys - remoteEntries.keys
-                removedKeys.forEach { key ->
-                    val localEntry = local[key]
-                    if (localEntry != null && localEntry.lastWatched > lastSuccessfulPushMs) {
-                        Log.d("WatchProgressPrefs", "  preserved key=$key (lastWatched=${localEntry.lastWatched} > lastPush=$lastSuccessfulPushMs)")
-                        preservedLocalItems = true
-                    } else {
-                        local.remove(key)
-                        Log.d("WatchProgressPrefs", "  removed key=$key (not in remote)")
-                    }
-                }
-            }
-
-            for ((key, remote) in remoteEntries) {
-                val existing = local[key]
-                if (existing == null || remote.lastWatched > existing.lastWatched) {
-                    local[key] = mergeDisplayMetadata(remote, existing)
-                    Log.d("WatchProgressPrefs", "  merged key=$key (existing=${existing != null})")
-                } else if (existing.lastWatched > remote.lastWatched && existing.lastWatched > lastSuccessfulPushMs) {
-                    Log.d("WatchProgressPrefs", "  skipped key=$key (local is newer)")
-                    preservedLocalItems = true
-                } else {
-                    Log.d("WatchProgressPrefs", "  skipped key=$key (already synced)")
-                }
-            }
-
-            val updated = splitWatchProgressEntries(local)
-            Log.d("WatchProgressPrefs", "mergeRemoteEntries: ${local.size} entries after merge, writing to DataStore")
-            writeBucketsLocked(profileId, current, updated)
+        cutOffAt: Long? = null,
+        profileId: Int = profileManager.activeProfileId.value
+    ): Boolean = storageMutex.withLock {
+        ensureStorageLocked(profileId)
+        val current = readBucketsLocked(profileId)
+        val local = mergeWatchProgressBuckets(current.recent, current.archive)
+        val beforeCount = local.size
+        if (remoteEntries.isEmpty() && beforeCount > 0) {
+            Log.w(TAG, "mergeRemoteEntries: empty reply while local has $beforeCount entries; keeping them")
+            return@withLock false
         }
-        return preservedLocalItems
+        val changes = changesLocked(profileId, local)
+        local.entries.retainAll { (key, row) ->
+            key in remoteEntries || key in changes.unsent || (cutOffAt != null && row.lastWatched <= cutOffAt)
+        }
+        remoteEntries.forEach { (key, remote) -> mergeRemoteRow(local, changes, key, remote) }
+        writeBucketsLocked(profileId, current, splitWatchProgressEntries(local), changes)
+        Log.d(TAG, "mergeRemoteEntries: profile=$profileId remote=${remoteEntries.size} before=$beforeCount after=${local.size} unsent=${changes.unsent.size}")
+        true
     }
 
+    /**
+     * Applies one delta page: [upserts] and [deletes] hold the last event of each key, [uploadedAt] the newest
+     * lastWatched any upsert event of the page had per key. A local row no newer than that did reach the server, or
+     * a later play elsewhere replaced it there, so it stops being unsent before the last event applies. A delete keeps an unsent row: it is a later play.
+     */
     suspend fun applyRemoteChanges(
         upserts: Map<String, WatchProgress>,
         deletes: Collection<String>,
-        lastSuccessfulPushMs: Long = 0L,
+        uploadedAt: Map<String, Long> = emptyMap(),
         profileId: Int = profileManager.activeProfileId.value
-    ): Boolean {
+    ) {
         if (upserts.isEmpty() && deletes.isEmpty()) {
             Log.d(TAG, "applyRemoteChanges: no changes for profile $profileId")
-            return false
+            return
         }
-        var preservedLocalItems = false
-        var beforeCount = 0
-        var afterCount = 0
         storageMutex.withLock {
             ensureStorageLocked(profileId)
             val current = readBucketsLocked(profileId)
             val local = mergeWatchProgressBuckets(current.recent, current.archive)
-            beforeCount = local.size
-
-            deletes.forEach { key ->
-                local.remove(key)
+            val beforeCount = local.size
+            val changes = changesLocked(profileId, local)
+            changes.retainUnsent { key ->
+                val lastWatched = local[key]?.lastWatched ?: return@retainUnsent false
+                (uploadedAt[key] ?: Long.MIN_VALUE) < lastWatched
             }
-
-            upserts.forEach { (key, remote) ->
-                val existing = local[key]
-                if (existing == null || remote.lastWatched > existing.lastWatched) {
-                    local[key] = mergeDisplayMetadata(remote, existing)
-                } else if (existing.lastWatched > remote.lastWatched && existing.lastWatched > lastSuccessfulPushMs) {
-                    preservedLocalItems = true
-                }
+            val unsent = changes.unsent
+            deletes.forEach { key -> if (key !in unsent) local.remove(key) }
+            // The mirror of a deleted episode goes with it, or the title stays in Continue Watching.
+            val deletedKeys = deletes.toSet()
+            local.entries.removeAll { (key, row) ->
+                isSeriesMirror(key, row) && key !in unsent && row.progressKey in deletedKeys && row.progressKey !in unsent
             }
-
-            val updated = splitWatchProgressEntries(local)
-            afterCount = local.size
-            writeBucketsLocked(profileId, current, updated)
+            upserts.forEach { (key, remote) -> mergeRemoteRow(local, changes, key, remote) }
+            writeBucketsLocked(profileId, current, splitWatchProgressEntries(local), changes)
+            Log.d(TAG, "applyRemoteChanges: profile=$profileId before=$beforeCount after=${local.size} upserts=${upserts.size} deletes=${deletes.size} unsent=${unsent.size}")
         }
-        Log.d(TAG, "applyRemoteChanges: profile=$profileId before=$beforeCount after=$afterCount upserts=${upserts.size} deletes=${deletes.size} preservedLocal=$preservedLocalItems")
-        return preservedLocalItems
     }
 
-    suspend fun replaceWithRemoteEntries(
-        remoteEntries: Map<String, WatchProgress>,
-        profileId: Int = profileManager.activeProfileId.value
+    /**
+     * A row removed here and not used elsewhere since is skipped. Else newer lastWatched wins, and an unsent row the
+     * server has as new or newer is no longer unsent. A mirror row ([isSeriesMirror]) always follows the server, or it
+     * would keep an episode removed elsewhere alive.
+     */
+    private fun mergeRemoteRow(
+        local: MutableMap<String, WatchProgress>,
+        changes: UnsentChanges,
+        key: String,
+        remote: WatchProgress
     ) {
-        Log.d("WatchProgressPrefs", "replaceWithRemoteEntries: ${remoteEntries.size} remote entries, profile=$profileId")
-        storageMutex.withLock {
-            ensureStorageLocked(profileId)
-            val currentBuckets = readBucketsLocked(profileId)
-            val current = mergeWatchProgressBuckets(currentBuckets.recent, currentBuckets.archive)
-            if (remoteEntries.isEmpty() && current.isNotEmpty()) {
-                Log.w(TAG, "replaceWithRemoteEntries: remote empty while local has ${current.size} entries; preserving local watch progress")
-                return@withLock
-            }
-            val merged = remoteEntries.mapValues { (key, remote) ->
-                mergeDisplayMetadata(remote, current[key])
-            }.toMutableMap()
-            Log.d("WatchProgressPrefs", "replaceWithRemoteEntries: ${merged.size} entries after merge, writing to DataStore")
-            writeBucketsLocked(profileId, currentBuckets, splitWatchProgressEntries(merged))
+        val existing = local[key]
+        if (changes.settleRemote(key, remote.contentId, remote.lastWatched, knownHere = existing?.isUploadable() == true)) return
+        val followsServer = existing != null && key !in changes.unsent && isSeriesMirror(key, existing)
+        if (existing == null || followsServer || remote.lastWatched > existing.lastWatched) {
+            local[key] = mergeDisplayMetadata(remote, existing)
         }
+        if (existing == null || remote.lastWatched >= existing.lastWatched) changes.uploaded(key)
     }
 
     /**
@@ -609,7 +671,11 @@ class WatchProgressPreferences @Inject constructor(
     suspend fun clearAll(profileId: Int = profileManager.activeProfileId.value) {
         storageMutex.withLock {
             ensureStorageLocked(profileId)
-            clearBucketLocked(recentStore(profileId))
+            recentStore(profileId).edit { preferences ->
+                preferences.remove(watchProgressEntriesKey)
+                preferences.remove(unsentKey)
+                preferences.remove(pendingDeletesKey)
+            }
             clearBucketLocked(archiveStore(profileId))
             metadataStore(profileId).edit { preferences ->
                 preferences.remove(watchProgressEntriesKey)
@@ -663,6 +729,7 @@ class WatchProgressPreferences @Inject constructor(
         if ((metadata[watchProgressStorageVersionKey] ?: 0) < WATCH_PROGRESS_STORAGE_VERSION) {
             val legacy = parseProgressMap(metadata[watchProgressEntriesKey] ?: "{}")
             if (legacy.isNotEmpty()) {
+                // No unsent list is written here: the next access builds it from these rows (changesLocked).
                 val buckets = splitWatchProgressEntries(legacy)
                 writeBucketLocked(archiveStore(profileId), buckets.archive)
                 writeBucketLocked(recentStore(profileId), buckets.recent)
@@ -676,7 +743,23 @@ class WatchProgressPreferences @Inject constructor(
                 preferences[watchProgressStorageVersionKey] = WATCH_PROGRESS_STORAGE_VERSION
             }
         }
+        finishRemovalsLocked(profileId)
         initializedProfiles += profileId
+    }
+
+    /** A removal writes the recent store, then the archive; a process killed in between left the archived rows. */
+    private suspend fun finishRemovalsLocked(profileId: Int) {
+        val changes = storedDeletes(profileId)
+        if (changes.pendingDeletes(keys = null).isEmpty()) return
+        val archive = readBucket(archiveStore(profileId), profileId, false)
+        val kept = archive.filter { (key, row) -> row.lastWatched > (changes.removedAt(key) ?: Long.MIN_VALUE) }
+        if (kept.size == archive.size) return
+        try {
+            writeBucketLocked(archiveStore(profileId), kept)
+        } catch (e: IOException) {
+            // Not worth losing the store over: the next snapshot takes the rows too.
+            Log.w(TAG, "finishRemovals: archive not written for profile $profileId", e)
+        }
     }
 
     private suspend fun readBucketsLocked(profileId: Int): WatchProgressBuckets {
@@ -714,17 +797,34 @@ class WatchProgressPreferences @Inject constructor(
         return parsed
     }
 
+    /**
+     * [changes] is stored in the recent bucket's edit, its unsent list without the keys that have no row (any more).
+     * [recentFirst]: a removal is on the list before its archived row goes ([finishRemovalsLocked]). Else the archive goes
+     * first, so a row moving there is never in neither bucket.
+     */
     private suspend fun writeBucketsLocked(
         profileId: Int,
         current: WatchProgressBuckets,
-        updated: WatchProgressBuckets
+        updated: WatchProgressBuckets,
+        changes: UnsentChanges,
+        recentFirst: Boolean = false
     ) {
-        if (current.archive != updated.archive) {
-            writeBucketLocked(archiveStore(profileId), updated.archive)
+        val archiveChanged = current.archive != updated.archive
+        if (archiveChanged && !recentFirst) writeBucketLocked(archiveStore(profileId), updated.archive)
+        changes.retainUnsent { it in updated.recent || it in updated.archive }
+        val stored = recentStore(profileId).data.first()
+        val listsChanged = stored[unsentKey] != changes.unsent || stored[pendingDeletesKey].orEmpty() != changes.encodeDeletes()
+        if (current.recent != updated.recent || listsChanged) {
+            recentStore(profileId).edit { preferences ->
+                if (updated.recent.isEmpty()) {
+                    preferences.remove(watchProgressEntriesKey)
+                } else if (current.recent != updated.recent) {
+                    preferences[watchProgressEntriesKey] = encodeProgressMap(updated.recent)
+                }
+                preferences.write(changes)
+            }
         }
-        if (current.recent != updated.recent) {
-            writeBucketLocked(recentStore(profileId), updated.recent)
-        }
+        if (archiveChanged && recentFirst) writeBucketLocked(archiveStore(profileId), updated.archive)
     }
 
     private suspend fun writeBucketLocked(

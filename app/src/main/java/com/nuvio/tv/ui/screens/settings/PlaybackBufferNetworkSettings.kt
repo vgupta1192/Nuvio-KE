@@ -72,7 +72,10 @@ internal fun LazyListScope.bufferNetworkItems(
             SettingsNote(
                 text = stringResource(
                     R.string.playback_net_device_memory_info,
-                    NuvioExoPlayerPerformanceHelper.getFriendlyRamLabel(context),
+                    NuvioExoPlayerPerformanceHelper.shownRamLabel(
+                        NuvioExoPlayerPerformanceHelper.getFriendlyRamLabel(context),
+                        stringResource(R.string.device_ram_unknown)
+                    ),
                     NuvioExoPlayerPerformanceHelper.getSafeNativeMemoryLimitMb(context)
                 )
             )

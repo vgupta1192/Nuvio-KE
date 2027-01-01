@@ -16,14 +16,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableIntState
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -35,11 +40,16 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.metrics.performance.PerformanceMetricsState
 import com.nuvio.tv.LocalContentFocusRequester
 import com.nuvio.tv.LocalTopBarFocused
+import com.nuvio.tv.domain.artwork.ArtworkType
+import com.nuvio.tv.domain.artwork.artworkTitleKeys
 import com.nuvio.tv.domain.model.ContinueWatchingCardStyle
 import com.nuvio.tv.domain.model.ContinueWatchingItem
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.TrailerAutoplayMode
 import com.nuvio.tv.domain.model.isPlaceholder
+import com.nuvio.tv.ui.artwork.LocalArtworkPicks
+import com.nuvio.tv.ui.artwork.pickedAddress
+import com.nuvio.tv.ui.artwork.pickedBackdrop
 import com.nuvio.tv.ui.components.ContinueWatchingOptionsDialog
 import com.nuvio.tv.ui.components.rememberAmbientAccentProvider
 import com.nuvio.tv.ui.components.trailerpreview.LocalTrailerPreviewEnabled
@@ -99,8 +109,6 @@ fun MarqueeHomeContent(
     topLine: (@Composable () -> Unit)? = null
 ) {
     val topBarFocused = LocalTopBarFocused.current
-    val topBarFocusedState = rememberUpdatedState(topBarFocused)
-    val lifecycleOwner = LocalLifecycleOwner.current
     val useLandscapePosters = uiState.modernLandscapePostersEnabled
     // Hero trailer (and its 150 ms prefetch) only in Behind hero mode; In the card (Spec 96) plays in the
     // card instead, so only one trailer ever plays (D5, D7). The collection-folder hero video is not gated.
@@ -130,7 +138,9 @@ fun MarqueeHomeContent(
     val rowListStates = remember { mutableStateMapOf<String, LazyListState>() }
     val loadMoreEntries = remember { mutableStateMapOf<String, RowLoadMoreEntry>() }
     val focusedItemByRow = remember { mutableStateMapOf<String, Int>() }
-    if (focusedItemByRow.isEmpty() && focusState.hasSavedFocus) {
+    // Unobserved read (Spec 181 P102): every card focus writes this map, and an observed isEmpty()
+    // here recomposed the whole screen on each press. Only a recomposition can seed it anyway.
+    if (focusState.hasSavedFocus && Snapshot.withoutReadObservation { focusedItemByRow.isEmpty() }) {
         // Every row's card is saved on leave, so every row gets it back, not only the focused one.
         focusedItemByRow.putAll(savedRowFocusIndices(rowByKey, focusState.focusedItemKeyByRow))
     }
@@ -148,22 +158,24 @@ fun MarqueeHomeContent(
     val settledItemKey = remember { mutableStateOf(carouselRows.list.firstOrNull()?.items?.list?.firstOrNull()?.key) }
     val optionsItem = remember { mutableStateOf<ContinueWatchingItem?>(null) }
     val lastFocusedContinueWatchingIndex = focus.lastFocusedContinueWatchingIndex
-    val lastHeroNavigationAtMs = focus.lastHeroNavigationAtMs
-    val heroFocusSettleDelayMs = focus.heroFocusSettleDelayMs
     val focusedCatalogSelection = focus.focusedCatalogSelection
-    var lastRequestedTrailerFocusKey by remember { mutableStateOf<String?>(null) }
+    val lastRequestedTrailerFocusKey = remember { mutableStateOf<String?>(null) }
     // Catalog selection whose trailer may play (armed after the start delay).
     val trailerFocusKey = remember { mutableStateOf<String?>(null) }
-    val focusedHeroMediaNonce = focus.focusedHeroMediaNonce
-    var endedCollectionHeroVideoPlaybackKey by remember { mutableStateOf<String?>(null) }
+    val endedCollectionHeroVideoPlaybackKey = remember { mutableStateOf<String?>(null) }
 
     fun settleOn(rowKey: String, itemKey: String?) {
         settledRowKey.value = rowKey
         settledItemKey.value = itemKey
     }
 
+    // The count lives as long as the view model: only a press made while this screen is up scrolls, not
+    // every later return to Home.
+    val scrollToTopSeen = remember { mutableIntStateOf(scrollToTopTrigger) }
     LaunchedEffect(scrollToTopTrigger) {
-        if (scrollToTopTrigger > 0) verticalRowListState.scrollToItem(0, 0)
+        if (scrollToTopTrigger == scrollToTopSeen.intValue) return@LaunchedEffect
+        scrollToTopSeen.intValue = scrollToTopTrigger
+        verticalRowListState.scrollToItem(0, 0)
     }
 
     val metricsHolder = PerformanceMetricsState.getHolderForHierarchy(LocalView.current)
@@ -175,46 +187,15 @@ fun MarqueeHomeContent(
         metricsHolder.state?.putState("HeroEnriching", (enrichingItemId != null).toString())
     }
 
-    // Arm the hero trailer once a catalog card has held focus for the start delay; the top bar
-    // taking focus disarms it (#2815).
-    LaunchedEffect(
-        focusedCatalogSelection.value?.focusKey,
-        autoplayEnabled,
-        verticalRowListState.isScrollInProgress,
-        topBarFocused
-    ) {
-        trailerFocusKey.value = null
-        if (!autoplayEnabled || topBarFocused || verticalRowListState.isScrollInProgress) return@LaunchedEffect
-        val selection = focusedCatalogSelection.value ?: return@LaunchedEffect
-        if (selection.payload !is ModernPayload.Catalog) return@LaunchedEffect
-        delay(TRAILER_START_DELAY_MS)
-        if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@LaunchedEffect
-        if (!topBarFocusedState.value &&
-            !verticalRowListState.isScrollInProgress &&
-            focusedCatalogSelection.value?.focusKey == selection.focusKey
-        ) {
-            trailerFocusKey.value = selection.focusKey
-        }
-    }
-
-    LaunchedEffect(focusedCatalogSelection.value?.focusKey, autoplayEnabled, verticalRowListState.isScrollInProgress) {
-        if (!autoplayEnabled) {
-            lastRequestedTrailerFocusKey = null
-            return@LaunchedEffect
-        }
-        if (verticalRowListState.isScrollInProgress) return@LaunchedEffect
-        val selection = focusedCatalogSelection.value
-        val payload = selection?.payload as? ModernPayload.Catalog
-        if (selection == null || payload == null) {
-            lastRequestedTrailerFocusKey = null
-            return@LaunchedEffect
-        }
-        if (selection.focusKey == lastRequestedTrailerFocusKey) return@LaunchedEffect
-        delay(TRAILER_REQUEST_DELAY_MS)
-        if (focusedCatalogSelection.value?.focusKey != selection.focusKey) return@LaunchedEffect
-        onRequestTrailerPreview(payload.itemId, payload.trailerTitle, payload.trailerReleaseInfo, payload.trailerApiType)
-        lastRequestedTrailerFocusKey = selection.focusKey
-    }
+    MarqueeHeroTrailerEffects(
+        focusedCatalogSelection = focusedCatalogSelection,
+        verticalRowListState = verticalRowListState,
+        autoplayEnabled = autoplayEnabled,
+        topBarFocused = topBarFocused,
+        trailerFocusKey = trailerFocusKey,
+        lastRequestedTrailerFocusKey = lastRequestedTrailerFocusKey,
+        onRequestTrailerPreview = onRequestTrailerPreview
+    )
 
     LaunchedEffect(carouselRows, focusState.hasSavedFocus) {
         rowListStates.keys.retainAll(lookups.activeRowKeys)
@@ -239,7 +220,7 @@ fun MarqueeHomeContent(
                 ?.items?.list?.getOrNull(activeItemIndex.intValue)?.payload as? ModernPayload.Catalog
             if (realPayload != null && !realPayload.itemId.isPlaceholderItemId()) {
                 focusedCatalogSelection.value = FocusedCatalogSelection(realPayload.focusKey, realPayload)
-                lastRequestedTrailerFocusKey = null
+                lastRequestedTrailerFocusKey.value = null
                 trailerFocusKey.value = null
             }
         }
@@ -307,58 +288,45 @@ fun MarqueeHomeContent(
         if (targetIndex > 0 || targetOffset > 0) verticalRowListState.scrollToItem(targetIndex, targetOffset)
     }
 
-    val activeRow by remember(carouselRows, rowByKey) {
+    // The band's active row and card change on every D-pad press: kept as State objects and read
+    // only in effects, lambdas and the small children below, never in this body (Spec 181 P102).
+    val activeRowState = remember(carouselRows, rowByKey) {
         derivedStateOf { activeRowKey.value?.let { rowByKey[it] } }
     }
     val activeRowIndexState = remember(rowIndexByKey) {
         derivedStateOf { activeRowKey.value?.let { rowIndexByKey[it] } ?: 0 }
     }
-    val clampedActiveItemIndex by remember(activeRow) {
+    val clampedActiveItemIndexState = remember(activeRowState) {
         derivedStateOf {
-            activeRow?.let { activeItemIndex.intValue.coerceIn(0, (it.items.size - 1).coerceAtLeast(0)) } ?: 0
+            activeRowState.value?.let { activeItemIndex.intValue.coerceIn(0, (it.items.size - 1).coerceAtLeast(0)) } ?: 0
         }
     }
-    LaunchedEffect(activeRow?.key, activeRow?.items?.size) {
-        val row = activeRow ?: return@LaunchedEffect
-        val clampedIndex = (focusedItemByRow[row.key] ?: 0).coerceIn(0, (row.items.size - 1).coerceAtLeast(0))
-        if (activeItemIndex.intValue != clampedIndex) activeItemIndex.intValue = clampedIndex
-        focusedItemByRow[row.key] = clampedIndex
-    }
-    val activeItemKey by remember(activeRow, clampedActiveItemIndex) {
+    MarqueeActiveRowClampEffect(activeRowState, activeItemIndex, focusedItemByRow)
+    val activeItemKeyState = remember(activeRowState, clampedActiveItemIndexState) {
         derivedStateOf {
-            val row = activeRow ?: return@derivedStateOf null
-            row.items.getOrNull(clampedActiveItemIndex)?.key ?: row.items.firstOrNull()?.key
+            val row = activeRowState.value ?: return@derivedStateOf null
+            row.items.getOrNull(clampedActiveItemIndexState.value)?.key ?: row.items.firstOrNull()?.key
         }
     }
-
-    // Settle: after the focus debounce AND the vertical scroll-in (which can outlast it), the
-    // hero follows the focused card and the item's enrichment/prefetch starts (nt2: never
-    // mid-scroll, which janked).
-    val latestActiveRow by rememberUpdatedState(activeRow)
-    val latestActiveIndex by rememberUpdatedState(clampedActiveItemIndex)
-    // Keyed on the item id too: a placeholder turning into real data keeps its item key, and the
-    // real item still needs its settle (enrichment, hero).
-    val activeItemId = activeRow?.items?.getOrNull(clampedActiveItemIndex)?.metaPreview?.id
-    LaunchedEffect(activeItemKey, activeItemId, verticalRowListState) {
-        val targetKey = activeItemKey ?: return@LaunchedEffect
-        val settleDelayMs = heroFocusSettleDelayMs.longValue
-        delay(settleDelayMs)
-        snapshotFlow { verticalRowListState.isScrollInProgress }.first { !it }
-        if (System.currentTimeMillis() - lastHeroNavigationAtMs.longValue < settleDelayMs) return@LaunchedEffect
-        val row = latestActiveRow ?: return@LaunchedEffect
-        val item = row.items.getOrNull(latestActiveIndex) ?: row.items.firstOrNull() ?: return@LaunchedEffect
-        if (item.key != targetKey) return@LaunchedEffect
-        settleOn(row.key, item.key)
-        item.metaPreview?.let(onItemFocus)
-    }
+    MarqueeHeroSettleEffect(
+        activeRowState = activeRowState,
+        clampedActiveItemIndexState = clampedActiveItemIndexState,
+        activeItemKeyState = activeItemKeyState,
+        verticalRowListState = verticalRowListState,
+        focus = focus,
+        settledRowKey = settledRowKey,
+        settledItemKey = settledItemKey,
+        onItemFocus = onItemFocus
+    )
 
     val latestCarouselRows by rememberUpdatedState(carouselRows)
     val latestVerticalRowListState by rememberUpdatedState(verticalRowListState)
+    val latestActiveRowState by rememberUpdatedState(activeRowState)
     val latestRowIndexByKey = rememberUpdatedState(rowIndexByKey)
     DisposableEffect(Unit) {
         onDispose {
             // Only save when Home actually had a focused row; never overwrite with a bar-only state.
-            val focusedRowKey = latestActiveRow?.key ?: return@onDispose
+            val focusedRowKey = latestActiveRowState.value?.key ?: return@onDispose
             onSaveFocusState(
                 latestVerticalRowListState.firstVisibleItemIndex,
                 latestVerticalRowListState.firstVisibleItemScrollOffset,
@@ -376,7 +344,7 @@ fun MarqueeHomeContent(
     }
 
     // ---- Hero: settled item + enrichment ----
-    val settledRow = settledRowKey.value?.let { rowByKey[it] } ?: activeRow
+    val settledRow = settledRowKey.value?.let { rowByKey[it] } ?: activeRowState.value
     val settledItem = remember(settledRow, settledItemKey.value) {
         settledRow?.items?.list?.firstOrNull { it.key == settledItemKey.value } ?: settledRow?.items?.firstOrNull()
     }
@@ -395,36 +363,34 @@ fun MarqueeHomeContent(
         }
     }
     // A settled placeholder card has only placeholder art: hold the previous backdrop.
-    val candidateBackdrop = firstNonBlank(heroBackdropOf(heroPreview), rowFallbackBackdrop)
-    var displayedBackdrop by remember { mutableStateOf(HeroBackdropState.lastDisplayedUrl ?: candidateBackdrop) }
+    // Spec 211: the picked backdrop is looked up when drawing; what is remembered is the original and the title's ids.
+    val picks = LocalArtworkPicks.current
+    val candidateUrl = firstNonBlank(heroBackdropOf(heroPreview), rowFallbackBackdrop)
+    val candidateBackdrop = remember(settledItem, candidateUrl, picks) { backdropArtOf(settledItem, candidateUrl, picks) }
+    var displayedBackdrop by remember { mutableStateOf(HeroBackdropState.lastDisplayed ?: candidateBackdrop) }
     if (!enrichmentPending && candidateBackdrop != null && candidateBackdrop != displayedBackdrop) {
         displayedBackdrop = candidateBackdrop
     }
-    val accentProvider = rememberAmbientAccentProvider(displayedBackdrop)
+    val pickedBackdrop = remember(displayedBackdrop, picks) { picks.pickedBackdrop(displayedBackdrop) }
+    val pickedLogo = remember(settledItem, picks) {
+        settledItem?.let { picks.pickedAddress(it.artworkKeys(), ArtworkType.LOGO) }
+    }
+    val accentProvider = rememberAmbientAccentProvider(displayedBackdrop?.url, pickedBackdrop)
 
     // ---- Hero media: catalog trailer or collection folder hero video, behind the hero ----
-    val scrollStopped = !verticalRowListState.isScrollInProgress
-    val folderSelection = focusedCatalogSelection.value?.payload as? ModernPayload.CollectionFolder
-    val folderVideoUrl = folderSelection?.heroVideoUrl?.takeIf { it.isNotBlank() }
-    val folderVideoKey = remember(focusedCatalogSelection.value?.focusKey, folderVideoUrl, focusedHeroMediaNonce.intValue) {
-        val focusKey = focusedCatalogSelection.value?.focusKey
-        if (focusKey != null && folderVideoUrl != null) "$focusKey::${focusedHeroMediaNonce.intValue}::$folderVideoUrl" else null
-    }
-    val playFolderVideo = scrollStopped && !topBarFocused && folderVideoKey != null &&
-        endedCollectionHeroVideoPlaybackKey != folderVideoKey
-    val trailerItemId = focusedCatalogSelection.value
-        ?.takeIf { it.focusKey == trailerFocusKey.value }
-        ?.let { (it.payload as? ModernPayload.Catalog)?.itemId }
-    val trailerUrl = trailerItemId?.let { trailerPreviewUrls[it] }
-    val playTrailer = scrollStopped && autoplayEnabled && !topBarFocused && !trailerUrl.isNullOrBlank()
-    val heroMedia = HeroMediaState(
-        url = if (playFolderVideo) folderVideoUrl else trailerUrl,
-        audioUrl = if (playFolderVideo) null else trailerItemId?.let { trailerPreviewAudioUrls[it] },
-        playbackKey = if (playFolderVideo) folderVideoKey else trailerUrl,
-        muted = uiState.focusedPosterBackdropTrailerMuted,
-        play = playFolderVideo || playTrailer
+    // Derived (Spec 181 P102): scrolling and the focused card change on every press; only a
+    // change in what plays reaches the backdrop, and none reaches this body.
+    val heroMediaPick = rememberHeroMediaPick(
+        focus = focus,
+        verticalRowListState = verticalRowListState,
+        trailerFocusKey = trailerFocusKey,
+        endedCollectionHeroVideoPlaybackKey = endedCollectionHeroVideoPlaybackKey,
+        autoplayEnabled = autoplayEnabled,
+        topBarFocused = topBarFocused,
+        trailerPreviewUrls = trailerPreviewUrls,
+        trailerPreviewAudioUrls = trailerPreviewAudioUrls,
+        muted = uiState.focusedPosterBackdropTrailerMuted
     )
-    val heroMediaState = rememberUpdatedState(heroMedia)
 
     // ---- Geometry: row band anchor + bottom-anchored hero (Marquee spec §Screens "Home") ----
     val home = NuvioTheme.marquee.home
@@ -449,7 +415,9 @@ fun MarqueeHomeContent(
     val navigateToDetailWithArt = remember(onNavigateToDetail) {
         { itemId: String, itemType: String, addonBaseUrl: String ->
             HeroBackdropState.updateForTitle(
-                itemId, itemType, clickedTitleBackdrop(latestCarouselRows, itemId, latestEnrichedPreviews)
+                itemId, itemType, clickedTitleBackdrop(latestCarouselRows, itemId, latestEnrichedPreviews),
+                // The card's own keys: it can know the title by more ids than the route (Spec 211 P3).
+                titleKeys = clickedCard(latestCarouselRows, itemId)?.artworkKeys() ?: artworkTitleKeys(itemType, itemId)
             )
             onNavigateToDetail(itemId, itemType, addonBaseUrl)
         }
@@ -457,12 +425,14 @@ fun MarqueeHomeContent(
 
     Box(modifier = Modifier.fillMaxSize()) {
         MarqueeBackdrop(
-            backdropUrl = displayedBackdrop,
-            media = { heroMediaState.value },
+            backdrop = displayedBackdrop,
+            pickedUrl = pickedBackdrop,
+            media = { heroMediaPick.value.media },
             drawTopScrim = topLine != null,
             onMediaEnded = {
-                if (playFolderVideo) {
-                    endedCollectionHeroVideoPlaybackKey = folderVideoKey
+                val pick = heroMediaPick.value
+                if (pick.playFolderVideo) {
+                    endedCollectionHeroVideoPlaybackKey.value = pick.media.playbackKey
                 } else {
                     trailerFocusKey.value = null
                 }
@@ -482,6 +452,7 @@ fun MarqueeHomeContent(
                 ),
                 accent = accentProvider,
                 showImdbRatings = uiState.homeImdbRatingsVisibility.showRatings,
+                pickedLogo = pickedLogo,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(start = NuvioTheme.layout.tvSafeHorizontal, bottom = (screenHeight - heroBottom).coerceAtLeast(0.dp))
@@ -569,5 +540,176 @@ fun MarqueeHomeContent(
                 optionsItem.value = null
             }
         )
+    }
+}
+
+/**
+ * The hero trailer's arming and prefetch effects (Spec 181 P102): they key on the focused card and
+ * on scrolling, which change on every D-pad press, so they live in this emit-nothing child and
+ * restart here without recomposing [MarqueeHomeContent].
+ */
+@Composable
+internal fun MarqueeHeroTrailerEffects(
+    focusedCatalogSelection: MutableState<FocusedCatalogSelection?>,
+    verticalRowListState: LazyListState,
+    autoplayEnabled: Boolean,
+    topBarFocused: Boolean,
+    trailerFocusKey: MutableState<String?>,
+    lastRequestedTrailerFocusKey: MutableState<String?>,
+    onRequestTrailerPreview: (String, String, String?, String) -> Unit
+) {
+    val topBarFocusedState = rememberUpdatedState(topBarFocused)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    // Arm the hero trailer once a catalog card has held focus for the start delay; the top bar
+    // taking focus disarms it (#2815).
+    LaunchedEffect(
+        focusedCatalogSelection.value?.focusKey,
+        autoplayEnabled,
+        verticalRowListState.isScrollInProgress,
+        topBarFocused
+    ) {
+        trailerFocusKey.value = null
+        if (!autoplayEnabled || topBarFocused || verticalRowListState.isScrollInProgress) return@LaunchedEffect
+        val selection = focusedCatalogSelection.value ?: return@LaunchedEffect
+        if (selection.payload !is ModernPayload.Catalog) return@LaunchedEffect
+        delay(TRAILER_START_DELAY_MS)
+        if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@LaunchedEffect
+        if (!topBarFocusedState.value &&
+            !verticalRowListState.isScrollInProgress &&
+            focusedCatalogSelection.value?.focusKey == selection.focusKey
+        ) {
+            trailerFocusKey.value = selection.focusKey
+        }
+    }
+
+    LaunchedEffect(focusedCatalogSelection.value?.focusKey, autoplayEnabled, verticalRowListState.isScrollInProgress) {
+        if (!autoplayEnabled) {
+            lastRequestedTrailerFocusKey.value = null
+            return@LaunchedEffect
+        }
+        if (verticalRowListState.isScrollInProgress) return@LaunchedEffect
+        val selection = focusedCatalogSelection.value
+        val payload = selection?.payload as? ModernPayload.Catalog
+        if (selection == null || payload == null) {
+            lastRequestedTrailerFocusKey.value = null
+            return@LaunchedEffect
+        }
+        if (selection.focusKey == lastRequestedTrailerFocusKey.value) return@LaunchedEffect
+        delay(TRAILER_REQUEST_DELAY_MS)
+        if (focusedCatalogSelection.value?.focusKey != selection.focusKey) return@LaunchedEffect
+        onRequestTrailerPreview(payload.itemId, payload.trailerTitle, payload.trailerReleaseInfo, payload.trailerApiType)
+        lastRequestedTrailerFocusKey.value = selection.focusKey
+    }
+}
+
+/** Keeps the active row's remembered card in range when the row or its size changes (Spec 181 P102). */
+@Composable
+internal fun MarqueeActiveRowClampEffect(
+    activeRowState: State<HeroCarouselRow?>,
+    activeItemIndex: MutableIntState,
+    focusedItemByRow: MutableMap<String, Int>
+) {
+    val activeRow = activeRowState.value
+    LaunchedEffect(activeRow?.key, activeRow?.items?.size) {
+        val row = activeRow ?: return@LaunchedEffect
+        val clampedIndex = (focusedItemByRow[row.key] ?: 0).coerceIn(0, (row.items.size - 1).coerceAtLeast(0))
+        if (activeItemIndex.intValue != clampedIndex) activeItemIndex.intValue = clampedIndex
+        focusedItemByRow[row.key] = clampedIndex
+    }
+}
+
+/**
+ * Settle: after the focus debounce AND the vertical scroll-in (which can outlast it), the hero
+ * follows the focused card and the item's enrichment/prefetch starts (nt2: never mid-scroll, which
+ * janked). Keyed per press, so it lives in this emit-nothing child (Spec 181 P102).
+ */
+@Composable
+internal fun MarqueeHeroSettleEffect(
+    activeRowState: State<HeroCarouselRow?>,
+    clampedActiveItemIndexState: State<Int>,
+    activeItemKeyState: State<String?>,
+    verticalRowListState: LazyListState,
+    focus: MarqueeBandFocus,
+    settledRowKey: MutableState<String?>,
+    settledItemKey: MutableState<String?>,
+    onItemFocus: (MetaPreview) -> Unit
+) {
+    val latestActiveRowState by rememberUpdatedState(activeRowState)
+    val latestActiveIndexState by rememberUpdatedState(clampedActiveItemIndexState)
+    val activeItemKey = activeItemKeyState.value
+    // Keyed on the item id too: a placeholder turning into real data keeps its item key, and the
+    // real item still needs its settle (enrichment, hero).
+    val activeItemId = activeRowState.value?.items?.getOrNull(clampedActiveItemIndexState.value)?.metaPreview?.id
+    LaunchedEffect(activeItemKey, activeItemId, verticalRowListState) {
+        val targetKey = activeItemKey ?: return@LaunchedEffect
+        val settleDelayMs = focus.heroFocusSettleDelayMs.longValue
+        delay(settleDelayMs)
+        snapshotFlow { verticalRowListState.isScrollInProgress }.first { !it }
+        if (System.currentTimeMillis() - focus.lastHeroNavigationAtMs.longValue < settleDelayMs) return@LaunchedEffect
+        val row = latestActiveRowState.value ?: return@LaunchedEffect
+        val item = row.items.getOrNull(latestActiveIndexState.value) ?: row.items.firstOrNull() ?: return@LaunchedEffect
+        if (item.key != targetKey) return@LaunchedEffect
+        settledRowKey.value = row.key
+        settledItemKey.value = item.key
+        item.metaPreview?.let(onItemFocus)
+    }
+}
+
+/** What plays behind the hero, and whether it is the focused folder's hero video (for its end). */
+internal data class HeroMediaPick(
+    val media: HeroMediaState,
+    val playFolderVideo: Boolean
+)
+
+/**
+ * The hero media as a derived state (Spec 181 P102): it reads the focused card, scrolling and the
+ * armed trailer, which change on every press, and changes only when what plays changes.
+ */
+@Composable
+internal fun rememberHeroMediaPick(
+    focus: MarqueeBandFocus,
+    verticalRowListState: LazyListState,
+    trailerFocusKey: State<String?>,
+    endedCollectionHeroVideoPlaybackKey: State<String?>,
+    autoplayEnabled: Boolean,
+    topBarFocused: Boolean,
+    trailerPreviewUrls: Map<String, String>,
+    trailerPreviewAudioUrls: Map<String, String>,
+    muted: Boolean
+): State<HeroMediaPick> {
+    val autoplay = rememberUpdatedState(autoplayEnabled)
+    val topBar = rememberUpdatedState(topBarFocused)
+    val urls = rememberUpdatedState(trailerPreviewUrls)
+    val audioUrls = rememberUpdatedState(trailerPreviewAudioUrls)
+    val isMuted = rememberUpdatedState(muted)
+    return remember(focus, verticalRowListState) {
+        derivedStateOf {
+            val scrollStopped = !verticalRowListState.isScrollInProgress
+            val selection = focus.focusedCatalogSelection.value
+            val folderVideoUrl = (selection?.payload as? ModernPayload.CollectionFolder)
+                ?.heroVideoUrl?.takeIf { it.isNotBlank() }
+            val folderVideoKey = if (selection != null && folderVideoUrl != null) {
+                "${selection.focusKey}::${focus.focusedHeroMediaNonce.intValue}::$folderVideoUrl"
+            } else {
+                null
+            }
+            val playFolderVideo = scrollStopped && !topBar.value && folderVideoKey != null &&
+                endedCollectionHeroVideoPlaybackKey.value != folderVideoKey
+            val trailerItemId = selection
+                ?.takeIf { it.focusKey == trailerFocusKey.value }
+                ?.let { (it.payload as? ModernPayload.Catalog)?.itemId }
+            val trailerUrl = trailerItemId?.let { urls.value[it] }
+            val playTrailer = scrollStopped && autoplay.value && !topBar.value && !trailerUrl.isNullOrBlank()
+            HeroMediaPick(
+                media = HeroMediaState(
+                    url = if (playFolderVideo) folderVideoUrl else trailerUrl,
+                    audioUrl = if (playFolderVideo) null else trailerItemId?.let { audioUrls.value[it] },
+                    playbackKey = if (playFolderVideo) folderVideoKey else trailerUrl,
+                    muted = isMuted.value,
+                    play = playFolderVideo || playTrailer
+                ),
+                playFolderVideo = playFolderVideo
+            )
+        }
     }
 }

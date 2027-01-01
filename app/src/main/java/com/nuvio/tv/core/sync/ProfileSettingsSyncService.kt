@@ -1,5 +1,6 @@
 package com.nuvio.tv.core.sync
 
+import com.nuvio.tv.core.logging.forLog
 import com.nuvio.tv.core.util.StartupLatencyTrace
 
 import android.util.Log
@@ -306,7 +307,7 @@ class ProfileSettingsSyncService @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to push profile settings blob", e)
+                Log.e(TAG, "Failed to push profile settings blob", e.forLog())
                 Result.failure(e)
             }
         }
@@ -349,7 +350,7 @@ class ProfileSettingsSyncService @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to pull profile settings blob", e)
+                Log.e(TAG, "Failed to pull profile settings blob", e.forLog())
                 Result.failure(e)
             }
         }

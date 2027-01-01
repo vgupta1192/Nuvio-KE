@@ -6,6 +6,7 @@ import com.nuvio.tv.core.streams.STREAM_BADGE_IMPORT_LIMIT
 import com.nuvio.tv.core.streams.StreamBadgeRules
 import com.nuvio.tv.core.streams.StreamBadgeRulesParser
 import com.nuvio.tv.core.torrent.TorrServerBinary
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.core.util.stringField
 import fi.iki.elonen.NanoHTTPD
 import java.io.IOException
@@ -102,12 +103,12 @@ class StreamBadgeConfigServer(
     /** The message to show when [sourceUrl] may not be imported; null when it may. */
     private fun importUrlError(sourceUrl: String): String? = when {
         sourceUrl.isBlank() ->
-            context?.getString(com.nuvio.tv.R.string.web_stream_badge_error_url_required) ?: "Enter a badge JSON URL."
+            context?.appLanguageContext()?.getString(com.nuvio.tv.R.string.web_stream_badge_error_url_required) ?: "Enter a badge JSON URL."
         !sourceUrl.startsWith("https://", ignoreCase = true) &&
             !sourceUrl.startsWith("http://", ignoreCase = true) ->
-            context?.getString(com.nuvio.tv.R.string.web_stream_badge_error_url_scheme) ?: "Badge URL must start with http:// or https://."
+            context?.appLanguageContext()?.getString(com.nuvio.tv.R.string.web_stream_badge_error_url_scheme) ?: "Badge URL must start with http:// or https://."
         importLimitReached(sourceUrl) ->
-            context?.getString(com.nuvio.tv.R.string.web_stream_badge_error_import_limit, STREAM_BADGE_IMPORT_LIMIT) ?: "You can import up to $STREAM_BADGE_IMPORT_LIMIT badge URLs."
+            context?.appLanguageContext()?.getString(com.nuvio.tv.R.string.web_stream_badge_error_import_limit, STREAM_BADGE_IMPORT_LIMIT) ?: "You can import up to $STREAM_BADGE_IMPORT_LIMIT badge URLs."
         else -> null
     }
 
@@ -172,10 +173,10 @@ class StreamBadgeConfigServer(
     }
 
     private fun badgeImportFailedMessage(): String =
-        context?.getString(com.nuvio.tv.R.string.web_stream_badge_import_error) ?: "Badge import failed."
+        context?.appLanguageContext()?.getString(com.nuvio.tv.R.string.web_stream_badge_import_error) ?: "Badge import failed."
 
     private fun invalidRequestBodyMessage(): String =
-        context?.getString(com.nuvio.tv.R.string.web_error_invalid_request_body) ?: "Invalid request body"
+        context?.appLanguageContext()?.getString(com.nuvio.tv.R.string.web_error_invalid_request_body) ?: "Invalid request body"
 
     private fun errorResponse(message: String): Response =
         jsonResponse(Response.Status.BAD_REQUEST, jsonMessage("error", message))

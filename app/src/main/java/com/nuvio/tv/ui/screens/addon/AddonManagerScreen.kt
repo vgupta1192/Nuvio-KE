@@ -62,6 +62,7 @@ import com.nuvio.tv.ui.screens.collection.rememberCollectionFocusTargets
 import com.nuvio.tv.ui.screens.home.MarqueeBreadcrumb
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
 import kotlinx.coroutines.delay
 
@@ -381,7 +382,7 @@ private fun AddonRow(
             Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)) {
                 Text(
                     text = addon.displayName,
-                    style = NuvioTheme.textStyles.button,
+                    style = NuvioTheme.textStyles.button.forContent(),
                     color = NuvioPrimitives.white,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -428,7 +429,7 @@ private fun AddonRow(
             } else if (focusWithin && description != null) {
                 Text(
                     text = description,
-                    style = NuvioTheme.textStyles.caption,
+                    style = NuvioTheme.textStyles.caption.forContent(),
                     color = marquee.onImage2,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis

@@ -72,11 +72,12 @@ class MdbListSync(
 
     /**
      * True when the snapshot now holds MDBList's state as of this call (synced, or nothing had moved); false when it
-     * was skipped (no key, allowance spent) or the key changed meanwhile. MDBList failures throw. [intent] does not
-     * change what is sent: every run is gated by the activities call alone.
+     * was skipped (no key, allowance spent, [TrackingRefreshIntent.HELD_MARKS]) or the key changed meanwhile. MDBList
+     * failures throw. Any other [intent] sends the same: every run is gated by the activities call alone.
      */
-    @Suppress("UNUSED_PARAMETER")
     suspend fun refresh(profileId: Int, intent: TrackingRefreshIntent): Boolean {
+        // Spec 166 D21: MDBList is not in use and keeps no marks to send, so nothing goes.
+        if (intent == TrackingRefreshIntent.HELD_MARKS) return false
         val startedAt = nowEpochMs()
         val settled = lockFor(profileId).withLock {
             pulling.update { it + profileId }

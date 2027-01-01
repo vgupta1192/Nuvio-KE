@@ -9,6 +9,7 @@ import com.nuvio.tv.core.player.DecodeCapability
 import com.nuvio.tv.core.player.PrefetchedSelection
 import com.nuvio.tv.core.player.SelectionSnapshot
 import com.nuvio.tv.core.player.StreamAutoPlaySelector
+import com.nuvio.tv.core.torrent.TorrentSettings
 import com.nuvio.tv.data.local.BingeGroupCacheDataStore
 import com.nuvio.tv.data.local.PlayerSettingsDataStore
 import com.nuvio.tv.data.local.PreferredSourceDataStore
@@ -63,7 +64,8 @@ class PrefetchSelectionSupplier @Inject constructor(
     private val bingeGroupCacheDataStore: BingeGroupCacheDataStore,
     private val preferredSourceDataStore: PreferredSourceDataStore,
     private val streamBadgePresentation: com.nuvio.tv.core.streams.StreamBadgePresentation,
-    private val failedReleases: FailedReleases
+    private val failedReleases: FailedReleases,
+    private val torrentSettings: TorrentSettings
 ) {
 
     private val _uiSignals = MutableStateFlow<Map<String, SourcePrefetchSignal>>(emptyMap())
@@ -287,6 +289,8 @@ class PrefetchSelectionSupplier @Inject constructor(
             preferredBingeGroup = preferredBingeGroup,
             failures = failedReleases.snapshot(),
             hiddenKeys = hiddenKeys,
+            // Spec 165 S1: the P2P switch as the press reads it; a change before the press re-ranks live.
+            p2pEnabled = torrentSettings.settings.first().p2pEnabled,
             filmSizeFloors = film,
             continuation = continuation,
             preferred = preferred,

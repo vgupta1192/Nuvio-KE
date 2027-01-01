@@ -1,5 +1,6 @@
 package com.nuvio.tv.ui.screens.player
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +34,7 @@ import com.nuvio.tv.ui.components.PanelEyebrow
 import com.nuvio.tv.ui.components.marquee.MarqueeGlassTextButton
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
 
 /**
@@ -103,7 +105,7 @@ fun NextEpisodeEndPromptOverlay(
                     textStyle = NuvioTheme.textStyles.panelButtonSmall,
                     modifier = Modifier
                         .focusRequester(continueFocusRequester)
-                        .focusProperties { right = returnFocusRequester }
+                        .focusProperties { end = returnFocusRequester }
                 )
                 MarqueeGlassTextButton(
                     label = stringResource(R.string.player_next_episode_prompt_no),
@@ -113,16 +115,20 @@ fun NextEpisodeEndPromptOverlay(
                     textStyle = NuvioTheme.textStyles.panelButtonSmall,
                     modifier = Modifier
                         .focusRequester(returnFocusRequester)
-                        .focusProperties { left = continueFocusRequester }
+                        .focusProperties { start = continueFocusRequester }
                 )
             }
         }
     }
 }
 
-/** The next episode (not focusable): still + E-chip, "Next Episode", title, S/E (other types: title only). */
+/** The episode row (not focusable): still + E-chip, eyebrow label, title, S/E (other types: title only). */
 @Composable
-private fun NextEpisodeRow(nextEpisode: NextEpisodeInfo, modifier: Modifier = Modifier) {
+internal fun NextEpisodeRow(
+    nextEpisode: NextEpisodeInfo,
+    modifier: Modifier = Modifier,
+    @StringRes labelRes: Int = R.string.next_episode_label
+) {
     val marquee = NuvioTheme.marquee
     val tokens = marquee.playerPanel
     val styles = NuvioTheme.textStyles
@@ -149,14 +155,14 @@ private fun NextEpisodeRow(nextEpisode: NextEpisodeInfo, modifier: Modifier = Mo
             verticalArrangement = Arrangement.spacedBy(tokens.episodeTextGap)
         ) {
             Text(
-                text = stringResource(R.string.next_episode_label).uppercase(),
+                text = stringResource(labelRes).uppercase(),
                 style = styles.lastPlayed,
                 color = marquee.onImage3,
                 maxLines = 1
             )
             Text(
                 text = nextEpisode.title,
-                style = styles.rowTitle,
+                style = styles.rowTitle.forContent(),
                 color = NuvioPrimitives.white,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis

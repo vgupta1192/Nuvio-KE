@@ -1,5 +1,7 @@
 package com.nuvio.tv.data.simkl
 
+import com.nuvio.tv.core.scout.ScoutPicksRepository
+
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.tracking.TrackingHistoryItem
 import com.nuvio.tv.core.tracking.TrackingMediaKind
@@ -10,6 +12,7 @@ import com.nuvio.tv.domain.model.UserProfile
 import dagger.Lazy
 import io.mockk.coVerifyOrder
 import io.mockk.every
+import io.mockk.coVerify
 import io.mockk.mockk
 import io.mockk.verify
 import java.nio.file.Files
@@ -56,19 +59,21 @@ class SimklModuleTest {
     }
 
     @Test
-    fun `a grant change drops the profile's snapshot, kept marks, screen overlay and library changes`() = runTest {
+    fun `a grant change drops the profile's snapshot, kept marks, screen overlay, library changes and sent ratings`() = runTest {
         val dir = Files.createTempDirectory("simkl").toFile()
         val syncStore = SimklSyncStore(dir, Dispatchers.Unconfined)
         val pending = SimklPendingMarks(dir, Dispatchers.Unconfined)
         val progress = mockk<SimklTrackingProgressProvider>(relaxed = true)
         val library = mockk<SimklTrackingLibraryProvider>(relaxed = true)
+        val scout = mockk<ScoutPicksRepository>(relaxed = true)
         syncStore.saveIf(1, 0L, SimklSnapshot())
         pending.add(1, listOf(TrackingHistoryItem(TrackingMediaReference(TrackingMediaKind.MOVIE, "Film", 2020), 1L)))
 
         // No account stored: disconnect revokes nothing and still runs the grant change.
-        SimklModule.provideSimklDeviceAuth(client, TEST_CONFIG, accounts, session, syncStore, pending, progress, library).disconnect(1)
+        SimklModule.provideSimklDeviceAuth(client, TEST_CONFIG, accounts, session, syncStore, pending, progress, library, scout).disconnect(1)
 
         verify { progress.forget(1) }
+        coVerify { scout.clearSimklSent(1) }
         verify { library.forget(1) }
         assertNull(syncStore.get(1))
         assertTrue(pending.get(1).isEmpty())

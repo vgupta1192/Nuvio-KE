@@ -4,6 +4,7 @@ import android.content.Context
 import com.nuvio.tv.R
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.profile.ActiveRatingCap
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.data.local.TmdbSettingsDataStore
 import com.nuvio.tv.data.remote.api.TmdbApi
 import com.nuvio.tv.data.remote.api.TmdbCollectionSearchResult
@@ -27,7 +28,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
+import retrofit2.Response
 import java.time.LocalDate
+import java.time.format.DateTimeParseException
 import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -47,7 +50,7 @@ class TmdbCollectionSourceResolver @Inject constructor(
     private val activeRatingCap: ActiveRatingCap,
     private val contentFilter: CatalogContentFilter
 ) {
-    private fun string(resId: Int): String = appContext.getString(resId)
+    private fun string(resId: Int): String = appContext.appLanguageContext().getString(resId)
 
     /**
      * The key every call sends. With none at all it throws [TmdbNoKeyException] (Spec 52 T1) instead of a
@@ -58,7 +61,16 @@ class TmdbCollectionSourceResolver @Inject constructor(
     private suspend fun requireKey(): String =
         apiKeys.key().ifBlank { throw TmdbNoKeyException(string(R.string.tmdb_needs_key)) }
 
-    fun resolve(source: TmdbCollectionSource, page: Int = 1): Flow<NetworkResult<CatalogRow>> = flow {
+    /**
+     * [hideUnreleased] (the Hide unreleased setting): a discover query asks only for titles dated up to today, or up
+     * to its own end date when that is earlier. The caller still filters the page, but a Recent sort would otherwise open on pages of
+     * future titles and filter down to nothing (Spec 218 L11-08).
+     */
+    fun resolve(
+        source: TmdbCollectionSource,
+        page: Int = 1,
+        hideUnreleased: Boolean = false
+    ): Flow<NetworkResult<CatalogRow>> = flow {
         emit(NetworkResult.Loading)
         // Spec 64 D1/D5: TMDB titles carry no US rating here, so a capped profile gets an
         // empty last page and no TMDB request.
@@ -76,7 +88,7 @@ class TmdbCollectionSourceResolver @Inject constructor(
                     TmdbCollectionSourceType.DIRECTOR -> resolvePersonCredits(source, language)
                     TmdbCollectionSourceType.COMPANY,
                     TmdbCollectionSourceType.NETWORK,
-                    TmdbCollectionSourceType.DISCOVER -> resolveDiscover(source, language, page)
+                    TmdbCollectionSourceType.DISCOVER -> resolveDiscover(source, language, page, hideUnreleased)
                 }
                 // Spec 117 P6: the content filter's one-shot gate (P5); a broken pack file throws
                 // into the Error below, never an unfiltered row.
@@ -110,14 +122,18 @@ class TmdbCollectionSourceResolver @Inject constructor(
 
     suspend fun searchCompanies(query: String): List<TmdbCompanySearchResult> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
-        tmdbApi.searchCompanies(requireKey(), query.trim()).body()?.results.orEmpty()
+        tmdbApi.searchCompanies(requireKey(), query.trim()).searchBody()?.results.orEmpty()
     }
 
     suspend fun searchCollections(query: String): List<TmdbCollectionSearchResult> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
         val language = tmdbSettingsDataStore.settings.first().language
-        tmdbApi.searchCollections(requireKey(), query.trim(), language).body()?.results.orEmpty()
+        tmdbApi.searchCollections(requireKey(), query.trim(), language).searchBody()?.results.orEmpty()
     }
+
+    /** A refused search (429, 5xx) throws, so the editor shows an error and not "No results". */
+    private fun <T> Response<T>.searchBody(): T? =
+        if (isSuccessful) body() else error(string(R.string.tmdb_error_load_source))
 
     suspend fun listImportMetadata(id: Int): TmdbSourceImportMetadata = withContext(Dispatchers.IO) {
         val language = tmdbSettingsDataStore.settings.first().language
@@ -240,14 +256,26 @@ class TmdbCollectionSourceResolver @Inject constructor(
         )
     }
 
-    private suspend fun resolveDiscover(source: TmdbCollectionSource, language: String, page: Int): CatalogRow {
+    private suspend fun resolveDiscover(
+        source: TmdbCollectionSource,
+        language: String,
+        page: Int,
+        hideUnreleased: Boolean
+    ): CatalogRow {
         val mediaType = if (source.sourceType == TmdbCollectionSourceType.NETWORK) {
             TmdbCollectionMediaType.TV
         } else {
             source.mediaType
         }
         val filters = source.filters
-        val today = LocalDate.now().toString()
+        val capAtToday = hideUnreleased || source.sourceType == TmdbCollectionSourceType.NETWORK
+        val today = LocalDate.now()
+        val ownEnd = filters.releaseDateLte?.takeIf { it.isNotBlank() }
+        val latestDate = when {
+            ownEnd == null -> if (capAtToday) today.toString() else null
+            hideUnreleased && ownEnd.isDateAfter(today) -> today.toString()
+            else -> ownEnd
+        }
         val response = when (mediaType) {
             TmdbCollectionMediaType.MOVIE -> tmdbApi.discoverMovies(
                 apiKey = requireKey(),
@@ -258,7 +286,7 @@ class TmdbCollectionSourceResolver @Inject constructor(
                     TmdbCollectionSourceType.COMPANY -> source.tmdbId?.toString()
                     else -> filters.withCompanies
                 },
-                releaseDateLte = filters.releaseDateLte,
+                releaseDateLte = latestDate,
                 voteCountGte = filters.voteCountGte,
                 withGenres = filters.withGenres,
                 releaseDateGte = filters.releaseDateGte,
@@ -291,7 +319,7 @@ class TmdbCollectionSourceResolver @Inject constructor(
                     TmdbCollectionSourceType.NETWORK -> source.tmdbId?.toString()
                     else -> filters.withNetworks
                 },
-                firstAirDateLte = filters.releaseDateLte ?: if (source.sourceType == TmdbCollectionSourceType.NETWORK) today else null,
+                firstAirDateLte = latestDate,
                 withStatus = if (source.sourceType == TmdbCollectionSourceType.NETWORK) "0|3|4" else null,
                 voteCountGte = filters.voteCountGte,
                 withGenres = filters.withGenres,
@@ -320,6 +348,13 @@ class TmdbCollectionSourceResolver @Inject constructor(
             hasMore = (response.page ?: page) < (response.totalPages ?: page) && items.isNotEmpty(),
             items = items
         )
+    }
+
+    /** False for text that is no date: the end date is a free-text field. */
+    private fun String.isDateAfter(day: LocalDate): Boolean = try {
+        LocalDate.parse(trim()).isAfter(day)
+    } catch (_: DateTimeParseException) {
+        false
     }
 
     private fun row(source: TmdbCollectionSource, page: Int, hasMore: Boolean, items: List<MetaPreview>): CatalogRow {

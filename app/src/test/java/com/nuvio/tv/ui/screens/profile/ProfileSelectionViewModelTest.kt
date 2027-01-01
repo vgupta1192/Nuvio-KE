@@ -7,7 +7,9 @@ import com.nuvio.tv.core.profile.DpadCombo
 import com.nuvio.tv.core.profile.DpadDirection
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.profile.PinLockouts
+import com.nuvio.tv.core.profile.PinVerifyOutcome
 import com.nuvio.tv.core.sync.ProfileSyncService
+import com.nuvio.tv.core.sync.SetProfilePinResult
 import com.nuvio.tv.data.local.ContentFilterRead
 import com.nuvio.tv.data.local.DpadUnlockState
 import com.nuvio.tv.data.local.MyPhotosStore
@@ -15,6 +17,7 @@ import com.nuvio.tv.data.local.ProfileLockStateDataStore
 import com.nuvio.tv.data.local.ProfileLookStore
 import com.nuvio.tv.data.local.ProfileContentFilterStore
 import com.nuvio.tv.data.local.ProfileRatingCapStore
+import com.nuvio.tv.data.local.ThemeDataStore
 import com.nuvio.tv.domain.contentfilter.ContentFilterSettings
 import com.nuvio.tv.domain.contentfilter.FilterPack
 import com.nuvio.tv.domain.model.ContentRatingCap
@@ -23,8 +26,13 @@ import com.nuvio.tv.domain.model.ProfileLookEntry
 import com.nuvio.tv.domain.model.ProfileLookPick
 import com.nuvio.tv.data.remote.supabase.AvatarRepository
 import com.nuvio.tv.data.remote.supabase.ProfileBackgroundRepository
+import com.nuvio.tv.data.remote.supabase.SupabaseProfilePinVerifyResult
 import com.nuvio.tv.domain.model.UserProfile
+import com.nuvio.tv.livetv.data.LiveChannelChoice
+import com.nuvio.tv.livetv.data.LiveChannelLimit
 import com.nuvio.tv.livetv.data.LiveTvUserStore
+import com.nuvio.tv.livetv.data.ProfileLiveChannelsStore
+import com.nuvio.tv.livetv.ui.LiveChannelCatalogSource
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -37,9 +45,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -62,6 +73,9 @@ class ProfileSelectionViewModelTest {
     private val myPhotosStore = mockk<MyPhotosStore>(relaxed = true)
     private val ratingCapStore = mockk<ProfileRatingCapStore>(relaxed = true)
     private val contentFilterStore = mockk<ProfileContentFilterStore>(relaxed = true)
+    private val liveChannelsStore = mockk<ProfileLiveChannelsStore>(relaxed = true)
+    private val themeDataStore = mockk<ThemeDataStore>(relaxed = true)
+    private val catalogSource = mockk<LiveChannelCatalogSource>(relaxed = true)
     private val activeContentFilter = mockk<ActiveContentFilter>(relaxed = true)
 
     private val sequence = listOf(
@@ -90,9 +104,13 @@ class ProfileSelectionViewModelTest {
             myPhotosStore = myPhotosStore,
             ratingCapStore = ratingCapStore,
             contentFilterStore = contentFilterStore,
+            liveChannelsStore = liveChannelsStore,
+            themeDataStore = themeDataStore,
+            channelCatalog = { catalogSource },
             activeContentFilter = activeContentFilter,
             ownTagSearch = OwnTagSearch(MutableStateFlow(null)) { _, _ -> null },
-            photoUploadStarter = mockk(relaxed = true)
+            photoUploadStarter = mockk(relaxed = true),
+            authManager = mockk(relaxed = true)
         )
     }
 
@@ -138,6 +156,76 @@ class ProfileSelectionViewModelTest {
         // the argument order) into DpadCombo.verify.
         val hashUnderOtherSalt = DpadCombo.hash(sequence, DpadCombo.generateSalt())
         assertEquals(false, verdictFor(storedCombo().copy(comboHash = hashUnderOtherSalt), sequence))
+    }
+
+    @Test
+    fun `a profile removed meanwhile does not open, one still there does (Spec 220 D13)`() = runTest {
+        coEvery { profileManager.setActiveProfile(2) } returns true
+        coEvery { profileManager.setActiveProfile(3) } returns false
+        val viewModel = viewModelWith(DpadUnlockState())
+        val opened = mutableListOf<Int>()
+        viewModel.selectProfile(3) { opened += 3 }
+        advanceUntilIdle()
+        assertEquals(emptyList<Int>(), opened)
+        viewModel.selectProfile(2) { opened += 2 }
+        advanceUntilIdle()
+        assertEquals(listOf(2), opened)
+    }
+
+    private fun verify(unlocked: Boolean, retryAfter: Int = 0) =
+        Result.success(SupabaseProfilePinVerifyResult(unlocked = unlocked, retryAfterSeconds = retryAfter))
+
+    @Test
+    fun `Remove PIN tells a wrong PIN, a lockout and a lost connection apart (Spec 202 L9-05)`() = runTest {
+        val lost = Result.failure<SupabaseProfilePinVerifyResult>(java.io.IOException("offline"))
+        coEvery { profileSyncService.verifyProfilePin(2, "1234") } returnsMany
+            listOf(lost, verify(false), verify(false, retryAfter = 30), verify(true), verify(true))
+        coEvery { profileSyncService.clearProfilePin(2, "1234") } returnsMany
+            listOf(Result.failure(java.io.IOException("offline")), Result.success(Unit))
+        val viewModel = viewModelWith(DpadUnlockState())
+        val outcomes = mutableListOf<PinVerifyOutcome>()
+        repeat(4) {
+            viewModel.removeProfilePin(2, "1234") { outcomes += it }
+            advanceUntilIdle()
+        }
+        // Not reached, wrong, locked out, and right but the removal failed: the lock stays on.
+        assertEquals(
+            listOf(PinVerifyOutcome.Failed, PinVerifyOutcome.Wrong, PinVerifyOutcome.LockedOut(30), PinVerifyOutcome.Failed),
+            outcomes
+        )
+        coVerify(exactly = 1) { profileSyncService.clearProfilePin(any(), any()) }
+        coVerify(exactly = 0) { profileLockStateDataStore.setPinEnabled(any(), any()) }
+
+        viewModel.removeProfilePin(2, "1234") { outcomes += it }
+        advanceUntilIdle()
+        assertEquals(PinVerifyOutcome.Unlocked, outcomes.last())
+        coVerify(exactly = 1) { profileLockStateDataStore.setPinEnabled(2, false) }
+    }
+
+    @Test
+    fun `a PIN set or removed as the screen closes still reaches this TV's lock (Spec 202 L9-07)`() = runTest {
+        coEvery { profileSyncService.setProfilePin(2, "1234", null) } coAnswers {
+            delay(1_000)
+            SetProfilePinResult.Success
+        }
+        val setting = viewModelWith(DpadUnlockState())
+        setting.setProfilePin(2, "1234") { }
+        runCurrent() // The request is out; Back closes the screen before the answer.
+        setting.viewModelScope.cancel()
+        advanceUntilIdle()
+        coVerify(exactly = 1) { profileLockStateDataStore.setPinEnabled(2, true) }
+
+        coEvery { profileSyncService.verifyProfilePin(2, "1234") } coAnswers {
+            delay(1_000)
+            verify(true)
+        }
+        coEvery { profileSyncService.clearProfilePin(2, "1234") } returns Result.success(Unit)
+        val removing = viewModelWith(DpadUnlockState())
+        removing.removeProfilePin(2, "1234") { }
+        runCurrent() // The request is out; Back closes the screen before the answer.
+        removing.viewModelScope.cancel()
+        advanceUntilIdle()
+        coVerify(exactly = 1) { profileLockStateDataStore.setPinEnabled(2, false) }
     }
 
     @Test
@@ -255,6 +343,22 @@ class ProfileSelectionViewModelTest {
         assertEquals(listOf("write 4", "result true", "write 5", "result true", "result false"), events)
     }
 
+    /** Spec 222 X3-05: a reused id must not open in a former profile's language. */
+    @Test
+    fun `a new profile starts without a language, and a failed clear keeps it saved`() = runTest {
+        coEvery { profileManager.createProfile(any(), any(), any(), any()) } returnsMany listOf(created(4), created(5), null)
+        val events = mutableListOf<String>()
+        coEvery { themeDataStore.setProfileLanguageTag(null, 4) } coAnswers { events += "clear 4" }
+        coEvery { themeDataStore.setProfileLanguageTag(null, 5) } throws IOException("full")
+        val viewModel = viewModelWith(DpadUnlockState())
+        repeat(3) {
+            viewModel.createProfile("Kids", "#1E88E5") { events += "result $it" }
+            advanceUntilIdle()
+        }
+        assertEquals(listOf("clear 4", "result true", "result true", "result false"), events)
+        coVerify(exactly = 2) { themeDataStore.setProfileLanguageTag(any(), any()) }
+    }
+
     @Test
     fun `update writes the look entry before the result and the push, never for a vanished profile`() = runTest {
         val sara = UserProfile(id = 2, name = "Sara", avatarColorHex = "#C2185B", avatarId = "kira")
@@ -359,7 +463,7 @@ class ProfileSelectionViewModelTest {
         advanceUntilIdle()
         val pending = viewModel.ratingCapById.value
         assertFalse(ratingCapLoaded(3, pending))
-        assertFalse(showAddProfile(true, managedByPrimary = false, profiles = list.value, caps = pending))
+        assertFalse(showAddProfile(true, managedByPrimary = false, profiles = list.value, caps = pending, channelLimits = list.value.associate { it.id to LiveChannelLimit.None }))
         noorCap.emit(null)
         advanceUntilIdle()
         assertTrue(ratingCapLoaded(3, viewModel.ratingCapById.value))
@@ -492,6 +596,58 @@ class ProfileSelectionViewModelTest {
             events
         )
         coVerify(exactly = 2) { ratingCapStore.write(3, any()) }
+    }
+
+    @Test
+    fun `the channel limit is always written for a new id and on an edit that passes it, before the result (Spec 220 D10)`() = runTest {
+        coEvery { profileManager.createProfile(any(), any(), any(), any()) } returnsMany listOf(created(4), created(5), null)
+        val zayn = UserProfile(id = 3, name = "Zayn", avatarColorHex = "#E8743B")
+        coEvery { profileManager.updateProfile(zayn) } returnsMany listOf(true, true, false)
+        val events = mutableListOf<String>()
+        coEvery { liveChannelsStore.write(any(), any()) } coAnswers {
+            val choice = secondArg<LiveChannelChoice>()
+            events += "channels ${firstArg<Int>()} ${choice.limited} ${choice.categories}"
+            firstArg<Int>() == 4
+        }
+        val kids = LiveChannelChoice(limited = true, categories = setOf("kids"))
+        val notSaved = { events += "not saved"; Unit }
+        val viewModel = viewModelWith(DpadUnlockState())
+        // No limit is written too: it clears a reused id's stale one.
+        viewModel.createProfile("Kids", "#1E88E5", null, onLiveChannelsNotSaved = notSaved) { events += "result $it" }
+        advanceUntilIdle()
+        viewModel.createProfile("Noor", "#1E88E5", null, liveChannels = kids, onLiveChannelsNotSaved = notSaved) { events += "result $it" }
+        advanceUntilIdle()
+        viewModel.createProfile("Gone", "#1E88E5", null, liveChannels = kids, onLiveChannelsNotSaved = notSaved) { events += "result $it" }
+        advanceUntilIdle()
+        viewModel.updateProfile(zayn, onLiveChannelsNotSaved = notSaved) { events += "result $it" }
+        advanceUntilIdle()
+        viewModel.updateProfile(zayn, liveChannels = kids, onLiveChannelsNotSaved = notSaved) { events += "result $it" }
+        advanceUntilIdle()
+        viewModel.updateProfile(zayn, liveChannels = kids, onLiveChannelsNotSaved = notSaved) { events += "result $it" }
+        advanceUntilIdle()
+        assertEquals(
+            listOf(
+                "channels 4 false []", "result true", "channels 5 true [kids]", "result true", "not saved", "result false",
+                "result true", "channels 3 true [kids]", "result true", "not saved", "result false"
+            ),
+            events
+        )
+    }
+
+    @Test
+    fun `the home's channels are read only while the editor asks`() = runTest {
+        var reads = 0
+        every { catalogSource.catalog } answers { reads++; flowOf(mockk()) }
+        val viewModel = viewModelWith(DpadUnlockState())
+        advanceUntilIdle()
+        assertEquals(0, reads)
+        val page = launch { viewModel.liveChannelCatalog.collect {} }
+        runCurrent()
+        assertEquals(1, reads)
+        assertTrue(viewModel.liveChannelCatalog.value != null)
+        page.cancel()
+        advanceUntilIdle()
+        assertEquals(null, viewModel.liveChannelCatalog.value)
     }
 
     @Test

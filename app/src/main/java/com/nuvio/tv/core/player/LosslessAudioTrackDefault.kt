@@ -18,7 +18,9 @@ import kotlinx.coroutines.flow.update
  *   5. the engine's own default.
  *
  * Language rule: the lossless preference is applied strictly *within* the
- * language-preferred candidate set (the first preferred language that has any track).
+ * language-preferred candidate set (the first preferred language that has a track other
+ * than a commentary; A8 Y3-14, ysosrs 92bc47a1d). When nothing lossless qualifies and the
+ * engine landed on a commentary, the main track is chosen instead ([pickInsteadOfCommentary]).
  * When that set has no provably-lossless member, the engine's pick stands — a lossless
  * track is never chosen over the user's language. Only when no track matches any
  * preferred language does the whole set become the candidate pool.
@@ -92,13 +94,7 @@ internal object LosslessAudioTrackDefault {
     ): Int? {
         if (tracks.isEmpty()) return null
 
-        // Candidate pool: the first preferred language that has any track; if no
-        // preferred language matches anything, the whole set.
-        val pool = preferredLanguages
-            .asSequence()
-            .map { lang -> tracks.filter { languageMatches(it.language, lang) } }
-            .firstOrNull { it.isNotEmpty() }
-            ?: tracks
+        val pool = languagePool(tracks, preferredLanguages, languageMatches)
 
         val ranked = pool.mapNotNull { track ->
             losslessTier(track.codec, track.name)?.let { tier -> track to tier }
@@ -111,18 +107,48 @@ internal object LosslessAudioTrackDefault {
             .toSortedMap(compareByDescending { it })
         for ((_, tierTracks) in byTierDesc) {
             val clean = tierTracks.filterNot { isCommentaryLike(it.name) }
-            if (clean.isNotEmpty()) {
-                return clean
-                    .sortedWith(
-                        compareByDescending<TrackInfo> { it.channelCount ?: 0 }
-                            .thenBy { it.index }
-                    )
-                    .first()
-                    .index
-            }
+            if (clean.isNotEmpty()) return mostChannels(clean)
         }
         return null
     }
+
+    /**
+     * Index of a main track to use instead of the engine's pick when that pick is a
+     * commentary, or null when the engine's pick should stand. Only used when
+     * [pickDefaultIndex] found nothing lossless.
+     */
+    fun pickInsteadOfCommentary(
+        tracks: List<TrackInfo>,
+        selectedIndex: Int,
+        preferredLanguages: List<String>,
+        languageMatches: (String?, String) -> Boolean
+    ): Int? {
+        val selected = tracks.firstOrNull { it.index == selectedIndex } ?: return null
+        if (!isCommentaryLike(selected.name)) return null
+        val clean = tracks.filterNot { isCommentaryLike(it.name) }
+        if (clean.isEmpty()) return null
+        return mostChannels(languagePool(clean, preferredLanguages, languageMatches))
+    }
+
+    /** The first preferred language with a track other than a commentary; else the whole set. */
+    private fun languagePool(
+        tracks: List<TrackInfo>,
+        preferredLanguages: List<String>,
+        languageMatches: (String?, String) -> Boolean
+    ): List<TrackInfo> = preferredLanguages
+        .asSequence()
+        .map { lang -> tracks.filter { languageMatches(it.language, lang) && !isCommentaryLike(it.name) } }
+        .firstOrNull { it.isNotEmpty() }
+        ?: tracks
+
+    private fun mostChannels(tracks: List<TrackInfo>): Int =
+        tracks
+            .sortedWith(
+                compareByDescending<TrackInfo> { it.channelCount ?: 0 }
+                    .thenBy { it.index }
+            )
+            .first()
+            .index
 }
 
 /**
@@ -144,15 +170,15 @@ internal fun PlayerRuntimeController.applyLosslessAudioDefaultIfUnset(
 
     trackSelection.losslessAudioDefaultAppliedForStream = true
 
-    val pick = LosslessAudioTrackDefault.pickDefaultIndex(
-        tracks = audioTracks,
-        preferredLanguages = mpvPreferredAudioLanguages,
-        languageMatches = { trackLanguage, preferred ->
-            PlayerSubtitleUtils.matchesLanguageCode(trackLanguage, preferred)
-        }
-    )
+    val languageMatches = { trackLanguage: String?, preferred: String ->
+        PlayerSubtitleUtils.matchesLanguageCode(trackLanguage, preferred)
+    }
     val selectedIndex = audioTracks.indexOfFirst { it.isSelected }
         .takeIf { it >= 0 } ?: _uiState.value.selectedAudioTrackIndex
+    val pick = LosslessAudioTrackDefault.pickDefaultIndex(audioTracks, mpvPreferredAudioLanguages, languageMatches)
+        ?: LosslessAudioTrackDefault.pickInsteadOfCommentary(
+            audioTracks, selectedIndex, mpvPreferredAudioLanguages, languageMatches
+        )
     if (pick == null || pick == selectedIndex) {
         return
     }

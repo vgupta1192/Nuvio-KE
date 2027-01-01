@@ -112,7 +112,11 @@ internal fun SubtitleDelayStrip(
     }
 }
 
-/** Track, zero mark (at 0 ms) and the ringed knob; the knob glows while focused. Both mirror in RTL. */
+/**
+ * Track, zero mark (at 0 ms) and the ringed knob; the knob glows while focused. Drawn left to right in every
+ * language, like the seek bar: the timing keys stay physical (Right adds delay), so the knob moves the way the
+ * key points (Spec 192 D13, sheet SD1).
+ */
 @Composable
 private fun DelaySlider(fraction: Float, focused: Boolean, glow: () -> Color) {
     val tokens = NuvioTheme.marquee.playerPanel
@@ -128,7 +132,6 @@ private fun DelaySlider(fraction: Float, focused: Boolean, glow: () -> Color) {
             )
             .height(tokens.sliderHeight)
     ) {
-        val rtl = layoutDirection == LayoutDirection.Rtl
         val trackHeight = tokens.sliderTrackHeight.toPx()
         drawRoundRect(
             color = tokens.sliderTrack,
@@ -136,7 +139,7 @@ private fun DelaySlider(fraction: Float, focused: Boolean, glow: () -> Color) {
             size = Size(size.width, trackHeight),
             cornerRadius = CornerRadius(trackHeight / 2f)
         )
-        fun xOf(f: Float) = size.width * (if (rtl) 1f - f else f)
+        fun xOf(f: Float) = size.width * f
         val markWidth = tokens.zeroMarkWidth.toPx()
         val markHeight = tokens.zeroMarkHeight.toPx()
         drawRoundRect(

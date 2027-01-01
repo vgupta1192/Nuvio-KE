@@ -6,6 +6,7 @@ import com.nuvio.tv.core.backup.BackupFixtures.gunzip
 import com.nuvio.tv.core.backup.BackupFixtures.gzip
 import com.nuvio.tv.core.backup.BackupFixtures.header
 import com.nuvio.tv.core.backup.BackupFixtures.read
+import com.nuvio.tv.data.local.ArtworkPickStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -46,6 +47,17 @@ class BackupCodecTest {
         assertEquals(BackupFixtures.entries().size, sections.size)
         assertTrue(sections.all { it.startsWith("{\"type\":\"entry\"") })
         assertTrue(text.endsWith("\n"))
+    }
+
+    @Test
+    fun `six profiles' artwork lists at their longest go into one backup and come back`() {
+        // Many quotes, which double inside the backup's string, as a title with a made poster has.
+        val title = """{"keys":["tt3521164"],"posterMade":{"image":{"kind":"colour","colour":2},"zoom":100,"x":0,"y":0,"title":{"kind":"text"}}}"""
+        val list = generateSequence { title }.take(ArtworkPickStore.MAX_STORED_CHARS / (title.length + 1)).joinToString(",", "[", "]")
+        assertTrue(list.length in ArtworkPickStore.MAX_STORED_CHARS * 9 / 10..ArtworkPickStore.MAX_STORED_CHARS)
+        val body = BackupBody((1..6).map { BackupEntry.Prefs(ArtworkPickStore.FEATURE, it, mapOf("titles" to BackupValue.Str(list))) })
+        val header = header(profiles = (1..6).map { BackupProfile(it, "Profile $it", usesPrimaryAddons = false) })
+        assertEquals(BackupReadResult.Ok(header, body), read(bytes(header, body)))
     }
 
     @Test

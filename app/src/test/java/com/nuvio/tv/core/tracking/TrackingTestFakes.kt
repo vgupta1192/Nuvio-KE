@@ -99,12 +99,20 @@ internal class FakeScrobbler(
     private val failure: Throwable? = null
 ) : TrackingScrobbler {
     val calls = mutableListOf<Pair<TrackingScrobbleAction, TrackingScrobbleEvent>>()
+    val profileIds = mutableListOf<Int>()
 
-    override suspend fun scrobble(action: TrackingScrobbleAction, event: TrackingScrobbleEvent) {
+    override suspend fun scrobble(profileId: Int, action: TrackingScrobbleAction, event: TrackingScrobbleEvent) {
         calls += action to event
+        profileIds += profileId
         failure?.let { throw it }
     }
 }
+
+/** Every profile has the accounts [registry] shows as connected, unless the test says otherwise. */
+internal fun scrobbleCoordinator(
+    registry: TrackingProviderRegistry,
+    isConnected: suspend (profileId: Int, id: TrackingProviderId) -> Boolean = { _, id -> id in registry.connectedProviderIds() }
+) = TrackingScrobbleCoordinator(registry, isConnected)
 
 internal fun movieEvent(progress: Double = 40.0, skipped: Set<TrackingProviderId> = emptySet()) = TrackingScrobbleEvent(
     media = buildTrackingMediaReference(contentType = "movie", parentMetaId = "tt0133093", title = "The Matrix"),

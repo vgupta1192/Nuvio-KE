@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import javax.inject.Inject
@@ -22,10 +23,29 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** What a My photo is for, at the exact size the phone sends (Spec 44 D6): a 512x512 avatar or a 1920x1080 background. */
-enum class MyPhotoKind(val prefix: String, val width: Int, val height: Int) {
-    Avatar("avatar", 512, 512),
-    Background("background", 1920, 1080)
+/**
+ * Photos that share one [MyPhotosStore.CAP]: the profile editor lists and counts only its own, the poster maker only
+ * its own (Spec 212 H3). [maxBytes] is the largest file: poster photos are kept small so a backup can hold them (H2).
+ */
+enum class MyPhotoGroup(val maxBytes: Int) {
+    Profile(3 * 1024 * 1024),
+    Poster(300 * 1024)
+}
+
+/**
+ * What a My photo is for, at the exact size the phone sends (Spec 44 D6, Spec 212 H2). [prefix] starts the file name:
+ * lower-case letters only.
+ */
+enum class MyPhotoKind(val prefix: String, val width: Int, val height: Int, val group: MyPhotoGroup) {
+    Avatar("avatar", 512, 512, MyPhotoGroup.Profile),
+    Background("background", 1920, 1080, MyPhotoGroup.Profile),
+    /** For a made poster (`PosterImage.Photo`), upright and wide. */
+    Poster("poster", 800, 1200, MyPhotoGroup.Poster),
+    Landscape("landscape", 1280, 720, MyPhotoGroup.Poster);
+
+    companion object {
+        fun of(group: MyPhotoGroup): Set<MyPhotoKind> = entries.filterTo(LinkedHashSet()) { it.group == group }
+    }
 }
 
 /** One photo in My photos; [id] is the file name without `.jpg` and is never reused. */
@@ -33,7 +53,7 @@ data class MyPhoto(val id: String, val kind: MyPhotoKind, val addedAt: Instant, 
 
 sealed interface MyPhotoAddResult {
     data class Added(val photo: MyPhoto) : MyPhotoAddResult
-    /** At [MyPhotosStore.CAP] (D5): remove one first. */
+    /** Its group is at [MyPhotosStore.CAP] (D5): remove one first. */
     data object Full : MyPhotoAddResult
     data object Failed : MyPhotoAddResult
 }
@@ -41,7 +61,7 @@ sealed interface MyPhotoAddResult {
 /**
  * The shared My photos gallery (Spec 44 D4/D5, Design "My photos store"): every profile on this TV
  * picks from it, nothing is synced. The folder is the index: `<kind>-<addedAtMillis>-<uuid>.jpg`,
- * listed newest first, at most [CAP] files. An add writes `<name>.tmp` then renames, so a crash
+ * listed newest first, at most [CAP] files a [MyPhotoGroup]. An add writes `<name>.tmp` then renames, so a crash
  * leaves only a `.tmp` that the next load deletes. Remove deletes the file; a look entry naming
  * it resolves to the synced value (no sweep). Sign-out deletes everything ([deleteAll], D8).
  */
@@ -57,10 +77,19 @@ class MyPhotosStore internal constructor(
 
     private val io = ioDispatcher
     private val mutex = Mutex()
+    // Every photo, newest first; null until read. Under [mutex].
+    private var listed: List<MyPhoto>? = null
     private val _photos = MutableStateFlow<List<MyPhoto>?>(null)
+    private val _posterPhotos = MutableStateFlow<List<MyPhoto>?>(null)
 
-    /** Newest first; null until the folder has been read (an editor must wait, or it would drop a photo pick). */
+    /**
+     * The profile photos, newest first; null until the folder has been read (an editor must wait, or it would drop a
+     * photo pick).
+     */
     val photos: StateFlow<List<MyPhoto>?> = _photos.asStateFlow()
+
+    /** The poster maker's photos, in the same way (Spec 212 H3). */
+    val posterPhotos: StateFlow<List<MyPhoto>?> = _posterPhotos.asStateFlow()
 
     init {
         CoroutineScope(SupervisorJob() + io).launch { load() }
@@ -72,28 +101,40 @@ class MyPhotosStore internal constructor(
      */
     internal suspend fun load() = mutex.withLock {
         withContext(io) {
-            _photos.value = try {
+            val found = try {
                 dir.listFiles { file -> file.name.endsWith(TMP_SUFFIX) }?.forEach { it.delete() }
                 scan()
             } catch (e: SecurityException) {
                 Log.w(TAG, "My photos not readable: ${e.javaClass.simpleName}")
                 emptyList()
             }
+            publish(found)
         }
     }
 
-    /** Adds [jpeg] as a [kind] photo: [MyPhotoAddResult.Full] at the cap, Failed when it cannot be written. */
+    private fun publish(all: List<MyPhoto>) {
+        listed = all
+        _photos.value = all.filter { it.kind.group == MyPhotoGroup.Profile }
+        _posterPhotos.value = all.filter { it.kind.group == MyPhotoGroup.Poster }
+    }
+
+    /** Adds [jpeg] as a [kind] photo: [MyPhotoAddResult.Full] at the cap, Failed when too large or it cannot be written. */
     suspend fun add(kind: MyPhotoKind, jpeg: ByteArray): MyPhotoAddResult = mutex.withLock {
         withContext(io) {
-            val current = _photos.value ?: scan()
-            if (current.size >= CAP) return@withContext MyPhotoAddResult.Full
+            val current = listed ?: scan()
+            if (current.count { it.kind.group == kind.group } >= CAP) return@withContext MyPhotoAddResult.Full
+            if (jpeg.size > kind.group.maxBytes) return@withContext MyPhotoAddResult.Failed
             val addedAt = clock.now()
             val id = "${kind.prefix}-${addedAt.toEpochMilliseconds()}-${UUID.randomUUID()}"
             val file = File(dir, "$id$JPG")
             val tmp = File(dir, "$id$JPG$TMP_SUFFIX")
             try {
                 if (!dir.isDirectory && !dir.mkdirs()) throw IOException("no folder")
-                tmp.writeBytes(jpeg)
+                FileOutputStream(tmp).use {
+                    it.write(jpeg)
+                    // On the disk before it has its name: a TV unplugged now must not keep an empty photo.
+                    it.fd.sync()
+                }
                 if (!tmp.renameTo(file)) throw IOException("rename failed")
             } catch (e: IOException) {
                 tmp.delete()
@@ -102,7 +143,7 @@ class MyPhotosStore internal constructor(
             }
             // Millisecond precision, as a later scan parses it from the name: in-memory and reloaded lists stay equal.
             val photo = MyPhoto(id, kind, Instant.fromEpochMilliseconds(addedAt.toEpochMilliseconds()), file)
-            _photos.value = listOf(photo) + current
+            publish(listOf(photo) + current)
             MyPhotoAddResult.Added(photo)
         }
     }
@@ -110,10 +151,10 @@ class MyPhotosStore internal constructor(
     /** Deletes photo [id] (only an id the store listed); false when it is unknown or the file stays. */
     suspend fun remove(id: String): Boolean = mutex.withLock {
         withContext(io) {
-            val current = _photos.value ?: scan()
+            val current = listed ?: scan()
             val photo = current.firstOrNull { it.id == id } ?: return@withContext false
             if (photo.file.exists() && !photo.file.delete()) return@withContext false
-            _photos.value = current - photo
+            publish(current - photo)
             true
         }
     }
@@ -126,7 +167,7 @@ class MyPhotosStore internal constructor(
     suspend fun deleteAll() = mutex.withLock {
         withContext(io) {
             val deleted = dir.deleteRecursively()
-            _photos.value = scan()
+            publish(scan())
             if (!deleted) throw IOException("My photos not fully deleted")
         }
     }
@@ -148,7 +189,7 @@ class MyPhotosStore internal constructor(
         private const val TAG = "MyPhotosStore"
         /** Under `filesDir`. */
         const val DIR_NAME = "my_photos"
-        /** D5: avatars and backgrounds together. */
+        /** D5, Spec 212 D9: of one [MyPhotoGroup], its kinds together. */
         const val CAP = 12
         private const val JPG = ".jpg"
         private const val TMP_SUFFIX = ".tmp"

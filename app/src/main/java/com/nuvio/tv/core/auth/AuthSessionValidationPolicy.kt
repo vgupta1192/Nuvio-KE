@@ -9,10 +9,25 @@ internal fun isInvalidRemoteSessionResponse(
     statusCode: Int?,
     message: String
 ): Boolean {
-    if (statusCode == 401) return true
+    if (isAppKeyRefusedMessage(message)) return false
     val normalizedMessage = message.lowercase()
+    if (statusCode == 401) return true
     return INVALID_REMOTE_SESSION_MARKERS.any(normalizedMessage::contains)
 }
+
+/**
+ * The server refused the app's own key (a rotated or missing anon key), which says nothing about this
+ * account's session: such a 401 must not sign out and wipe the box (A8 Y6-1, ysosrs e34ee509f).
+ */
+internal fun isAppKeyRefusedMessage(message: String): Boolean {
+    val normalized = message.lowercase()
+    return APP_KEY_REFUSED_MARKERS.any(normalized::contains)
+}
+
+private val APP_KEY_REFUSED_MARKERS = listOf(
+    "invalid api key",
+    "no api key found"
+)
 
 /** Classifies a refresh-token response body or failure cause messages. */
 internal fun isInvalidAuthSessionMessage(message: String): Boolean {

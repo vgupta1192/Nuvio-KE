@@ -71,6 +71,9 @@ data class EpgSnapshot(
     }
 }
 
+/** free-epg.de's "No Data" filler title: a gap in the guide, never a programme (Specs 67, 220 L13-04). */
+fun isNoDataTitle(title: String): Boolean = title.trim().equals("No Data", ignoreCase = true)
+
 private fun EpgProgramme.shifted(ms: Long): EpgProgramme =
     if (ms == 0L) this else copy(startMs = startMs + ms, stopMs = stopMs + ms)
 
@@ -81,7 +84,8 @@ private fun EpgProgramme.shifted(ms: Long): EpgProgramme =
  * relied on; only programmes inside the look-ahead window are kept, so memory follows the window,
  * not the file. Subset read: `channel{id, display-name, icon}`,
  * `programme{start, stop, channel, title, category, live}`. Programmes without `stop` are dropped
- * (both D5 sources carry it).
+ * (both D5 sources carry it), and so is "No Data" filler ([isNoDataTitle]). A bare `&` is read as text
+ * ([BareAmpersandInputStream]); any other malformed XML ends the parse, incomplete.
  *
  * [newParser] is `android.util.Xml::newPullParser` in the app; JVM tests pass kxml2's parser.
  * [maxProgrammesPerChannel] bounds each channel's in-window list: the default fits the now/next
@@ -127,7 +131,7 @@ class XmltvNowNextParser(
         try {
             val parser = newParser()
             runCatching { parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false) }
-            parser.setInput(openGuarded(input, maxInputBytes), null)
+            parser.setInput(BareAmpersandInputStream(openGuarded(input, maxInputBytes)), null)
             var event = parser.eventType
             while (event != XmlPullParser.END_DOCUMENT) {
                 if (event == XmlPullParser.END_TAG && parser.depth == 1) rootClosed = true
@@ -194,7 +198,9 @@ class XmltvNowNextParser(
             else -> slots[channel] ?: if (slots.size < MAX_CHANNELS) Slot().also { slots[channel] = it } else null
         }
         val start = slot?.let { parseXmltvTime(parser.getAttributeValue(null, "start")) }
-        val stop = start?.let { parseXmltvTime(parser.getAttributeValue(null, "stop")) }
+        // A later after-window programme is never kept whatever its stop (Spec 179 P205): skip before parsing it.
+        val unwantedLater = slot != null && start != null && start >= windowEnd && (slot.afterWindow?.startMs ?: Long.MAX_VALUE) <= start
+        val stop = start?.takeUnless { unwantedLater }?.let { parseXmltvTime(parser.getAttributeValue(null, "stop")) }
         if (slot == null || start == null || stop == null || stop <= start || stop <= windowStart) {
             skipElement(parser)
             return
@@ -203,12 +209,13 @@ class XmltvNowNextParser(
         // or the single first-after-window slot. -1 = append; null = not wanted.
         val list = slot.inWindow
         val replaceAt: Int? = when {
-            start >= windowEnd -> if ((slot.afterWindow?.startMs ?: Long.MAX_VALUE) > start) -1 else null
+            start >= windowEnd -> -1 // earlier than the slot's after-window one: [unwantedLater] skipped the rest
             list.size < maxPerChannel -> -1
-            else -> list.indices.maxBy { list[it].startMs }.takeIf { list[it].startMs > start }.also { slot.capped = true }
+            else -> list.indices.maxBy { list[it].startMs }.takeIf { list[it].startMs > start }
         }
         if (replaceAt == null) {
-            skipElement(parser)
+            // Dropping filler is no loss; once capped, the title is not worth reading.
+            if (slot.capped) skipElement(parser) else slot.capped = !isNoDataTitle(readTitle(parser))
             return
         }
         var title: String? = null
@@ -227,6 +234,7 @@ class XmltvNowNextParser(
                 else -> skipElement(parser)
             }
         }
+        if (title != null && isNoDataTitle(title)) return
         val p = EpgProgramme(
             start, stop, title.orEmpty().let { t -> texts.getOrPut(t) { t } },
             category?.ifEmpty { null }?.let { c -> texts.getOrPut(c) { c } }, live
@@ -234,8 +242,25 @@ class XmltvNowNextParser(
         when {
             start >= windowEnd -> slot.afterWindow = p
             replaceAt == -1 -> list += p
-            else -> list[replaceAt] = p
+            else -> {
+                list[replaceAt] = p
+                slot.capped = true
+            }
         }
+    }
+
+    /** Consumes the current programme; its first title, or empty. */
+    private fun readTitle(parser: XmlPullParser): String {
+        var title: String? = null
+        val depth = parser.depth
+        while (true) {
+            val event = parser.next()
+            if (event == XmlPullParser.END_DOCUMENT) break
+            if (event == XmlPullParser.END_TAG && parser.depth == depth) break
+            if (event != XmlPullParser.START_TAG) continue
+            if (title == null && parser.name == "title") title = readText(parser) else skipElement(parser)
+        }
+        return title.orEmpty()
     }
 
     /**
@@ -272,7 +297,6 @@ class XmltvNowNextParser(
         const val MAX_CHANNELS = 50_000
         const val MAX_PROGRAMMES_PER_CHANNEL = 48
         private const val MAX_TEXT_CHARS = 500
-        private val OFFSET = Regex("^([+-])(\\d{2}):?(\\d{2})")
 
         /**
          * Inflates [input] when it starts with the gzip magic (1f 8b), then wraps either form in a
@@ -290,28 +314,86 @@ class XmltvNowNextParser(
         }
 
         /**
-         * XMLTV time: `yyyyMMddHHmmss` (seconds, then minutes, may be missing) and an optional
-         * `+HHMM` / `-HHMM` offset (UTC without one). Null when unreadable.
+         * XMLTV time: `yyyyMMddHHmmss` (seconds, then minutes, may be missing; digits past 14 ignored) and an
+         * optional `+HHMM` / `-HHMM` / `+HH:MM` offset (UTC without a readable one; at most ±18 h). Null when
+         * unreadable or out of range.
+         *
+         * Hand-rolled (Spec 179 P205): it runs twice per programme of multi-day files, where Regex + substrings +
+         * java.time dominated parse time. `XmltvTimeTest` pins it to the previous java.time form.
          */
         fun parseXmltvTime(raw: String?): Long? {
-            val s = raw?.trim() ?: return null
-            val digits = s.takeWhile { it.isDigit() }
-            if (digits.length < 10) return null
-            val year = digits.substring(0, 4).toInt()
-            val month = digits.substring(4, 6).toInt()
-            val day = digits.substring(6, 8).toInt()
-            val hour = digits.substring(8, 10).toInt()
-            val minute = if (digits.length >= 12) digits.substring(10, 12).toInt() else 0
-            val second = if (digits.length >= 14) digits.substring(12, 14).toInt() else 0
-            val rest = s.substring(digits.length).trim()
-            val offsetMinutes = OFFSET.find(rest)?.let { m ->
-                val sign = if (m.groupValues[1] == "-") -1 else 1
-                sign * (m.groupValues[2].toInt() * 60 + m.groupValues[3].toInt())
-            } ?: 0
-            return runCatching {
-                java.time.LocalDateTime.of(year, month, day, hour, minute, second)
-                    .toEpochSecond(java.time.ZoneOffset.ofTotalSeconds(offsetMinutes * 60)) * 1000
-            }.getOrNull()
+            if (raw == null) return null
+            var i = 0
+            var end = raw.length
+            while (i < end && raw[i].isWhitespace()) i++
+            while (end > i && raw[end - 1].isWhitespace()) end--
+            var digitsEnd = i
+            while (digitsEnd < end && raw[digitsEnd].isDigit()) digitsEnd++
+            val n = digitsEnd - i
+            if (n < 10) return null
+            // isDigit admits any Unicode decimal digit; Character.digit reads each the way String.toInt did.
+            fun field(at: Int, len: Int): Int {
+                var v = 0
+                for (k in i + at until i + at + len) v = v * 10 + Character.digit(raw[k], 10)
+                return v
+            }
+            val year = field(0, 4)
+            val month = field(4, 2)
+            val day = field(6, 2)
+            val hour = field(8, 2)
+            val minute = if (n >= 12) field(10, 2) else 0
+            val second = if (n >= 14) field(12, 2) else 0
+            if (month !in 1..12 || day < 1 || day > daysInMonth(year, month) ||
+                hour > 23 || minute > 59 || second > 59
+            ) return null
+            val offsetMinutes = readOffsetMinutes(raw, digitsEnd, end)
+            if (offsetMinutes !in -MAX_OFFSET_MINUTES..MAX_OFFSET_MINUTES) return null
+            val seconds = epochDay(year, month, day) * 86_400L + hour * 3_600L + minute * 60L + second -
+                offsetMinutes * 60L
+            return seconds * 1000
+        }
+
+        /** java.time's ZoneOffset limit. */
+        private const val MAX_OFFSET_MINUTES = 18 * 60
+
+        /**
+         * `[+-]HH:?MM` after optional whitespace from [from], minutes unchecked; 0 when absent or unreadable (the
+         * former `^([+-])(\d{2}):?(\d{2})` on the trimmed rest). Any Unicode decimal digit counts, as `\d` does in
+         * Android's ICU regex (the desktop JVM's `\d` is ASCII only).
+         */
+        private fun readOffsetMinutes(s: String, from: Int, end: Int): Int {
+            var j = from
+            while (j < end && s[j].isWhitespace()) j++
+            if (j >= end || (s[j] != '+' && s[j] != '-')) return 0
+            val sign = if (s[j] == '-') -1 else 1
+            fun two(at: Int): Int =
+                if (at + 1 < end && s[at].isDigit() && s[at + 1].isDigit()) {
+                    Character.digit(s[at], 10) * 10 + Character.digit(s[at + 1], 10)
+                } else -1
+            val hh = two(j + 1)
+            if (hh < 0) return 0
+            val mmAt = if (j + 3 < end && s[j + 3] == ':') j + 4 else j + 3
+            val mm = two(mmAt)
+            if (mm < 0) return 0
+            return sign * (hh * 60 + mm)
+        }
+
+        private fun isLeap(y: Int) = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+
+        private fun daysInMonth(y: Int, m: Int): Int = when (m) {
+            2 -> if (isLeap(y)) 29 else 28
+            4, 6, 9, 11 -> 30
+            else -> 31
+        }
+
+        /** Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's days_from_civil). */
+        private fun epochDay(year: Int, month: Int, day: Int): Long {
+            val y = (if (month <= 2) year - 1 else year).toLong()
+            val era = Math.floorDiv(y, 400L)
+            val yoe = y - era * 400
+            val doy = (153 * (if (month > 2) month - 3 else month + 9) + 2) / 5 + day - 1
+            val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+            return era * 146_097 + doe - 719_468
         }
     }
 }

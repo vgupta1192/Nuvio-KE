@@ -74,13 +74,18 @@ internal fun trackAfrDeadlineMs(holdMs: Long): Long = holdMs + TRACK_AFR_SWITCH_
  * first-frame watchdog (armed at READY) waits while this gate or the preflight
  * settle hold is in flight, so the hold (up to 10 s + the 6 s budget) is never
  * force-started; both gates are timer-bounded, so that wait ends.
+ *
+ * When the display already shows the mode the switch would pick, nothing is held or quiesced
+ * (upstream ysosrs d14c13cbc, A8 Y1-8): the hold and the audio disable would only reopen a
+ * passthrough output for no switch. The rate is still cached and the mode still published.
  */
 internal fun PlayerRuntimeController.maybeRunTrackFormatAfr(rawFps: Float, format: Format) {
     if (currentInternalPlayerEngine != InternalPlayerEngine.EXOPLAYER) return
     if (trackAfrAttemptedForCurrentStream) return
     if (afrModeAppliedPreStart) {
         // C-2 validate-and-correct: if the applied mode came from a provisional
-        // head seed, check ExoPlayer's real reported rate against it. Match ->
+        // head seed or a saved rate (A8 Y2-3: the filename-keyed cache can hold
+        // another file's rate), check ExoPlayer's real reported rate against it. Match ->
         // promote the seed to the persistent cache so the next play is a real
         // hit even unwarmed. Mismatch -> clear the pre-start flags and fall
         // through into the switch body below to correct the panel (the clean
@@ -144,14 +149,32 @@ internal fun PlayerRuntimeController.maybeRunTrackFormatAfr(rawFps: Float, forma
         return
     }
 
+    // The decision and the switch share their inputs: the target rate, size and resolution-matching
+    // setting are read once, and a "no switch" decision skips the switch (it never runs unheld).
+    val snapped = FrameRateUtils.snapToStandardRate(rawFps)
+    val targetFrameRate = FrameRateUtils.refineFrameRateForDisplay(
+        activity = activity,
+        detectedFps = snapped,
+        prefer23976Near24 = FrameRateUtils.prefers23976(rawFps)
+    )
+    val videoWidth = format.width.takeIf { it > 0 }
+    val videoHeight = format.height.takeIf { it > 0 }
+    val resolutionMatching = currentPlayerSettings.resolutionMatchingEnabled
+    val needsSwitch = trackAfrHolds(
+        FrameRateUtils.wouldSwitchDisplayMode(activity, targetFrameRate, videoWidth, videoHeight, resolutionMatching)
+    )
+    // Kept now, in the same Main step as the decision: recording the original cancels a previous player's pending
+    // exit restore before it can fire under this unheld start (review e33b4d3e).
+    val keptMode = if (needsSwitch) null else FrameRateUtils.keepCurrentDisplayMode(activity)
+
     trackAfrAttemptedForCurrentStream = true
-    afrTrackSwitchInFlight = true
+    afrTrackSwitchInFlight = needsSwitch
     // Engage the gate for real: the start sites stand down from here on, but
     // one may already have set playWhenReady true (the first STATE_READY), and
     // without this the player would keep starting under the switch. The guards
     // above ensure playback is not already running; setting an already-false
     // value is a no-op when no start has fired yet or on the startPaused flow.
-    _exoPlayer?.playWhenReady = false
+    if (needsSwitch) _exoPlayer?.playWhenReady = false
     // P-F3: stamp this attempt with the current stream's generation; the
     // finally block stands down if a per-stream reset happened meanwhile.
     val startGeneration = afrTrackGeneration
@@ -176,13 +199,6 @@ internal fun PlayerRuntimeController.maybeRunTrackFormatAfr(rawFps: Float, forma
         try {
             withTimeoutOrNull(deadlineMs) {
                 val playerSettings = sessionPlayerSettings.first()
-                val snapped = FrameRateUtils.snapToStandardRate(rawFps)
-                val prefer23976TrackBias = rawFps in 23.95f..23.999f
-                val targetFrameRate = FrameRateUtils.refineFrameRateForDisplay(
-                    activity = activity,
-                    detectedFps = snapped,
-                    prefer23976Near24 = prefer23976TrackBias
-                )
                 val initialDisplayModeId = withContext(Dispatchers.Main) {
                     activity.window?.decorView?.display?.mode?.modeId
                 }
@@ -222,8 +238,8 @@ internal fun PlayerRuntimeController.maybeRunTrackFormatAfr(rawFps: Float, forma
                         FrameRateUtils.FrameRateDetection(
                             raw = rawFps,
                             snapped = snapped,
-                            videoWidth = format.width.takeIf { it > 0 },
-                            videoHeight = format.height.takeIf { it > 0 }
+                            videoWidth = videoWidth,
+                            videoHeight = videoHeight
                         ),
                         streamFilename
                     )
@@ -238,11 +254,9 @@ internal fun PlayerRuntimeController.maybeRunTrackFormatAfr(rawFps: Float, forma
                 // under a live AudioTrack, producing AudioSink write failures
                 // (-6) that media3 recovers from but which are the fragile
                 // window for passthrough corruption. Releasing the AudioTrack
-                // before the switch removes the live-track teardown entirely.
-                // Skip under an already-audio-disabled stream (don't fight the
-                // existing state machine) and under tunneling (the tunnel
-                // clock is the audio track).
-                if (!isAudioDisabledForCurrentPlayback && !tunnelsCurrentPlayback(playerSettings)) {
+                // before the switch removes the live-track teardown entirely
+                // (skip rules: trackAfrQuiescesAudio).
+                if (trackAfrQuiescesAudio(needsSwitch, isAudioDisabledForCurrentPlayback, tunnelsCurrentPlayback(playerSettings))) {
                     withContext(Dispatchers.Main) {
                         _exoPlayer?.let { p ->
                             p.trackSelectionParameters = p.trackSelectionParameters
@@ -255,13 +269,19 @@ internal fun PlayerRuntimeController.maybeRunTrackFormatAfr(rawFps: Float, forma
                     switchStartElapsedMs = android.os.SystemClock.elapsedRealtime()
                 }
 
-                val result = FrameRateUtils.matchFrameRateAndWait(
-                    activity = activity,
-                    frameRate = targetFrameRate,
-                    videoWidth = format.width.takeIf { it > 0 },
-                    videoHeight = format.height.takeIf { it > 0 },
-                    resolutionMatchingEnabled = playerSettings.resolutionMatchingEnabled
-                )
+                // No switch ahead: publish the mode the display already shows, never switch under the
+                // unheld start.
+                val result = if (needsSwitch) {
+                    FrameRateUtils.matchFrameRateAndWait(
+                        activity = activity,
+                        frameRate = targetFrameRate,
+                        videoWidth = videoWidth,
+                        videoHeight = videoHeight,
+                        resolutionMatchingEnabled = resolutionMatching
+                    )
+                } else {
+                    keptMode
+                }
 
                 if (result != null) {
                     val switchedDisplayMode = initialDisplayModeId != null &&
@@ -327,11 +347,26 @@ internal fun PlayerRuntimeController.maybeRunTrackFormatAfr(rawFps: Float, forma
                             .build()
                     }
                 }
-                resumePlaybackAfterTrackAfrIfHeld()
+                // Nothing was held when no switch was ahead; the start sites ran with the gate open.
+                if (needsSwitch) resumePlaybackAfterTrackAfrIfHeld()
             }
         }
     }
 }
+
+/**
+ * Spec 164 S5 (A8 Y1-8): whether track AFR holds the start, given [FrameRateUtils.wouldSwitchDisplayMode]'s answer.
+ * An unreadable display (null) holds as before the port.
+ */
+internal fun trackAfrHolds(wouldSwitch: Boolean?): Boolean = wouldSwitch ?: true
+
+/**
+ * Fix 1 / A8 Y1-8: whether track AFR disables audio across the switch. Only for a switch ahead, never under an
+ * already-audio-disabled stream (don't fight that state machine) or under tunneling (the tunnel clock is the audio
+ * track).
+ */
+internal fun trackAfrQuiescesAudio(needsSwitch: Boolean, audioDisabled: Boolean, tunneling: Boolean): Boolean =
+    needsSwitch && !audioDisabled && !tunneling
 
 /**
  * If the first frame rendered (or tunneled READY fired) while the track-AFR

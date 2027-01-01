@@ -159,6 +159,30 @@ class HlsParameterSetInitTest {
         }
     }
 
+    @Test(timeout = 20_000)
+    fun `a long body without a length streams through untouched instead of filling memory (Spec 215 L6-10)`() {
+        val body = ByteArray(6 * 1024 * 1024) { (it * 31).toByte() }
+        var upstreamRead = 0
+        val upstream = object : BaseDataSource(true) {
+            override fun open(dataSpec: DataSpec): Long = C.LENGTH_UNSET.toLong()
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                if (upstreamRead == body.size) return C.RESULT_END_OF_INPUT
+                val n = minOf(length, body.size - upstreamRead)
+                body.copyInto(buffer, offset, upstreamRead, upstreamRead + n)
+                upstreamRead += n
+                return n
+            }
+            override fun getUri(): Uri? = null
+            override fun close() = Unit
+        }
+        val source = HlsParameterSetInitDataSource(upstream) { ByteArrayDataSource(ByteArray(0)) }
+        val length = source.open(DataSpec.Builder().setUri(uriOf("https://host/live/index.m3u8")).build())
+
+        assertEquals(C.LENGTH_UNSET.toLong(), length)
+        assertTrue(upstreamRead < 5 * 1024 * 1024)
+        assertArrayEquals(body, readAll(source))
+    }
+
     @Test
     fun `no rewrite for HEVC video or a segment host that fails`() {
         assertNull(HlsParameterSetInit.scanSegmentHead(tables(streamType = 0x24) + tsPacket(VIDEO_PID, ByteArray(0))))

@@ -39,6 +39,8 @@ import com.nuvio.tv.core.server.TmdbSourceSearchResultInfo
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.tmdb.TmdbCollectionSourceResolver
 import com.nuvio.tv.core.util.addonUrlMatchKey
+import com.nuvio.tv.core.util.appLanguageContext
+import com.nuvio.tv.core.util.contextUiStrings
 import com.nuvio.tv.core.util.canonicalizeAddonUrl
 import com.nuvio.tv.core.util.withAcceptedAddonScheme
 import com.nuvio.tv.data.local.CollectionsDataStore
@@ -61,12 +63,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
+import kotlin.time.Duration.Companion.minutes
 
 private const val TAG = "AddonManagerViewModel"
 
@@ -109,12 +113,7 @@ class AddonManagerViewModel @Inject internal constructor(
     @Volatile private var disabledHomeCatalogKeys: Set<String> = emptySet()
     @Volatile private var followAddonsOrderEnabled: Boolean = false
     @Volatile private var currentCollections: List<Collection> = emptyList()
-    /**
-     * Addon urls the phone page was last served. A proposal's removals are judged against
-     * these, not the live list: an addon whose manifest was still loading when the page
-     * loaded is absent from the page, and must not count as removed once it appears (QB2).
-     */
-    @Volatile private var servedAddonUrls: List<String> = emptyList()
+    private var qrLifetimeJob: Job? = null
     private var reloadJob: Job? = null
 
     /** An install or a Review certificate in progress (one at a time: they share the panel). */
@@ -185,7 +184,7 @@ class AddonManagerViewModel @Inject internal constructor(
     fun installAddon() {
         val rawUrl = uiState.value.installUrl.trim()
         if (rawUrl.isBlank()) {
-            val message = context.getString(R.string.addon_error_invalid_url)
+            val message = context.appLanguageContext().getString(R.string.addon_error_invalid_url)
             _uiState.update {
                 it.copy(
                     error = message,
@@ -198,7 +197,7 @@ class AddonManagerViewModel @Inject internal constructor(
 
         val normalizedUrl = normalizeAddonUrl(rawUrl)
         if (normalizedUrl == null) {
-            val message = context.getString(R.string.addon_error_invalid_scheme)
+            val message = context.appLanguageContext().getString(R.string.addon_error_invalid_scheme)
             _uiState.update {
                 it.copy(
                     error = message,
@@ -235,7 +234,7 @@ class AddonManagerViewModel @Inject internal constructor(
                 _uiState.update {
                     it.copy(
                         installUrl = "",
-                        transientMessage = context.getString(R.string.addon_install_success, addonName),
+                        transientMessage = context.appLanguageContext().getString(R.string.addon_install_success, addonName),
                         transientMessageIsError = false
                     )
                 }
@@ -281,7 +280,7 @@ class AddonManagerViewModel @Inject internal constructor(
     }
 
     private fun showCertificateLine(@StringRes line: Int, label: String, isError: Boolean): Boolean {
-        val message = context.getString(line, label)
+        val message = context.appLanguageContext().getString(line, label)
         _uiState.update { it.copy(transientMessage = message, transientMessageIsError = isError) }
         return false
     }
@@ -323,7 +322,7 @@ class AddonManagerViewModel @Inject internal constructor(
         reloadJob = viewModelScope.launch {
             val result = withTimeoutOrNull(ADDON_REQUEST_TIMEOUT_MS) { addonRepository.fetchAddon(addon.baseUrl) }
             val failed = result !is NetworkResult.Success
-            val message = context.getString(
+            val message = context.appLanguageContext().getString(
                 if (failed) R.string.addon_reload_failed else R.string.addon_reload_done,
                 addon.displayName
             )
@@ -376,19 +375,20 @@ class AddonManagerViewModel @Inject internal constructor(
         }
 
         stopServerInternal()
-        servedAddonUrls = emptyList()
 
         server = AddonConfigServer.startOnAvailablePort(
             context = context,
             webConfigMode = webConfigMode,
             currentPageStateProvider = {
                 val addons = _uiState.value.installedAddons
-                servedAddonUrls = addons.map { it.baseUrl }
                 // Single ordering engine (backlog G4-5): the QR page must render the
                 // exact arrangement the TV Catalog Order screen shows for the same
                 // persisted state, including follow-mode normalization.
                 val addonEntries = HomeCatalogOrdering.buildAddonCatalogEntries(addons)
-                val collectionEntries = HomeCatalogOrdering.buildCollectionEntries(currentCollections)
+                val collectionEntries = HomeCatalogOrdering.buildCollectionEntries(
+                    currentCollections,
+                    HomeCatalogOrdering.folderCountLabel(contextUiStrings(context.appLanguageContext()))
+                )
                 val entryByKey = (addonEntries + collectionEntries).associateBy { it.key }
                 val orderedKeys = HomeCatalogOrdering.effectiveOrder(
                     addonEntries = addonEntries,
@@ -404,7 +404,9 @@ class AddonManagerViewModel @Inject internal constructor(
                         catalogName = entry.catalogName,
                         addonName = entry.addonName,
                         type = entry.typeLabel,
-                        isDisabled = HomeCatalogOrdering.isDisabled(entry, disabledHomeCatalogKeys)
+                        isDisabled = HomeCatalogOrdering.isDisabled(entry, disabledHomeCatalogKeys),
+                        addonId = entry.addonId,
+                        catalogId = entry.catalogId
                     )
                 }
 
@@ -442,16 +444,24 @@ class AddonManagerViewModel @Inject internal constructor(
         _uiState.update {
             it.copy(
                 isQrModeActive = true,
+                qrKeepsScreenOn = true,
                 qrCodeBitmap = qrBitmap,
                 serverUrl = url,
                 error = null
             )
         }
+        qrLifetimeJob = viewModelScope.launch {
+            delay(QR_LIFETIME)
+            // A save already on the TV may still be answered, but no longer keeps it awake: its sleep ends the page.
+            _uiState.update { it.copy(qrKeepsScreenOn = false) }
+            _uiState.first { it.pendingChange == null }
+            stopQrMode()
+        }
     }
 
     private fun showQrStartError(@StringRes message: Int) {
         _uiState.update {
-            it.copy(transientMessage = context.getString(message), transientMessageIsError = true)
+            it.copy(transientMessage = context.appLanguageContext().getString(message), transientMessageIsError = true)
         }
     }
 
@@ -489,6 +499,8 @@ class AddonManagerViewModel @Inject internal constructor(
     }
 
     private fun stopServerInternal() {
+        qrLifetimeJob?.cancel()
+        qrLifetimeJob = null
         server?.stop()
         server = null
     }
@@ -532,7 +544,7 @@ class AddonManagerViewModel @Inject internal constructor(
                     .map {
                         TmdbSourceSearchResultInfo(
                             id = it.id,
-                            title = it.name ?: context.getString(com.nuvio.tv.R.string.web_tmdb_company_fallback, it.id),
+                            title = it.name ?: context.appLanguageContext().getString(com.nuvio.tv.R.string.web_tmdb_company_fallback, it.id),
                             subtitle = it.originCountry?.takeIf { value -> value.isNotBlank() }
                         )
                     }
@@ -540,7 +552,7 @@ class AddonManagerViewModel @Inject internal constructor(
                     .map {
                         TmdbSourceSearchResultInfo(
                             id = it.id,
-                            title = it.name ?: context.getString(com.nuvio.tv.R.string.web_tmdb_collection_fallback, it.id),
+                            title = it.name ?: context.appLanguageContext().getString(com.nuvio.tv.R.string.web_tmdb_collection_fallback, it.id),
                             subtitle = it.overview?.takeIf { value -> value.isNotBlank() }
                         )
                     }
@@ -552,16 +564,21 @@ class AddonManagerViewModel @Inject internal constructor(
     private fun handleChangeProposed(change: PendingAddonChange) {
         val currentUrls = _uiState.value.installedAddons.map { normalizeUrlForComparison(it.baseUrl) }.toSet()
         val proposedNormalized = change.proposedUrls.map { normalizeUrlForComparison(it) }.toSet()
+        // Only what the page showed: an addon loaded since is not in the save, which says nothing about it (QB2).
+        val servedKeys = change.served.catalogs.map { it.key }.toSet() + change.served.disabledCollectionKeys
         val currentCatalogEntries = HomeCatalogOrdering.buildAddonCatalogEntries(_uiState.value.installedAddons)
-        val availableCatalogKeys = currentCatalogEntries.map { it.key }.toSet()
-        val collectionKeysSet = currentCollections.map { "collection_${it.id}" }.toSet()
-        val allValidOrderKeys = availableCatalogKeys + collectionKeysSet
+            .filter { it.key in servedKeys }
+        val currentCollectionEntries = HomeCatalogOrdering.buildCollectionEntries(
+            currentCollections,
+            HomeCatalogOrdering.folderCountLabel(contextUiStrings(context.appLanguageContext()))
+        ).filter { it.key in servedKeys }
+        val allValidOrderKeys = (currentCatalogEntries + currentCollectionEntries).map { it.key }.toSet()
         val availableDisableKeyToName = currentCatalogEntries.associate { entry ->
             entry.disableKey to "${entry.catalogName} • ${entry.addonName}"
         }
 
         val added = change.proposedUrls.filter { normalizeUrlForComparison(it) !in currentUrls }
-        val removed = servedAddonUrls
+        val removed = change.served.addons.map { it.url }
             .filter { normalizeUrlForComparison(it) !in proposedNormalized }
         val resolvedProposedCatalogOrderKeys = if (change.proposedCatalogOrderKeys.isEmpty()) {
             currentCatalogEntries.map { it.key }
@@ -576,15 +593,10 @@ class AddonManagerViewModel @Inject internal constructor(
             .filter { HomeCatalogOrdering.isDisabled(it, disabledHomeCatalogKeys) }
             .map { it.disableKey }
             .toSet()
-        val resolvedProposedDisabledCatalogKeys = if (change.proposedDisabledCatalogKeys.isEmpty()) {
-            currentDisabledCatalogKeys.toList()
-        } else {
-            change.proposedDisabledCatalogKeys
-                .asSequence()
-                .filter { it in availableDisableKeyToName }
-                .distinct()
-                .toList()
-        }
+        val resolvedProposedDisabledCatalogKeys = change.proposedDisabledCatalogKeys
+            ?.filter { it in availableDisableKeyToName }
+            ?.distinct()
+            ?: currentDisabledCatalogKeys.toList()
         val proposedDisabledSet = resolvedProposedDisabledCatalogKeys.toSet()
         val newlyDisabledCatalogs = (proposedDisabledSet - currentDisabledCatalogKeys)
             .mapNotNull { availableDisableKeyToName[it] }
@@ -595,7 +607,7 @@ class AddonManagerViewModel @Inject internal constructor(
         // the engine's effective order keeps the "catalogs reordered" confirm row honest.
         val currentEffectiveOrder = HomeCatalogOrdering.effectiveOrder(
             addonEntries = currentCatalogEntries,
-            collectionEntries = HomeCatalogOrdering.buildCollectionEntries(currentCollections),
+            collectionEntries = currentCollectionEntries,
             savedOrderKeys = homeCatalogOrderKeys,
             followAddonsOrder = followAddonsOrderEnabled
         )
@@ -621,6 +633,7 @@ class AddonManagerViewModel @Inject internal constructor(
                     proposedUrls = change.proposedUrls,
                     proposedCatalogOrderKeys = resolvedProposedCatalogOrderKeys,
                     proposedDisabledCatalogKeys = resolvedProposedDisabledCatalogKeys,
+                    servedCatalogKeys = servedKeys,
                     addedUrls = added,
                     removedUrls = removed,
                     catalogsReordered = catalogsReordered,
@@ -659,12 +672,16 @@ class AddonManagerViewModel @Inject internal constructor(
 
     fun confirmPendingChange() {
         val pending = _uiState.value.pendingChange ?: return
+        val session = server
+        // Read before the save removes any: a removed addon's catalogs are looked up here.
+        val addons = _uiState.value.installedAddons
+        qrLifetimeJob?.cancel() // this ends the session itself, once the phone has read the answer
 
         _uiState.update { it.copy(pendingChange = pending.copy(isApplying = true)) }
 
         viewModelScope.launch {
             addonRepository.spliceAddonOrder(pending.proposedUrls, pending.removedUrls)
-            applyCatalogPreferencesFromPending(pending, pending.proposedUrls)
+            applyCatalogPreferencesFromPending(pending, addons)
             if (pending.collectionsChanged && pending.proposedCollectionsJson != null) {
                 try {
                     val newCollections = parseCollectionsFromJson(pending.proposedCollectionsJson)
@@ -681,11 +698,12 @@ class AddonManagerViewModel @Inject internal constructor(
             if (pending.proposedFollowAddonsOrder != null) {
                 layoutPreferenceDataStore.setFollowAddonsOrder(pending.proposedFollowAddonsOrder)
             }
-            server?.confirmChange(pending.changeId)
+            session?.confirmChange(pending.changeId)
 
             _uiState.update { it.copy(pendingChange = null) }
 
             delay(2500)
+            if (server !== session) return@launch // closed meanwhile, or a new page is open
 
             stopServerInternal()
             _uiState.update {
@@ -698,49 +716,42 @@ class AddonManagerViewModel @Inject internal constructor(
         }
     }
 
+    /** Reject, or Back on the question. Does nothing once the save has started: too late to tell the phone "rejected". */
     fun rejectPendingChange() {
-        val pending = _uiState.value.pendingChange ?: return
+        val pending = _uiState.value.pendingChange?.takeUnless { it.isApplying } ?: return
         server?.rejectChange(pending.changeId)
         _uiState.update { it.copy(pendingChange = null) }
     }
 
-    private suspend fun applyCatalogPreferencesFromPending(
-        pending: PendingChangeInfo,
-        validUrls: List<String>
-    ) {
-        val validUrlSet = validUrls.map { normalizeUrlForComparison(it) }.toSet()
-        val targetAddons = _uiState.value.installedAddons.filter { addon ->
-            addon.enabled && normalizeUrlForComparison(addon.baseUrl) in validUrlSet
-        }
-        val availableCatalogEntries = HomeCatalogOrdering.buildAddonCatalogEntries(targetAddons)
-        val availableCatalogKeys = availableCatalogEntries.map { it.key }.toSet()
-        val availableDisableKeys = availableCatalogEntries.map { it.disableKey }.toSet()
+    private suspend fun applyCatalogPreferencesFromPending(pending: PendingChangeInfo, addons: List<Addon>) {
+        val removedUrls = pending.removedUrls.map { normalizeUrlForComparison(it) }.toSet()
+        val (removedAddons, keptAddons) = addons
+            .partition { normalizeUrlForComparison(it.baseUrl) in removedUrls }
+        val keptEntries = HomeCatalogOrdering.buildAddonCatalogEntries(keptAddons)
+        val keptKeys = keptEntries.map { it.key }.toSet()
         // Collection keys are also valid in the ordering
-        val collectionKeys = currentCollections.map { "collection_${it.id}" }.toSet()
-        val allValidOrderKeys = availableCatalogKeys + collectionKeys
+        val allValidOrderKeys = keptKeys + currentCollections.map { "collection_${it.id}" }
+        val validCatalogOrder = pending.proposedCatalogOrderKeys.filter { it in allValidOrderKeys }.distinct()
+        val validDisabledCatalogs = pending.proposedDisabledCatalogKeys.filter { it in keptKeys }.distinct()
 
-        val validCatalogOrder = pending.proposedCatalogOrderKeys
-            .asSequence()
-            .filter { it in allValidOrderKeys }
-            .distinct()
-            .toList()
-        val validDisabledCatalogs = pending.proposedDisabledCatalogKeys
-            .asSequence()
-            .filter { it in availableDisableKeys }
-            .distinct()
-            .toList()
-
-        // The phone page never carries MDBList rows (Spec 105 S5a): they keep their slots and hidden state.
+        // This save decides the rows the page showed and drops a removed addon's. Every other stored key keeps its slot
+        // and hidden state: a disabled or still loading addon's catalogs (Spec 201 L10-06), tracker lists (Spec 105 S5a).
+        val removedEntries = HomeCatalogOrdering.buildAddonCatalogEntries(removedAddons.map { it.copy(enabled = true) })
+        val decidedKeys = pending.servedCatalogKeys +
+            removedEntries.flatMap { listOfNotNull(it.key, it.legacyDisableKey) } +
+            keptEntries.filter { it.key in pending.servedCatalogKeys }.mapNotNull { it.legacyDisableKey }
+        val keep = { key: String -> key !in decidedKeys }
         layoutPreferenceDataStore.updateHomeCatalogOrderKeys { stored ->
-            HomeCatalogOrdering.keepLocalMdbListKeys(stored, validCatalogOrder)
+            HomeCatalogOrdering.keepLocalKeys(stored, validCatalogOrder, keep)
         }
         // One write (L5-09/30): addon-catalog keys from the proposal plus its collection
         // keys; collection keys are never addon disable keys, so the two never overlap.
         layoutPreferenceDataStore.updateDisabledHomeCatalogKeys { stored ->
-            HomeCatalogOrdering.keepLocalMdbListDisabled(
+            HomeCatalogOrdering.keepLocalDisabled(
                 local = stored.toSet(),
                 incomingOrder = validCatalogOrder,
-                incoming = validDisabledCatalogs + pending.proposedDisabledCollectionKeys
+                incoming = validDisabledCatalogs + pending.proposedDisabledCollectionKeys,
+                keep = keep
             ).toList()
         }
     }
@@ -832,7 +843,11 @@ class AddonManagerViewModel @Inject internal constructor(
                                         withNetworks = source.filters.withNetworks,
                                         year = source.filters.year,
                                         watchRegion = source.filters.watchRegion,
-                                        withWatchProviders = source.filters.withWatchProviders
+                                        withWatchProviders = source.filters.withWatchProviders,
+                                        withoutGenres = source.filters.withoutGenres,
+                                        withoutKeywords = source.filters.withoutKeywords,
+                                        withoutCompanies = source.filters.withoutCompanies,
+                                        withoutWatchProviders = source.filters.withoutWatchProviders
                                     )
                                 )
                                 is TraktCollectionSource -> CollectionSourceInfo(
@@ -879,5 +894,10 @@ class AddonManagerViewModel @Inject internal constructor(
     override fun onCleared() {
         super.onCleared()
         stopServerInternal()
+    }
+
+    internal companion object {
+        /** Longer than the other phone pages' 10 minutes: edits stay on the phone until Save, and a new scan starts over. */
+        val QR_LIFETIME = 30.minutes
     }
 }

@@ -34,7 +34,7 @@ class MdbListTrackingProviderTest {
     private val quotaHeaders = mapOf("X-RateLimit-Limit" to "1000", "X-RateLimit-Remaining" to "988")
 
     private fun TestScope.provider(active: MutableStateFlow<Int> = MutableStateFlow(1)) = MdbListTrackingProvider(
-        accounts, keyAuth, MdbListScrobbler(session, TEST_CONFIG, active, IDENTITY_NUMBERING), quota, active, backgroundScope
+        accounts, keyAuth, MdbListScrobbler(session, TEST_CONFIG, IDENTITY_NUMBERING), quota, active, backgroundScope
     ) { clock.now }
 
     @Test

@@ -182,8 +182,7 @@ fun CollectionManagementScreen(
                         null -> stringResource(R.string.collections_export_file)
                     },
                     onClick = {
-                        // One write at a time: an overlapping one would leave MediaStore's
-                        // "nuvio-collections (1).json" that import never reads.
+                        // One write at a time: an overlapping one would leave two exports, numbered by MediaStore.
                         if (exportJob?.isActive != true) {
                             exportJob = scope.launch { exportSaved = writeExportFile(context, viewModel) }
                         }
@@ -240,7 +239,8 @@ fun CollectionManagementScreen(
 private const val NEW_TARGET = "#new"
 
 /**
- * Writes the export JSON to Downloads/nuvio-collections.json (replacing the old file). False when
+ * Writes the export JSON to Downloads/nuvio-collections.json, replacing this install's earlier exports (an older
+ * install's file is not ours to see or delete: MediaStore then numbers the new one). False when
  * nothing was written. MediaStore.Downloads is API 29+; below that the press threw
  * NoClassDefFoundError (B7). The import side has the same check.
  */
@@ -253,11 +253,11 @@ private suspend fun writeExportFile(context: Context, viewModel: CollectionManag
             val downloads = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
             resolver.delete(
                 downloads,
-                "${android.provider.MediaStore.Downloads.DISPLAY_NAME} = ?",
-                arrayOf("nuvio-collections.json")
+                COLLECTIONS_EXPORT_SELECTION,
+                COLLECTIONS_EXPORT_ARGS
             )
             val values = android.content.ContentValues().apply {
-                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, "nuvio-collections.json")
+                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, COLLECTIONS_EXPORT_FILE)
                 put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/json")
             }
             // Either call can return null (no provider / no stream): nothing was written.

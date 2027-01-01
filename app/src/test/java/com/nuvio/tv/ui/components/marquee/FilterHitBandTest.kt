@@ -15,7 +15,7 @@ class FilterHitBandTest {
     private val names = mapOf("war" to "War and military", "violence" to "Graphic violence and gore")
 
     private fun label(vararg hits: String, own: Map<String, String> = emptyMap()) =
-        filterBadgeLabel(hits.toList(), names::get, own, myWords = "My words", unknown = "Filtered")
+        filterBadgeLabel(hits.toList(), names::get, own, myWords = "My words", unknown = "Filtered", hiddenTitles = "Hidden titles")
 
     @Test
     fun `no hits, no band`() {
@@ -58,9 +58,13 @@ class FilterHitBandTest {
     fun `a pack is named by one rule, for the band and Detail's block`() {
         val own = mapOf("own:1" to "Grandma's list")
         val builtIn = { id: String -> if (id == "p5") "Horror" else null }
-        assertEquals("Horror", filterPackName("p5", builtIn, own, "My words", "Filtered"))
-        assertEquals("My words", filterPackName(ContentFilterSettings.MY_WORDS_ID, builtIn, own, "My words", "Filtered"))
-        assertEquals("Grandma's list", filterPackName("own:1", builtIn, own, "My words", "Filtered"))
-        assertEquals("Filtered", filterPackName("own:9", builtIn, own, "My words", "Filtered"))
+        assertEquals("Horror", filterPackName("p5", builtIn, own, "My words", "Filtered", "Hidden titles"))
+        assertEquals("My words", filterPackName(ContentFilterSettings.MY_WORDS_ID, builtIn, own, "My words", "Filtered", "Hidden titles"))
+        assertEquals("Grandma's list", filterPackName("own:1", builtIn, own, "My words", "Filtered", "Hidden titles"))
+        assertEquals("Filtered", filterPackName("own:9", builtIn, own, "My words", "Filtered", "Hidden titles"))
+        assertEquals(
+            "Hidden titles",
+            filterPackName(ContentFilterSettings.HIDDEN_TITLES_ID, builtIn, own, "My words", "Filtered", "Hidden titles")
+        )
     }
 }

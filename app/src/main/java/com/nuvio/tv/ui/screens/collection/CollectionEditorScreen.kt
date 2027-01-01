@@ -42,6 +42,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Text
@@ -59,6 +61,7 @@ import com.nuvio.tv.ui.components.marquee.MarqueeBackdropImage
 import com.nuvio.tv.ui.components.marquee.MarqueeConfirmPanel
 import com.nuvio.tv.ui.components.marquee.MarqueeGlassTextButton
 import com.nuvio.tv.ui.components.marquee.MarqueePrimaryButton
+import com.nuvio.tv.ui.components.marquee.startSideStops
 import com.nuvio.tv.ui.screens.home.MarqueeBreadcrumb
 import com.nuvio.tv.ui.screens.home.buildCollectionFolderItem
 import com.nuvio.tv.ui.screens.home.marqueeImageUrl
@@ -464,9 +467,11 @@ internal fun CollectionPreviewCard(
 ) {
     val marquee = NuvioTheme.marquee
     val tokens = marquee.collections
-    val scrim = remember(marquee.scrimLeftStops) {
+    // The scrim sits on the start side, under the title and tiles: the right in RTL (Spec 192 D13).
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val scrim = remember(marquee.scrimLeftStops, rtl) {
         Brush.horizontalGradient(
-            *marquee.scrimLeftStops.map { (at, a) -> at to NuvioPrimitives.black.copy(alpha = a) }.toTypedArray()
+            *startSideStops(rtl, marquee.scrimLeftStops.map { (at, a) -> at to NuvioPrimitives.black.copy(alpha = a) })
         )
     }
     Box(

@@ -2,6 +2,8 @@ package com.nuvio.tv.core.player
 
 import android.content.Intent
 import android.media.audiofx.AudioEffect
+import android.os.SystemClock
+import android.util.Log
 import kotlinx.coroutines.flow.update
 
 internal fun PlayerRuntimeController.releasePlayer(flushPlaybackState: Boolean) {
@@ -46,6 +48,7 @@ internal fun PlayerRuntimeController.releasePlayer(flushPlaybackState: Boolean) 
     subtitleManualSyncLoadJob?.cancel()
     cancelAutomaticSubtitleSync() // Spec 108
     stopSidecarAddonSubtitle(clearView = true)
+    stopSidecarAddonSubtitle(sidecar = secondSidecar) // still named in the state: the next start ends or finds it again
     subtitleTimingRefreshJob?.cancel()
     subtitleTimingRefreshJob = null
     playbackPreparationJob?.cancel()
@@ -74,16 +77,23 @@ internal fun PlayerRuntimeController.releasePlayer(flushPlaybackState: Boolean) 
         // pre-release round trips (see disposeExoPlayerBeforeRebuild). release()
         // itself must stay on Main — the engine enforces application-thread
         // access — so the Main-thread block is instead capped by
-        // PLAYER_RELEASE_TIMEOUT_MS and measured here.
+        // PLAYER_RELEASE_TIMEOUT_MS and measured here (A9 Y1-1 log half).
+        val teardownStartMs = SystemClock.elapsedRealtime()
         runCatching { player.playWhenReady = false }
+        val stopStartMs = SystemClock.elapsedRealtime()
         runCatching { player.stop() }
+        val clearSurfaceStartMs = SystemClock.elapsedRealtime()
+        val stopMs = clearSurfaceStartMs - stopStartMs
         runCatching { player.clearVideoSurface() }
-        val releaseStartMs = android.os.SystemClock.elapsedRealtime()
+        val releaseStartMs = SystemClock.elapsedRealtime()
+        val clearSurfaceMs = releaseStartMs - clearSurfaceStartMs
         runCatching { player.release() }
-        val releaseMs = android.os.SystemClock.elapsedRealtime() - releaseStartMs
-        android.util.Log.i(
+        val teardownEndMs = SystemClock.elapsedRealtime()
+        val releaseMs = teardownEndMs - releaseStartMs
+        val totalMs = teardownEndMs - teardownStartMs
+        Log.i(
             PlayerRuntimeController.TAG,
-            "PLAYER_RELEASE: site=teardown exoReleaseMs=$releaseMs"
+            "PLAYER_TEARDOWN: site=teardown stopMs=$stopMs clearSurfaceMs=$clearSurfaceMs releaseMs=$releaseMs totalMs=$totalMs"
         )
     }
     _exoPlayer = null

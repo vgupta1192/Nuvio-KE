@@ -5,6 +5,7 @@ import com.nuvio.tv.data.local.StreamAutoPlaySource
 import com.nuvio.tv.domain.model.AddonStreams
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.StreamBehaviorHints
+import com.nuvio.tv.domain.model.UsenetRow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -18,7 +19,8 @@ class StreamAutoPlaySelectorTest {
         installedAddonNames = setOf("AddonA", "AddonB"),
         selectedAddons = emptySet(),
         preferredBingeGroup = null,
-        hiddenKeys = emptySet()
+        hiddenKeys = emptySet(),
+        p2pEnabled = true
     )
 
     @Test
@@ -266,6 +268,30 @@ class StreamAutoPlaySelectorTest {
         )
 
         assertEquals(nonAddon, selected)
+    }
+
+    @Test
+    fun `an allowed addon that is no longer installed is skipped (L10-05)`() {
+        val a = stream(addonName = "AddonA", url = "https://example.com/a.mkv")
+        val b = stream(addonName = "AddonB", url = "https://example.com/b.mkv")
+        fun pick(allowed: Set<String>, installed: Set<String> = setOf("AddonA", "AddonB")) =
+            AutoPlaySelection.select(
+                streams = listOf(a, b),
+                inputs = baseInputs.copy(installedAddonNames = installed, selectedAddons = allowed)
+            )
+
+        assertEquals("only the renamed addon was allowed: all addons", a, pick(setOf("Old name")))
+        assertEquals("one name stale, one installed", b, pick(setOf("Old name", "AddonB")))
+        assertEquals("the installed list has not loaded: the choice stands", b, pick(setOf("AddonB"), installed = emptySet()))
+        assertNull("nor does it widen to all", pick(setOf("AddonC"), installed = emptySet()))
+        val usenet = stream(addonName = "Usenet").copy(usenet = UsenetRow("h", 0L, "Geek"))
+        assertEquals(
+            "built-in Usenet is no addon, loaded list or not", usenet,
+            AutoPlaySelection.select(
+                streams = listOf(a, usenet),
+                inputs = baseInputs.copy(installedAddonNames = emptySet(), selectedAddons = setOf("AddonC"))
+            )
+        )
     }
 
     @Test
@@ -518,6 +544,22 @@ class StreamAutoPlaySelectorTest {
         assertEquals(http, pick(hashlessMagnet, hashlessTorrent, http, mode = StreamAutoPlayMode.REGEX_MATCH))
         assertEquals(hashed, pick(hashlessMagnet, hashed, http))
         assertNull(pick(hashlessMagnet, hashlessTorrent))
+    }
+
+    // Spec 163 U3c: a built-in Usenet row opens its release target in the player, so auto-play may pick it.
+    @Test
+    fun `a built-in Usenet row can be auto-selected`() {
+        val usenet = stream(addonName = "Usenet", name = "Usenet 2160p · Geek")
+            .copy(usenet = com.nuvio.tv.domain.model.UsenetRow("0123456789abcdef0123456789abcdef", 0L, "Geek"))
+        val picked = StreamAutoPlaySelector.selectAutoPlayStream(
+            streams = listOf(usenet),
+            mode = StreamAutoPlayMode.FIRST_STREAM,
+            regexPattern = "",
+            source = StreamAutoPlaySource.ALL_SOURCES,
+            installedAddonNames = emptySet(),
+            selectedAddons = emptySet()
+        )
+        assertEquals(usenet, picked)
     }
 
     private fun stream(

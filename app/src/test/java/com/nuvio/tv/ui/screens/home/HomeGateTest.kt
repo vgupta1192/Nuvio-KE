@@ -1,5 +1,13 @@
 package com.nuvio.tv.ui.screens.home
 
+import androidx.compose.runtime.mutableStateOf
+import com.nuvio.tv.domain.model.ContinueWatchingItem
+import com.nuvio.tv.domain.model.WatchProgress
+import com.nuvio.tv.ui.runComposition
+import com.nuvio.tv.ui.util.StableList
+import com.nuvio.tv.ui.util.asStable
+import kotlinx.coroutines.delay
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -16,14 +24,20 @@ class HomeGateTest {
         isLoading: Boolean = false,
         initialCwResolved: Boolean = true,
         modernPresentationReady: Boolean = true,
+        continueWatchingDrawn: Boolean = true,
+        firstCatalogsSettled: Boolean = false,
+        hasOtherRows: Boolean = false,
     ) = homeGateReady(
         addonsSeen = addonsSeen,
         isLoading = isLoading,
         initialCwResolved = initialCwResolved,
         modernPresentationReady = modernPresentationReady,
+        continueWatchingDrawn = continueWatchingDrawn,
         hasCatalogContent = hasCatalogContent,
         homeCatalogsExpected = homeCatalogsExpected,
         collectionsLoaded = collectionsLoaded,
+        firstCatalogsSettled = firstCatalogsSettled,
+        hasOtherRows = hasOtherRows,
     )
 
     @Test
@@ -48,6 +62,18 @@ class HomeGateTest {
     }
 
     @Test
+    fun `first catalogs that show nothing release a Home with other rows, without the timeout`() {
+        // Spec 206: a limited profile with only Continue Watching or collections left waited 5 s.
+        assertTrue(ready(homeCatalogsExpected = true, firstCatalogsSettled = true, hasOtherRows = true))
+        assertFalse(ready(homeCatalogsExpected = true, firstCatalogsSettled = false, hasOtherRows = true))
+        assertFalse(
+            ready(homeCatalogsExpected = true, firstCatalogsSettled = true, hasOtherRows = true, collectionsLoaded = false)
+        )
+        // Nothing else to show: the timeout decides, so late Continue Watching rows come before a message.
+        assertFalse(ready(homeCatalogsExpected = true, firstCatalogsSettled = true, hasOtherRows = false))
+    }
+
+    @Test
     fun `each precondition holds the gate on both release branches`() {
         // Branch false: no catalogs expected, collections loaded. Branch true: a catalog row has items.
         for (catalogs in listOf(false, true)) {
@@ -57,6 +83,62 @@ class HomeGateTest {
             assertFalse(
                 ready(homeCatalogsExpected = catalogs, hasCatalogContent = catalogs, modernPresentationReady = false)
             )
+            assertFalse(ready(homeCatalogsExpected = catalogs, hasCatalogContent = catalogs, continueWatchingDrawn = false))
         }
+    }
+
+    private val spring = ContinueWatchingItem.InProgress(
+        WatchProgress(
+            contentId = "tt9", contentType = "movie", name = "Spring", poster = null, backdrop = null, logo = null,
+            videoId = "tt9", season = null, episode = null, episodeTitle = null, position = 1, duration = 10,
+            lastWatched = 1
+        )
+    )
+
+    private fun drawn(vararg keys: String) = ModernHomePresentationState(
+        rows = keys.map { HeroCarouselRow(key = it, title = it, globalRowIndex = -1, items = StableList()) }.asStable()
+    )
+
+    /** Spec 232 F53: Picked for you was drawn alone, took the focus, and Continue Watching came in above it. */
+    @Test
+    fun `titles to continue hold the gate until their row is drawn, and only then`() {
+        val watching = HomeUiState(continueWatchingItems = listOf(spring))
+        assertFalse(watching.continueWatchingDrawn(drawn("scout_picks")))
+        assertTrue(watching.continueWatchingDrawn(drawn(MODERN_CONTINUE_WATCHING_ROW_KEY, "scout_picks")))
+        // Nothing to continue (never started, or a limit emptied it), or the row is off: nothing to wait for.
+        assertTrue(HomeUiState().continueWatchingDrawn(drawn("scout_picks")))
+        assertTrue(watching.copy(continueWatchingEnabled = false).continueWatchingDrawn(drawn("scout_picks")))
+    }
+
+    @Test
+    fun `a Home whose row never comes opens at the timeout`() {
+        var released = false
+        val opened = mutableListOf<Boolean>()
+        runComposition({ released = rememberHomeGateReleased(ready = false, timeoutMs = 1_000) { opened += it } }) {
+            settle()
+            assertFalse(released)
+            delay(1_200)
+            settle()
+        }
+        assertTrue(released)
+        assertEquals("timed out, once", listOf(true), opened)
+    }
+
+    @Test
+    fun `the gate opens as soon as Home is ready and stays open`() {
+        val ready = mutableStateOf(false)
+        var released = false
+        val opened = mutableListOf<Boolean>()
+        runComposition({ released = rememberHomeGateReleased(ready.value, timeoutMs = 60_000) { opened += it } }) {
+            settle()
+            assertFalse(released)
+            for (now in listOf(true, false, true)) {
+                ready.value = now
+                settle()
+                settle() // the effect's own write comes a pass later
+                assertTrue("ready=$now", released)
+            }
+        }
+        assertEquals("not by the timeout, once", listOf(false), opened)
     }
 }

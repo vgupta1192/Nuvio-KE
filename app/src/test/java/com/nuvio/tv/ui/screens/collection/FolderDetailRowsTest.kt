@@ -111,7 +111,7 @@ class FolderDetailRowsTest {
     @Test
     fun `failed source tab without a row gets no follow-layout row`() {
         val failed = FolderTab(label = "broken", rawType = "movie", source = addonSource, isLoading = false, error = "http 500")
-        val loaded = FolderTab(label = "ok", rawType = "movie", source = addonSource, isLoading = false, catalogRow = row("ok", "a"), hasLoadedContent = true)
+        val loaded = FolderTab(label = "ok", rawType = "movie", source = addonSource.copy(catalogId = "ok"), isLoading = false, catalogRow = row("ok", "a"), hasLoadedContent = true)
 
         val rows = followLayoutRows(listOf(failed, loaded))
 
@@ -457,5 +457,55 @@ class FolderDetailRowsTest {
         val reloaded = stateWith(null, noKeyTab, failedTab).withSourceTabsReloading(listOf(1)).tabs[1]
         assertTrue(reloaded.isLoading)
         assertFalse(reloaded.needsTmdbKey)
+    }
+
+    // ---- Spec 218 L11-10: one catalog twice in a folder ----
+
+    private fun genreTab(genre: String, row: CatalogRow?) = FolderTab(
+        label = genre, rawType = "movie", source = addonSource.copy(genre = genre), isLoading = row == null,
+        catalogRow = row, addonBaseUrl = "https://addon.example/"
+    )
+
+    @Test
+    fun `two genres of one catalog get their own row keys, the same while loading and loaded`() {
+        val loading = followLayoutRows(listOf(genreTab("Action", null), genreTab("Drama", null)))
+        val loaded = followLayoutRows(listOf(genreTab("Action", row("top", "a")), genreTab("Drama", row("top", "b"))))
+        val firstFailed = followLayoutRows(
+            listOf(genreTab("Action", null).copy(isLoading = false, error = "down"), genreTab("Drama", row("top", "b")))
+        )
+
+        assertEquals(2, loaded.map { it.stableKey() }.toSet().size)
+        assertEquals(loading.map { it.stableKey() }, loaded.map { it.stableKey() })
+        assertEquals(loaded[1].stableKey(), firstFailed.single().stableKey())
+        assertEquals("the first keeps the catalog's own id", "top", loaded[0].catalogId)
+    }
+
+    @Test
+    fun `load more reaches the tab of the row it was asked for`() {
+        val tabs = listOf(
+            FolderTab(label = "All", isAllTab = true, catalogRow = row("top", "a", "b")),
+            genreTab("Action", row("top", "a")),
+            genreTab("Drama", row("top", "b"))
+        )
+        val rows = followLayoutRows(tabs.drop(1))
+
+        assertEquals(listOf(1, 2), rows.map { tabs.tabIndexOfFollowLayoutRow(it.catalogId, it.addonId, it.apiType) })
+        assertEquals(-1, tabs.tabIndexOfFollowLayoutRow("other", "addon", "movie"))
+    }
+
+    // ---- Spec 218 L11-11: a film and a show with one TMDB number ----
+
+    @Test
+    fun `the All tab keeps a film and a show with the same id`() {
+        val film = row("films", "tmdb:7")
+        val show = row("shows", "tmdb:7").let { shows ->
+            shows.copy(type = ContentType.SERIES, items = shows.items.map { it.copy(type = ContentType.SERIES, rawType = "series") })
+        }
+
+        val first = stateWith(null, loadedTab(film), loadedTab(show)).withRebuiltAllTab()
+        assertEquals(listOf("movie", "series"), first.tabs[0].catalogRow!!.items.map { it.apiType })
+
+        val withoutShow = stateWith(film, loadedTab(film), loadedTab(show)).withRebuiltAllTab()
+        assertEquals(listOf("movie", "series"), withoutShow.tabs[0].catalogRow!!.items.map { it.apiType })
     }
 }

@@ -62,4 +62,11 @@ class AutoFailoverCandidateTest {
     fun `resolved url with infoHash plays over http with P2P off`() {
         assertTrue(isAutoFailoverCandidate(stream(url = "https://cdn.example/f.mkv", infoHash = hash), p2pEnabled = false))
     }
+
+    @Test
+    fun `a built-in Usenet row qualifies, external aside`() {
+        val row = com.nuvio.tv.domain.model.UsenetRow("0123456789abcdef0123456789abcdef", 0L, "Geek")
+        assertTrue(isAutoFailoverCandidate(stream().copy(usenet = row), p2pEnabled = false))
+        assertFalse(isAutoFailoverCandidate(stream(externalUrl = "https://addon.example/watch").copy(usenet = row), p2pEnabled = true))
+    }
 }

@@ -10,19 +10,24 @@ import com.nuvio.tv.data.local.ContinueWatchingSettingsDataStore
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
 import com.nuvio.tv.data.local.WatchProgressPreferences
 import com.nuvio.tv.data.local.WatchedItemsPreferences
+import com.nuvio.tv.data.local.watchedItemKey
 import com.nuvio.tv.domain.model.WatchProgress
 import com.nuvio.tv.domain.repository.MetaRepository
 import com.nuvio.tv.core.tracking.TrackingHistoryWriterRegistry
 import com.nuvio.tv.core.tracking.TrackingProgressRouter
 import com.nuvio.tv.core.tracking.TrackingProviderRegistry
+import io.mockk.Ordering
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
 
@@ -38,17 +43,18 @@ class WatchProgressRepositoryImplRemoteCallsTest {
     }
     private val prefs = mockk<WatchProgressPreferences>(relaxed = true) {
         coEvery { getAllRawEntries(any()) } returns emptyMap()
+        coEvery { removeProgress(any(), any(), any(), true, any()) } returns setOf("p1", "p2")
     }
-    private val watchedItemsPreferences = mockk<WatchedItemsPreferences>(relaxed = true)
+    private val watchedItemsPreferences = mockk<WatchedItemsPreferences>(relaxed = true) {
+        coEvery { unmarkAsWatched(any(), any(), any(), true, any()) } returns setOf("w1", "w2")
+    }
     private val progressSync = mockk<WatchProgressSyncService>(relaxed = true) {
-        coEvery { pushSingleToRemote(any(), any(), any()) } returns Result.success(Unit)
-        coEvery { pushToRemote(any()) } returns Result.success(Unit)
-        coEvery { deleteFromRemote(any(), any()) } returns Result.success(Unit)
+        coEvery { pushUnsentToRemote(any(), any()) } returns Result.success(Unit)
+        coEvery { sendDeletesToRemote(any(), any()) } returns Result.success(Unit)
     }
     private val watchedSync = mockk<WatchedItemsSyncService>(relaxed = true) {
-        coEvery { pushItemsToRemote(any(), any()) } returns Result.success(Unit)
-        coEvery { deleteFromRemote(any(), any(), any(), any()) } returns Result.success(Unit)
-        coEvery { deleteFromRemoteBatch(any(), any(), any()) } returns Result.success(Unit)
+        coEvery { pushUnsentToRemote(any(), any()) } returns Result.success(Unit)
+        coEvery { sendDeletesToRemote(any(), any()) } returns Result.success(Unit)
     }
     private val authManager = mockk<AuthManager> {
         every { isAuthenticated } returns true
@@ -78,36 +84,17 @@ class WatchProgressRepositoryImplRemoteCallsTest {
     )
 
     @Test
-    fun `saveProgress pushes the single entry once and nothing else`() = runTest {
+    fun `saveProgress sends its own entry once and nothing else`() = runTest {
         val progress = movieProgress(position = 5_000L)
 
         repository.saveProgress(progress, syncRemote = true)
 
-        coVerify(timeout = ASYNC_TIMEOUT_MS, exactly = 1) {
-            progressSync.pushSingleToRemote(MOVIE_ID, progress, PROFILE_ID)
-        }
-        // Settle past the push debounce so the negative checks below are meaningful.
-        Thread.sleep(DEBOUNCE_SETTLE_MS)
-        coVerify(exactly = 1) { progressSync.pushSingleToRemote(any(), any(), any()) }
-        coVerify(exactly = 1) { prefs.saveProgress(progress, PROFILE_ID) }
-        coVerify(exactly = 0) { progressSync.pushToRemote(any()) }
-        coVerify(exactly = 0) { progressSync.deleteFromRemote(any(), any()) }
-        coVerify(exactly = 0) { watchedSync.pushItemsToRemote(any(), any()) }
-    }
-
-    @Test
-    fun `identical saveProgress within the dedup window pushes once`() = runTest {
-        val progress = movieProgress(position = 5_000L)
-
-        repository.saveProgress(progress, syncRemote = true)
-        repository.saveProgress(progress.copy(lastWatched = progress.lastWatched + 1), syncRemote = true)
-
-        coVerify(timeout = ASYNC_TIMEOUT_MS, exactly = 1) {
-            progressSync.pushSingleToRemote(MOVIE_ID, any(), PROFILE_ID)
-        }
+        coVerify(timeout = ASYNC_TIMEOUT_MS, exactly = 1) { progressSync.pushUnsentToRemote(setOf(MOVIE_ID), PROFILE_ID) }
         Thread.sleep(SETTLE_MS)
-        coVerify(exactly = 1) { progressSync.pushSingleToRemote(any(), any(), any()) }
-        coVerify(exactly = 2) { prefs.saveProgress(any(), PROFILE_ID) }
+        coVerify(exactly = 1) { progressSync.pushUnsentToRemote(any(), any()) }
+        coVerify(exactly = 1) { prefs.saveProgress(progress, PROFILE_ID) }
+        coVerify(exactly = 0) { progressSync.sendDeletesToRemote(any(), any()) }
+        coVerify(exactly = 0) { watchedSync.pushUnsentToRemote(any(), any()) }
     }
 
     @Test
@@ -116,81 +103,105 @@ class WatchProgressRepositoryImplRemoteCallsTest {
 
         repository.saveProgress(progress, syncRemote = false)
 
-        Thread.sleep(DEBOUNCE_SETTLE_MS)
+        Thread.sleep(SETTLE_MS)
         coVerify(exactly = 1) { prefs.saveProgress(progress, PROFILE_ID) }
-        coVerify(exactly = 0) { progressSync.pushSingleToRemote(any(), any(), any()) }
-        coVerify(exactly = 0) { progressSync.pushToRemote(any()) }
+        coVerify(exactly = 0) { progressSync.pushUnsentToRemote(any(), any()) }
     }
 
     @Test
-    fun `removeProgress makes exactly one remote progress delete`() = runTest {
+    fun `removeProgress sends the deletes it queued, once, and nothing else`() = runTest {
         repository.removeProgress(SERIES_ID, season = 1, episode = 2)
 
-        coVerify(exactly = 1) { progressSync.deleteFromRemote(any(), any()) }
-        coVerify(exactly = 1) {
-            progressSync.deleteFromRemote(listOf("${SERIES_ID}_s1e2", SERIES_ID), PROFILE_ID)
-        }
-        coVerify(exactly = 0) { watchedSync.deleteFromRemote(any(), any(), any(), any()) }
-        // hasCompletedInitialPull is false on a fresh repository: no full push is scheduled.
-        Thread.sleep(DEBOUNCE_SETTLE_MS)
-        coVerify(exactly = 0) { progressSync.pushToRemote(any()) }
+        coVerify(timeout = ASYNC_TIMEOUT_MS, exactly = 1) { progressSync.sendDeletesToRemote(setOf("p1", "p2"), PROFILE_ID) }
+        Thread.sleep(SETTLE_MS)
+        coVerify(exactly = 1) { progressSync.sendDeletesToRemote(any(), any()) }
+        coVerify(exactly = 0) { watchedSync.sendDeletesToRemote(any(), any()) }
+        coVerify(exactly = 0) { progressSync.pushUnsentToRemote(any(), any()) }
     }
 
     @Test
-    fun `removeFromHistory deletes progress and the watched item remotely once each`() = runTest {
+    fun `removeFromHistory deletes progress, then the watched items, and uploads nothing`() = runTest {
         repository.removeFromHistory(MOVIE_ID)
 
-        coVerify(exactly = 1) { progressSync.deleteFromRemote(any(), any()) }
-        coVerify(exactly = 1) { progressSync.deleteFromRemote(listOf(MOVIE_ID), PROFILE_ID) }
-        coVerify(exactly = 1) { watchedSync.deleteFromRemote(any(), any(), any(), any()) }
-        coVerify(exactly = 1) { watchedSync.deleteFromRemote(MOVIE_ID, null, null, PROFILE_ID) }
-        Thread.sleep(DEBOUNCE_SETTLE_MS)
-        coVerify(exactly = 0) { progressSync.pushToRemote(any()) }
-    }
-
-    @Test
-    fun `markAsCompleted before the initial pulls makes no remote call`() = runTest {
-        repository.markAsCompleted(movieProgress(position = 5_000L))
-
-        Thread.sleep(DEBOUNCE_SETTLE_MS)
-        coVerify(exactly = 0) { progressSync.pushToRemote(any()) }
-        coVerify(exactly = 0) { progressSync.pushSingleToRemote(any(), any(), any()) }
-        coVerify(exactly = 0) { watchedSync.pushItemsToRemote(any(), any()) }
-    }
-
-    @Test
-    fun `markAsCompleted after the initial pulls pushes progress and the watched item once`() = runTest {
-        repository.hasCompletedInitialPull = true
-        repository.hasCompletedInitialWatchedItemsPull = true
-
-        repository.markAsCompleted(movieProgress(position = 5_000L))
-
-        coVerify(timeout = DEBOUNCED_TIMEOUT_MS, exactly = 1) { progressSync.pushToRemote(PROFILE_ID) }
-        coVerify(timeout = DEBOUNCED_TIMEOUT_MS, exactly = 1) {
-            watchedSync.pushItemsToRemote(match { it.size == 1 && it.single().contentId == MOVIE_ID }, PROFILE_ID)
+        coVerify(timeout = ASYNC_TIMEOUT_MS, ordering = Ordering.ORDERED) {
+            progressSync.sendDeletesToRemote(setOf("p1", "p2"), PROFILE_ID)
+            watchedSync.sendDeletesToRemote(setOf("w1", "w2"), PROFILE_ID)
         }
-        // Timed verifies return at the first match; settle past the debounce to catch a second push.
-        Thread.sleep(DEBOUNCE_SETTLE_MS)
-        coVerify(exactly = 1) { progressSync.pushToRemote(any()) }
-        coVerify(exactly = 1) { watchedSync.pushItemsToRemote(any(), any()) }
-        coVerify(exactly = 0) { progressSync.pushSingleToRemote(any(), any(), any()) }
+        Thread.sleep(SETTLE_MS)
+        coVerify(exactly = 1) { progressSync.sendDeletesToRemote(any(), any()) }
+        coVerify(exactly = 1) { watchedSync.sendDeletesToRemote(any(), any()) }
+        coVerify(exactly = 0) { progressSync.pushUnsentToRemote(any(), any()) }
     }
 
     @Test
-    fun `markAsCompletedBatch pushes progress once and all watched items in one batch`() = runTest {
-        repository.hasCompletedInitialPull = true
-        repository.hasCompletedInitialWatchedItemsPull = true
+    fun `a batch unmark queues and sends both stores' deletes`() = runTest {
+        val episodes = listOf(1 to 1, 1 to 2)
+        coEvery { prefs.removeProgressBatch(SERIES_ID, episodes, true, PROFILE_ID) } returns setOf("p1")
+        coEvery { watchedItemsPreferences.unmarkAsWatchedBatch(SERIES_ID, episodes, true, PROFILE_ID) } returns setOf("w1")
+
+        repository.removeFromHistoryBatch(SERIES_ID, episodes)
+
+        coVerify(timeout = ASYNC_TIMEOUT_MS, ordering = Ordering.ORDERED) {
+            progressSync.sendDeletesToRemote(setOf("p1"), PROFILE_ID)
+            watchedSync.sendDeletesToRemote(setOf("w1"), PROFILE_ID)
+        }
+    }
+
+    @Test
+    fun `leaving the screen between the two stores does not stop a removal`() = runTest {
+        val progressRemoval = CompletableDeferred<Unit>()
+        coEvery { prefs.removeProgress(any(), any(), any(), true, any()) } coAnswers {
+            progressRemoval.await()
+            setOf("p1")
+        }
+        val caller = launch(start = CoroutineStart.UNDISPATCHED) { repository.removeFromHistory(MOVIE_ID) }
+
+        caller.cancel()
+        progressRemoval.complete(Unit)
+        caller.join()
+
+        coVerify(exactly = 1) { watchedItemsPreferences.unmarkAsWatched(MOVIE_ID, null, null, true, PROFILE_ID) }
+        coVerify(timeout = ASYNC_TIMEOUT_MS, exactly = 1) { watchedSync.sendDeletesToRemote(setOf("w1", "w2"), PROFILE_ID) }
+    }
+
+    @Test
+    fun `signed out, a removal queues and sends nothing`() = runTest {
+        every { authManager.isAuthenticated } returns false
+
+        repository.removeFromHistory(MOVIE_ID)
+
+        Thread.sleep(SETTLE_MS)
+        coVerify(exactly = 1) { prefs.removeProgress(MOVIE_ID, null, null, false, PROFILE_ID) }
+        coVerify(exactly = 1) { watchedItemsPreferences.unmarkAsWatched(MOVIE_ID, null, null, false, PROFILE_ID) }
+        coVerify(exactly = 0) { progressSync.sendDeletesToRemote(any(), any()) }
+        coVerify(exactly = 0) { watchedSync.sendDeletesToRemote(any(), any()) }
+    }
+
+    @Test
+    fun `markAsCompleted sends its entry, then its watched item`() = runTest {
+        repository.markAsCompleted(movieProgress(position = 5_000L))
+
+        coVerify(timeout = ASYNC_TIMEOUT_MS, ordering = Ordering.ORDERED) {
+            progressSync.pushUnsentToRemote(setOf(MOVIE_ID), PROFILE_ID)
+            watchedSync.pushUnsentToRemote(setOf(watchedItemKey(MOVIE_ID, null, null)), PROFILE_ID)
+        }
+        Thread.sleep(SETTLE_MS)
+        coVerify(exactly = 1) { progressSync.pushUnsentToRemote(any(), any()) }
+        coVerify(exactly = 1) { watchedSync.pushUnsentToRemote(any(), any()) }
+    }
+
+    @Test
+    fun `markAsCompletedBatch sends all its entries and items in one call each`() = runTest {
         val batch = listOf(episodeProgress(1), episodeProgress(2), episodeProgress(3))
 
         repository.markAsCompletedBatch(batch)
 
-        coVerify(timeout = DEBOUNCED_TIMEOUT_MS, exactly = 1) { progressSync.pushToRemote(PROFILE_ID) }
-        coVerify(timeout = DEBOUNCED_TIMEOUT_MS, exactly = 1) {
-            watchedSync.pushItemsToRemote(match { it.size == 3 }, PROFILE_ID)
+        coVerify(timeout = ASYNC_TIMEOUT_MS, exactly = 1) {
+            watchedSync.pushUnsentToRemote((1..3).map { watchedItemKey(SERIES_ID, 1, it) }.toSet(), PROFILE_ID)
         }
-        Thread.sleep(DEBOUNCE_SETTLE_MS)
-        coVerify(exactly = 1) { progressSync.pushToRemote(any()) }
-        coVerify(exactly = 1) { watchedSync.pushItemsToRemote(any(), any()) }
+        coVerify(exactly = 1) {
+            progressSync.pushUnsentToRemote((1..3).map { "${SERIES_ID}_s1e$it" }.toSet(), PROFILE_ID)
+        }
         coVerify(exactly = 1) { prefs.markAsCompletedBatch(batch, PROFILE_ID) }
     }
 
@@ -232,10 +243,6 @@ class WatchProgressRepositoryImplRemoteCallsTest {
         const val MOVIE_ID = "tt0000001"
         const val SERIES_ID = "tt0000002"
         const val ASYNC_TIMEOUT_MS = 2_000L
-        // Full-push and watched-item syncs are debounced by 2 s in the repository.
-        const val DEBOUNCED_TIMEOUT_MS = 5_000L
-        // Debounce + 500 ms: long enough for a debounced push (or a duplicate) to land.
-        const val DEBOUNCE_SETTLE_MS = 2_500L
         const val SETTLE_MS = 300L
     }
 }

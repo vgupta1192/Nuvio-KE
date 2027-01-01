@@ -2,7 +2,6 @@ package com.nuvio.tv.ui.screens.settings
 
 import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -15,7 +14,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -29,17 +27,14 @@ import com.nuvio.tv.core.assessment.AssessmentTier
 import com.nuvio.tv.core.assessment.DeviceAssessmentApplier
 import com.nuvio.tv.core.assessment.DeviceAssessmentEngine
 import com.nuvio.tv.core.assessment.ProfileKind
-import com.nuvio.tv.core.assessment.ShieldPreset
-import com.nuvio.tv.core.player.DeviceQuirks
 import com.nuvio.tv.core.player.LastPlaybackDiagnostics
-import com.nuvio.tv.core.player.MemoryUsageStatus
 import com.nuvio.tv.core.player.NuvioExoPlayerPerformanceHelper
+import com.nuvio.tv.core.player.MemoryUsageStatus
 import com.nuvio.tv.data.local.PlayerSettings
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 /**
  * Device Settings Assessment, Stage 1 UI (REVIEW-ONLY).
@@ -76,10 +71,6 @@ internal class DeviceAssessmentState {
     var applyArmed by mutableStateOf(false)
     var applying by mutableStateOf(false)
     var appliedCount by mutableStateOf<Int?>(null)
-    var presetExpanded by mutableStateOf(false)
-    var presetArmed by mutableStateOf(false)
-    var presetApplying by mutableStateOf(false)
-    var presetAppliedCount by mutableStateOf<Int?>(null)
 }
 
 @Composable
@@ -129,12 +120,9 @@ internal fun runApplyAssessment(
     state: DeviceAssessmentState
 ) {
     val res = state.result ?: return
-    if (state.applying || state.presetApplying) return
+    if (state.applying) return
     scope.launch {
         state.applying = true
-        // Shared revert slot: any apply invalidates the other path's "Applied" claim.
-        state.presetAppliedCount = null
-        state.presetArmed = false
         val profile = res.profiles.firstOrNull { it.kind == state.selectedProfile }
         val outcome = DeviceAssessmentApplier.apply(
             dataStore = assessmentDataStore(context),
@@ -149,36 +137,6 @@ internal fun runApplyAssessment(
     }
 }
 
-internal fun runApplyShieldPreset(
-    scope: CoroutineScope,
-    context: Context,
-    state: DeviceAssessmentState
-) {
-    if (state.applying || state.presetApplying) return
-    scope.launch {
-        state.presetApplying = true
-        // Shared revert slot: this apply replaces any assessment snapshot and
-        // invalidates the assessment apply card's "Applied" claim.
-        state.appliedCount = null
-        state.applyArmed = false
-        val outcome = DeviceAssessmentApplier.apply(
-            dataStore = assessmentDataStore(context),
-            plan = ShieldPreset.plan,
-            profile = ShieldPreset.profile,
-            // Same live safe-limit guard the assessment apply uses: the
-            // applier clamps the target down if this device's tier can't
-            // fit target + parallel overhead (on the 2 GB reference Shield
-            // this fires: 200 → 150, meminfo 2026-08-29).
-            safeLimitMb = NuvioExoPlayerPerformanceHelper.getSafeNativeMemoryLimitMb(context),
-            source = DeviceAssessmentApplier.ChangeSource.SHIELD_PRESET
-        )
-        state.presetAppliedCount = outcome.writtenCount
-        state.presetArmed = false
-        state.presetExpanded = false
-        state.presetApplying = false
-    }
-}
-
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun LazyListScope.deviceAssessmentItems(
     state: DeviceAssessmentState,
@@ -186,23 +144,8 @@ internal fun LazyListScope.deviceAssessmentItems(
     /** The Settings shell's entry requester: the section's first row takes it. */
     entryFocusRequester: FocusRequester?,
     onRun: () -> Unit,
-    onApply: () -> Unit,
-    onApplyPreset: () -> Unit
+    onApply: () -> Unit
 ) {
-    // Q12: the hand-built preset is for the reference Shield only. Entry lands on the first row.
-    val showPreset = DeviceQuirks.current().isShield
-    val presetEntry = entryFocusRequester.takeIf { showPreset }
-    val runEntry = entryFocusRequester.takeUnless { showPreset }
-    if (showPreset) {
-        item(key = "assessment_preset") {
-            ShieldPresetCard(
-                state = state,
-                onApply = onApplyPreset,
-                modifier = Modifier.optionalFocusRequester(presetEntry)
-            )
-        }
-    }
-
     item(key = "assessment_run") {
         val hasStream = !diagnostics.streamUrl.isNullOrBlank()
         SettingsValueRow(
@@ -218,7 +161,7 @@ internal fun LazyListScope.deviceAssessmentItems(
             enabled = !state.running,
             trailingIcon = null,
             onClick = onRun,
-            modifier = Modifier.optionalFocusRequester(runEntry)
+            modifier = Modifier.optionalFocusRequester(entryFocusRequester)
         )
     }
 
@@ -265,7 +208,7 @@ internal fun LazyListScope.deviceAssessmentItems(
                 },
                 value = null,
                 trailingIcon = null,
-                enabled = !state.applying && !state.presetApplying && previewCount > 0,
+                enabled = !state.applying && previewCount > 0,
                 onClick = {
                     if (state.applyArmed) onApply() else state.applyArmed = true
                 }
@@ -302,7 +245,10 @@ private fun LazyListScope.assessmentResultItems(res: AssessmentResult, state: De
                 label = stringResource(R.string.assessment_header_device),
                 value = stringResource(
                     R.string.assessment_header_device_value,
-                    res.header.deviceRamLabel,
+                    NuvioExoPlayerPerformanceHelper.shownRamLabel(
+                        res.header.deviceRamLabel,
+                        stringResource(R.string.device_ram_unknown)
+                    ),
                     res.header.safeLimitMb,
                     res.header.warningLimitMb
                 )
@@ -361,22 +307,12 @@ private fun LazyListScope.assessmentResultItems(res: AssessmentResult, state: De
     }
     res.profiles.forEach { profile ->
         item(key = "assessment_profile_${profile.kind}") {
-            val values = if (profile.minCappedFromMs != null) {
-                stringResource(
-                    R.string.assessment_profile_values_capped,
-                    profile.initialBufferMs / 1000,
-                    profile.rebufferMs / 1000,
-                    profile.minBufferMs / 1000,
-                    profile.minCappedFromMs / 1000
-                )
-            } else {
-                stringResource(
-                    R.string.assessment_profile_values,
-                    profile.initialBufferMs / 1000,
-                    profile.rebufferMs / 1000,
-                    profile.minBufferMs / 1000
-                )
-            }
+            val values = stringResource(
+                R.string.assessment_profile_values,
+                profile.initialBufferMs / 1000,
+                profile.rebufferMs / 1000,
+                profile.minBufferMs / 1000
+            )
             val suggested = res.suggestedProfile == profile.kind
             SettingsSwitchRow(
                 title = if (suggested) {
@@ -408,146 +344,6 @@ private fun LazyListScope.assessmentResultItems(res: AssessmentResult, state: De
     }
     res.items.filter { it.tier == AssessmentTier.VERIFY }.forEach { verifyItem ->
         item(key = "assessment_verify_${verifyItem.key}") { AssessmentItemRow(verifyItem) }
-    }
-}
-
-/**
- * The hand-built Shield preset card (approved mockup: docs/design/mockups/shield-preset.webp,
- * restyled as a Settings card in Spec 31). Collapsed: title + subtitle + state line. Expanded: the
- * fixed value list stays inside the card; Apply preset and Cancel render as separate rows BELOW
- * the card, so the card itself is one target (expand) and the rows are the next two.
- * Arm-to-confirm guards apply. Rides the same undo slot as the assessment (Undo the last change in
- * Playback › Buffer & network › This TV); the state lines say so. Target / memory figures
- * preview the applier's live safe-limit clamp and the RAM tier's target ceiling via ShieldPreset.effective*, so the
- * advertised values are what the player gets (the 2017 reference Shield is the 2 GB model: 250 MB rung -> 100/196,
- * Spec 147 D4; see ShieldPreset KDoc).
- */
-@Composable
-private fun ShieldPresetCard(
-    state: DeviceAssessmentState,
-    onApply: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val context = LocalContext.current
-    val marquee = NuvioTheme.marquee
-    val safeLimitMb = NuvioExoPlayerPerformanceHelper.getSafeNativeMemoryLimitMb(context)
-    val effectiveTargetMb = ShieldPreset.effectiveTargetMb(safeLimitMb)
-    val ramGbLabel = String.format(Locale.US, "%.1f", NuvioExoPlayerPerformanceHelper.getDevicePhysicalRamGb(context))
-    Column(verticalArrangement = Arrangement.spacedBy(marquee.settings.rowGap)) {
-        SettingsCard(
-            modifier = modifier,
-            onClick = { if (!state.presetExpanded && !state.presetApplying) state.presetExpanded = true }
-        ) {
-            Text(
-                text = stringResource(R.string.assessment_preset_title),
-                style = NuvioTheme.textStyles.button,
-                color = NuvioPrimitives.white
-            )
-            if (!state.presetExpanded) {
-                Text(
-                    text = stringResource(R.string.assessment_preset_sub, ramGbLabel),
-                    style = NuvioTheme.textStyles.panelHelper,
-                    color = marquee.onImage3
-                )
-                Text(
-                    text = state.presetAppliedCount?.let {
-                        stringResource(R.string.assessment_preset_state_applied, it)
-                    } ?: stringResource(R.string.assessment_preset_state_unapplied),
-                    style = NuvioTheme.textStyles.settingsNote,
-                    color = marquee.onImage3
-                )
-            } else {
-                SettingsResultLine(
-                    stringResource(R.string.assessment_preset_k_target),
-                    stringResource(
-                        R.string.assessment_preset_v_target,
-                        effectiveTargetMb,
-                        ShieldPreset.secondsOfReference4k(effectiveTargetMb)
-                    )
-                )
-                SettingsResultLine(
-                    stringResource(R.string.assessment_preset_k_max),
-                    stringResource(R.string.assessment_preset_v_max, ShieldPreset.MAX_BUFFER_MS / 1000)
-                )
-                SettingsResultLine(
-                    stringResource(R.string.assessment_preset_k_profile),
-                    stringResource(R.string.assessment_preset_v_profile)
-                )
-                SettingsResultLine(
-                    stringResource(R.string.assessment_preset_k_parallel),
-                    stringResource(
-                        R.string.assessment_preset_v_parallel,
-                        ShieldPreset.PARALLEL_CONNECTIONS,
-                        ShieldPreset.PARALLEL_CHUNK_KB / 1024
-                    )
-                )
-                SettingsResultLine(
-                    stringResource(R.string.assessment_preset_k_back),
-                    stringResource(R.string.assessment_preset_v_back)
-                )
-                SettingsResultLine(
-                    stringResource(R.string.assessment_preset_k_afr),
-                    stringResource(R.string.assessment_preset_v_afr)
-                )
-                SettingsResultLine(
-                    stringResource(R.string.assessment_preset_k_mem),
-                    // Live figures, not baked numbers: the safe limit is per-device (the F3
-                    // re-tiering proved a hardcoded figure drifts) and the estimate previews the
-                    // applier's safe-limit clamp so it matches what apply writes.
-                    stringResource(
-                        R.string.assessment_preset_v_mem,
-                        ShieldPreset.effectiveEstimatedNativeMb(safeLimitMb),
-                        safeLimitMb
-                    )
-                )
-                Text(
-                    text = stringResource(R.string.assessment_preset_untouched),
-                    style = NuvioTheme.textStyles.settingsNote,
-                    color = marquee.onImage3
-                )
-            }
-        }
-        if (state.presetExpanded) {
-            // Separate rows BELOW the card (approved mockup), not inside the value block:
-            // focus goes card -> Apply -> Cancel -> next row.
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
-            ) {
-                SettingsValueRow(
-                    modifier = Modifier.weight(1.7f),
-                    title = stringResource(
-                        if (state.presetApplying) R.string.assessment_preset_apply_applying
-                        else R.string.assessment_preset_apply_title
-                    ),
-                    subtitle = if (!state.presetApplying && state.presetArmed) {
-                        stringResource(
-                            R.string.assessment_preset_apply_confirm_sub,
-                            ShieldPreset.expectedWriteCount(safeLimitMb)
-                        )
-                    } else {
-                        null
-                    },
-                    value = null,
-                    trailingIcon = null,
-                    enabled = !state.presetApplying && !state.applying,
-                    onClick = {
-                        if (state.presetArmed) onApply() else state.presetArmed = true
-                    }
-                )
-                SettingsValueRow(
-                    modifier = Modifier.weight(1f),
-                    title = stringResource(R.string.assessment_preset_cancel),
-                    value = null,
-                    trailingIcon = null,
-                    enabled = !state.presetApplying && !state.applying,
-                    onClick = {
-                        state.presetExpanded = false
-                        state.presetArmed = false
-                    }
-                )
-            }
-        }
     }
 }
 

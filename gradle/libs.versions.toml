@@ -16,6 +16,7 @@ hiltNavigationCompose = "1.2.0"
 retrofit = "2.12.0"
 okhttp = "4.12.0"
 okhttpRuntime = "5.3.2"  # the strict runtime pin in app/build.gradle.kts; okhttp5 artifacts must match it
+robolectric = "4.18.1"  # JVM Android tests (Spec 192 T3e font measures; SDK pinned in @Config)
 coroutines = "1.8.1"
 coil = "3.3.0"
 navigationCompose = "2.8.9"
@@ -64,6 +65,7 @@ okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhtt
 okhttp-logging = { group = "com.squareup.okhttp3", name = "logging-interceptor", version.ref = "okhttp" }
 okhttp-dnsoverhttps = { group = "com.squareup.okhttp3", name = "okhttp-dnsoverhttps", version.ref = "okhttpRuntime" }  # Spec 97 X5
 mockwebserver = { group = "com.squareup.okhttp3", name = "mockwebserver", version.ref = "okhttpRuntime" }
+robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }
 
 # Coroutines
 coroutines-core = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-core", version.ref = "coroutines" }

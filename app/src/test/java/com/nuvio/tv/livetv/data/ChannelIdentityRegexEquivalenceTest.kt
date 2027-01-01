@@ -14,6 +14,10 @@ import org.junit.Test
  * regex and Android's ICU regex agree: ICU also ends lines at U+000B/U+000C and takes any
  * Unicode letter or mark as a `\b` word character, where JDK 21 does neither; those Android
  * rules are pinned by the last test instead.
+ *
+ * The provider-id scan is compared as the token it yields (Spec 176 G1), on the jmp2.uk shapes the
+ * old regexes knew: the Pluto TV stitch shape added then has no old counterpart, and is pinned in
+ * `ChannelIdentityTest`.
  */
 class ChannelIdentityRegexEquivalenceTest {
 
@@ -35,7 +39,7 @@ class ChannelIdentityRegexEquivalenceTest {
             if (ChannelIdentity.tvgIdKeys(name).size == 2) hits[1]++
             if (ChannelIdentity.stripCountrySuffix(name) != name) hits[2]++
             if (QUALITY_WORDS.any { it in name.lowercase() } && ChannelIdentity.nameWords(name).none { it in QUALITY_WORDS }) hits[3]++
-            if (ChannelIdentity.providerId(url) != null) hits[4]++
+            if (ChannelIdentity.providerToken(url) != null) hits[4]++
         }
         // The generator must reach every rule, or the comparison proves nothing.
         hits.forEachIndexed { i, n -> assertTrue("rule $i hit only $n times", n >= 200) }
@@ -61,7 +65,7 @@ class ChannelIdentityRegexEquivalenceTest {
         assertEquals(m, Old.tvgIdKeys(input), ChannelIdentity.tvgIdKeys(input))
         assertEquals(m, Old.normalizeCountry(input), ChannelIdentity.normalizeCountry(input))
         assertEquals(m, Old.stripCountrySuffix(input), ChannelIdentity.stripCountrySuffix(input))
-        assertEquals(m, Old.providerId(input), ChannelIdentity.providerId(input))
+        assertEquals(m, Old.providerId(input), ChannelIdentity.providerToken(input)?.let(ChannelIdentity::tokenRef))
     }
 
     private fun url(random: Random): String = buildString {

@@ -10,8 +10,7 @@ import org.junit.Test
 
 /**
  * Spec 93 P2 (port of ysosrs 7abbc5ee3's tests): a DV track played as its HEVC base layer is
- * labelled from bl_signal_compatibility_id. Helper-level: a whole-file MKV run cannot publish a
- * track Format on the JVM (android.util.SparseArray is a stub; see MatroskaTracksAfterClustersTest).
+ * labelled from bl_signal_compatibility_id (helper-level tests).
  */
 class DolbyVisionBaseLayerColorTest {
 

@@ -45,10 +45,11 @@ class TrackPreferenceForPersistenceTest {
     }
 
     @Test
-    fun `a field the player cleared stays cleared, the loaded one does not refill it`() {
-        val remembered = TrackPreference(audio = germanAudio, subtitle = null)
-        val result = trackPreferenceForPersistence(remembered = remembered, pending = null, loaded = loaded)
-        assertEquals(remembered, result)
+    fun `a pick made before the record was read does not erase the other half`() {
+        val french = RememberedTrackSelection(language = "fr", name = "French", trackId = "3")
+        val picked = TrackPreference(audio = french)
+        val result = trackPreferenceForPersistence(remembered = picked, pending = null, loaded = loaded)
+        assertEquals(TrackPreference(audio = french, subtitle = englishSubs), result)
     }
 
     @Test

@@ -41,10 +41,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -272,20 +274,23 @@ internal fun SourcesCircleRow(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    // More chips follow: the row's end fades out over them.
+                    // More chips follow: the row's end fades out over them (the left end in RTL, Spec 192 D13).
                     .drawWithContent {
                         drawContent()
                         if (scroll.canScrollForward) {
                             val width = tokens.pinFadeWidth.toPx()
-                            drawRect(
-                                brush = Brush.horizontalGradient(
-                                    colors = listOf(Color.Transparent, tokens.pinFade),
-                                    startX = size.width - width,
-                                    endX = size.width
-                                ),
-                                topLeft = Offset(size.width - width, 0f),
-                                size = Size(width, size.height)
-                            )
+                            // Drawn at the right end and mirrored in RTL, like the hand-off bar.
+                            scale(if (layoutDirection == LayoutDirection.Rtl) -1f else 1f, 1f) {
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        colors = listOf(Color.Transparent, tokens.pinFade),
+                                        startX = size.width - width,
+                                        endX = size.width
+                                    ),
+                                    topLeft = Offset(size.width - width, 0f),
+                                    size = Size(width, size.height)
+                                )
+                            }
                         }
                     }
                     .horizontalScroll(scroll),

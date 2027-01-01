@@ -6,6 +6,7 @@ import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -25,11 +26,13 @@ class LiveMediaSourcesTest {
 
     @Before
     fun setUp() {
+        LiveMediaSources.clearSniffCache()
         server = MockWebServer().apply { start() }
     }
 
     @After
     fun tearDown() {
+        LiveMediaSources.clearSniffCache()
         server.shutdown()
     }
 
@@ -146,5 +149,124 @@ class LiveMediaSourcesTest {
         val normalized = LiveMediaSources.normalize(LiveStream("http://me:pw@host.example/live/1.ts"))
         assertEquals("http://host.example/live/1.ts", normalized.url)
         assertEquals("Basic bWU6cHc=", normalized.headers["Authorization"])
+    }
+
+    @Test
+    fun `sniff cache hit skips the network for adaptive and progressive outcomes`() = runTest {
+        val clock = { 10_000L }
+        server.enqueue(MockResponse().setBody("#EXTM3U\n#EXT-X-VERSION:3\n"))
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/cache/hls"), client, clock))
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/cache/hls"), client, clock))
+        assertEquals(1, server.requestCount)
+
+        val ts = ByteArray(400).also { it[0] = 0x47; it[188] = 0x47 }
+        server.enqueue(MockResponse().setHeader("Content-Type", "video/mp2t").setBody(okio.Buffer().write(ts)))
+        assertNull(LiveMediaSources.resolveMimeType(request("/cache/ts"), client, clock))
+        assertNull(LiveMediaSources.resolveMimeType(request("/cache/ts"), client, clock))
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun `sniff cache does not cache http or network failures`() = runTest {
+        val clock = { 10_000L }
+        server.enqueue(MockResponse().setResponseCode(503).setBody("#EXTM3U"))
+        server.enqueue(MockResponse().setBody("#EXTM3U"))
+        assertNull(LiveMediaSources.resolveMimeType(request("/cache/http-fail"), client, clock))
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/cache/http-fail"), client, clock))
+        assertEquals(2, server.requestCount)
+
+        // DISCONNECT_AFTER_REQUEST triggers on pooled sockets too (DISCONNECT_AT_START only fires on new accepts);
+        // disable retries so the first call surfaces IOException to Callback.onFailure instead of consuming the next response.
+        val noRetryClient = client.newBuilder().retryOnConnectionFailure(false).build()
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        server.enqueue(MockResponse().setBody("#EXTM3U"))
+        assertNull(LiveMediaSources.resolveMimeType(request("/cache/net-fail"), noRetryClient, clock))
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/cache/net-fail"), noRetryClient, clock))
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
+    fun `sniff cache re-sniffs after TTL expires`() = runTest {
+        var now = 10_000L
+        server.enqueue(MockResponse().setBody("#EXTM3U"))
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/dash+xml").setBody("<MPD/>"))
+
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/cache/ttl"), client) { now })
+        assertEquals(1, server.requestCount)
+
+        now += LiveMediaSources.SNIFF_CACHE_TTL_MS - 1
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/cache/ttl"), client) { now })
+        assertEquals(1, server.requestCount)
+
+        now += 1
+        assertEquals(MimeTypes.APPLICATION_MPD, LiveMediaSources.resolveMimeType(request("/cache/ttl"), client) { now })
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun `sniff cache evicts least recently used entry past the bound`() = runTest {
+        val clock = { 10_000L }
+        val max = LiveMediaSources.SNIFF_CACHE_MAX_ENTRIES
+        repeat(max + 2) { server.enqueue(MockResponse().setBody("#EXTM3U")) }
+
+        for (i in 0..<max) {
+            assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/lru/$i"), client, clock))
+        }
+        assertEquals(max, server.requestCount)
+
+        // Touch /lru/0 so /lru/1 becomes the least recently used entry.
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/lru/0"), client, clock))
+        assertEquals(max, server.requestCount)
+
+        // Adding one more entry evicts /lru/1 while keeping /lru/0.
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/lru/$max"), client, clock))
+        assertEquals(max + 1, server.requestCount)
+
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/lru/0"), client, clock))
+        assertEquals(max + 1, server.requestCount)
+
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/lru/1"), client, clock))
+        assertEquals(max + 2, server.requestCount)
+    }
+
+    @Test
+    fun `sniff cache does not cache inconclusive 2xx responses`() = runTest {
+        val clock = { 10_000L }
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody(""))
+        server.enqueue(MockResponse().setBody("#EXTM3U"))
+        assertNull(LiveMediaSources.resolveMimeType(request("/cache/empty-200"), client, clock))
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/cache/empty-200"), client, clock))
+
+        server.enqueue(MockResponse().setResponseCode(204))
+        server.enqueue(MockResponse().setBody("#EXTM3U"))
+        assertNull(LiveMediaSources.resolveMimeType(request("/cache/no-content"), client, clock))
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/cache/no-content"), client, clock))
+
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Type", "text/html").setBody("<html><body>error</body></html>"))
+        server.enqueue(MockResponse().setBody("#EXTM3U"))
+        assertNull(LiveMediaSources.resolveMimeType(request("/cache/html-200"), client, clock))
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(request("/cache/html-200"), client, clock))
+
+        assertEquals(6, server.requestCount)
+    }
+
+    @Test
+    fun `sniff cache separates entries with different authorization headers on the same url`() = runTest {
+        val clock = { 10_000L }
+        val userA = request("/cache/auth", mapOf("Authorization" to "Basic YWxpY2U6MQ==", "Referer" to "https://a.example/"))
+        val userB = request("/cache/auth", mapOf("Authorization" to "Basic Ym9iOjI=", "Referer" to "https://a.example/"))
+        val userACaseAndOrder = request("/cache/auth", mapOf("referer" to "https://a.example/", "authorization" to "Basic YWxpY2U6MQ=="))
+
+        server.enqueue(MockResponse().setBody("#EXTM3U"))
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/dash+xml").setBody("<MPD/>"))
+
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(userA, client, clock))
+        assertEquals(MimeTypes.APPLICATION_MPD, LiveMediaSources.resolveMimeType(userB, client, clock))
+        assertEquals(2, server.requestCount)
+
+        // Same URL and headers (different casing and order) hits the existing entry.
+        assertEquals(MimeTypes.APPLICATION_M3U8, LiveMediaSources.resolveMimeType(userACaseAndOrder, client, clock))
+        assertEquals(2, server.requestCount)
     }
 }

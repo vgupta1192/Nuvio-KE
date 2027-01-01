@@ -110,7 +110,7 @@ class BackupChecksTest {
     fun `photos need a gallery name, a JPEG header, the size cap and the count cap`() {
         refused("photo name") { BackupChecks.checkBody(header(), body(BackupEntry.Photo("../../x.jpg", jpeg))) }
         refused("photo name") {
-            BackupChecks.checkBody(header(), body(BackupEntry.Photo(PHOTO_NAME.replace("avatar", "poster"), jpeg)))
+            BackupChecks.checkBody(header(), body(BackupEntry.Photo(PHOTO_NAME.replace("avatar", "cover"), jpeg)))
         }
         refused("photo name") {
             BackupChecks.checkBody(header(), body(BackupEntry.Photo(PHOTO_NAME.replace("1763000000000", "9999999999999999999"), jpeg)))
@@ -133,6 +133,17 @@ class BackupChecksTest {
         val withExcluded = body(BackupEntry.Prefs("update_settings", values = mapOf("known_release" to BackupValue.Str("https://x"))))
         BackupChecks.checkBody(header(), withExcluded)
         refused("excluded key") { BackupChecks.checkBody(header(), withExcluded, writing = true) }
+    }
+
+    @Test
+    fun `only a subtitle font every TV has may be written`() {
+        fun font(value: BackupValue, key: String = "subtitle_font_id") =
+            body(BackupEntry.Prefs("player_settings", profile = 1, values = mapOf(key to value)))
+        BackupChecks.checkBody(header(), font(BackupValue.Str("builtin-inter")), writing = true)
+        BackupChecks.checkBody(header(), font(BackupValue.Str("")), writing = true)
+        refused("excluded key") { BackupChecks.checkBody(header(), font(BackupValue.Str("font-1-abc")), writing = true) }
+        refused("excluded key") { BackupChecks.checkBody(header(), font(BackupValue.IntValue(1)), writing = true) }
+        refused("excluded key") { BackupChecks.checkBody(header(), font(BackupValue.Str("Inter"), "subtitle_font_name"), writing = true) }
     }
 
     @Test

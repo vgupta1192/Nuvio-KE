@@ -2,6 +2,7 @@ package com.nuvio.tv.core.server
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.nuvio.tv.data.local.MyPhotoGroup
 import com.nuvio.tv.data.local.MyPhotoKind
 import fi.iki.elonen.NanoHTTPD
 import java.io.ByteArrayOutputStream
@@ -15,16 +16,16 @@ class PendingPhoto(val id: String, val kind: MyPhotoKind, val jpeg: ByteArray)
 /** An uploaded image's header facts. */
 data class PhotoBounds(val mimeType: String?, val width: Int, val height: Int)
 
-/** The image decoder seam: BitmapFactory on the TV ([AndroidPhotoCodec]); unit tests fake it (no Robolectric). */
+/** The image decoder seam: BitmapFactory on the TV ([AndroidPhotoCodec]); most tests fake it. */
 interface PhotoCodec {
     /** The header only (no pixels); null when [bytes] is not an image the platform reads. */
     fun bounds(bytes: ByteArray): PhotoBounds?
 
     /**
-     * Full decode and a fresh JPEG q90 (no EXIF/GPS, nothing after the image); null when the decode
-     * fails or the pixels are not [width] x [height].
+     * Full decode and a fresh JPEG (no EXIF/GPS, nothing after the image) no larger than [kind]'s group keeps; null when
+     * the decode fails or the pixels are not [kind]'s size.
      */
-    fun reencodeJpeg(bytes: ByteArray, width: Int, height: Int): ByteArray?
+    fun reencodeJpeg(bytes: ByteArray, kind: MyPhotoKind): ByteArray?
 }
 
 object AndroidPhotoCodec : PhotoCodec {
@@ -35,18 +36,25 @@ object AndroidPhotoCodec : PhotoCodec {
         return PhotoBounds(options.outMimeType, options.outWidth, options.outHeight)
     }
 
-    override fun reencodeJpeg(bytes: ByteArray, width: Int, height: Int): ByteArray? {
+    override fun reencodeJpeg(bytes: ByteArray, kind: MyPhotoKind): ByteArray? {
         val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
         return try {
-            if (bitmap.width != width || bitmap.height != height) return null
+            if (bitmap.width != kind.width || bitmap.height != kind.height) return null
             val out = ByteArrayOutputStream()
-            if (bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)) out.toByteArray() else null
+            qualities(kind.group).firstNotNullOfOrNull { quality ->
+                out.reset()
+                if (bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out) && out.size() <= kind.group.maxBytes) out.toByteArray() else null
+            }
         } finally {
             bitmap.recycle()
         }
     }
 
-    private const val JPEG_QUALITY = 90
+    /** A poster photo steps down until it fits: at 10 even black and white noise does (271 KB of 300, Spec 212 H2). */
+    private fun qualities(group: MyPhotoGroup): List<Int> = when (group) {
+        MyPhotoGroup.Profile -> listOf(90)
+        MyPhotoGroup.Poster -> listOf(85, 75, 65, 55, 45, 35, 25, 20, 10)
+    }
 }
 
 /**
@@ -54,16 +62,17 @@ object AndroidPhotoCodec : PhotoCodec {
  * is one session: its own 128-bit [token] (every route lives under `/u/<token>/`) and a single
  * pending slot, so at most one photo waits for the TV's OK.
  *
- * Routes: `GET /u/<t>/` the phone page ([pageHtml]); `POST /u/<t>/photo?kind=avatar|background`
- * a raw `image/jpeg` body. The POST answers in the Design's order: guard, token, kind (400; a
- * cheap check added between the token and the gallery, it claims nothing), gallery full
+ * Routes: `GET /u/<t>/` the phone page ([pageHtml]); `POST /u/<t>/photo?kind=<prefix>` a raw
+ * `image/jpeg` body of one of the session's [kinds] (Spec 212 H10). The POST answers in the
+ * Design's order: guard, token, kind (400; a cheap check added between the token and the gallery, it claims nothing), gallery full
  * (409 [FULL]), claim the slot (409 [BUSY]), Content-Length (411 / 413), read, validate (exact
- * D6 size, JPEG, re-encoded by [codec]), then [onPending] with the session, so a caller can drop
+ * size of the kind, JPEG, re-encoded by [codec]), then [onPending] with the session, so a caller can drop
  * a result from a session it has stopped. Error bodies are generic words; the page maps them to
  * its own text.
  */
 class PhotoUploadServer internal constructor(
     private val token: String,
+    private val kinds: Set<MyPhotoKind>,
     private val pageHtml: () -> String,
     private val isGalleryFull: () -> Boolean,
     private val codec: PhotoCodec,
@@ -111,7 +120,7 @@ class PhotoUploadServer internal constructor(
 
     private fun receive(session: IHTTPSession): Response {
         val requested = session.parameters["kind"]?.singleOrNull()
-        val kind = MyPhotoKind.entries.firstOrNull { it.prefix == requested }
+        val kind = kinds.firstOrNull { it.prefix == requested }
             ?: return plain(Response.Status.BAD_REQUEST, BAD_REQUEST)
         if (isGalleryFull()) return session.earlyAnswer(Response.Status.CONFLICT, FULL)
         if (!slot.compareAndSet(Slot.Free, Slot.Receiving)) return session.earlyAnswer(Response.Status.CONFLICT, BUSY)
@@ -137,11 +146,11 @@ class PhotoUploadServer internal constructor(
         }
     }
 
-    /** Exactly the D6 size and a JPEG by its header, then re-encoded (the stored file is never the uploaded bytes). */
+    /** Exactly [kind]'s size and a JPEG by its header, then re-encoded (the stored file is never the uploaded bytes). */
     private fun validated(kind: MyPhotoKind, bytes: ByteArray): ByteArray? {
         val bounds = codec.bounds(bytes) ?: return null
         if (bounds.mimeType != JPEG_MIME || bounds.width != kind.width || bounds.height != kind.height) return null
-        return codec.reencodeJpeg(bytes, kind.width, kind.height)
+        return codec.reencodeJpeg(bytes, kind)
     }
 
     /** An answer before the body is read (404, 409), after draining a body within the cap. */
@@ -176,6 +185,7 @@ class PhotoUploadServer internal constructor(
                 "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
         fun startOnAvailablePort(
+            kinds: Set<MyPhotoKind>,
             pageHtml: () -> String,
             isGalleryFull: () -> Boolean,
             onPending: (PhotoUploadServer, PendingPhoto) -> Unit,
@@ -183,7 +193,7 @@ class PhotoUploadServer internal constructor(
             startPort: Int = DEFAULT_PORT,
             maxAttempts: Int = 10
         ): PhotoUploadServer? = startOnFirstAvailablePort(startPort, maxAttempts) { port ->
-            PhotoUploadServer(newSessionToken(), pageHtml, isGalleryFull, codec, onPending, hostname = null, port = port)
+            PhotoUploadServer(newSessionToken(), kinds, pageHtml, isGalleryFull, codec, onPending, hostname = null, port = port)
         }
     }
 }

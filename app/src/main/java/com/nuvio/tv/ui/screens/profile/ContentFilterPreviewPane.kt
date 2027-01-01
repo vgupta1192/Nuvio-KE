@@ -170,6 +170,7 @@ private fun PreviewOption(choice: PreviewChoice, art: AvatarArt?, picked: Boolea
 private fun previewSummaryText(summary: PreviewSummary): String = when (summary) {
     is PreviewSummary.On -> stringResource(R.string.content_filters_on_count, summary.count)
     PreviewSummary.MyWordsOnly -> stringResource(R.string.content_filters_my_words)
+    PreviewSummary.HiddenTitlesOnly -> stringResource(R.string.content_filters_hidden_titles)
     PreviewSummary.NothingOn -> stringResource(R.string.content_filters_preview_nothing_on)
     PreviewSummary.Unreadable -> stringResource(R.string.content_filters_preview_unreadable)
 }

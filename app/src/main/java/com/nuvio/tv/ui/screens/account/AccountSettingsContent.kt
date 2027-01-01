@@ -53,6 +53,7 @@ import com.nuvio.tv.ui.screens.settings.optionalFocusRequester
 import com.nuvio.tv.ui.screens.settings.rememberSettingsReturnTarget
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import kotlinx.coroutines.delay
 
 private const val ROW_SIGN_IN = "account_sign_in"
@@ -76,6 +77,7 @@ internal fun AccountSettingsInline(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
+    val signingOut by viewModel.signingOut.collectAsStateWithLifecycle()
     val activeProfile by viewModel.activeProfile.collectAsStateWithLifecycle()
     val activeServer = serverViewModel.uiState.collectAsStateWithLifecycle().value.activeServer
     val signInRow = rememberSettingsReturnTarget(ROW_SIGN_IN)
@@ -115,6 +117,7 @@ internal fun AccountSettingsInline(
                     overview = uiState.syncOverview,
                     overviewLoading = uiState.isSyncOverviewLoading,
                     serverValue = serverValue,
+                    signingOut = signingOut,
                     onSyncNow = {
                         if (!viewModel.syncNow()) {
                             toast?.show(if (status.running) syncRunningMessage else syncThrottledMessage)
@@ -195,6 +198,7 @@ private fun LazyListScope.signedInItems(
     overview: List<ProfileSyncStats>?,
     overviewLoading: Boolean,
     serverValue: String,
+    signingOut: Boolean,
     onSyncNow: () -> Unit,
     onServer: () -> Unit,
     onSignOut: () -> Unit,
@@ -225,7 +229,9 @@ private fun LazyListScope.signedInItems(
     item(key = "account_sign_out") {
         SettingsValueRow(
             title = stringResource(R.string.account_sign_out_action),
-            value = null,
+            // Leaving Settings does not stop it, so the row says it is still running (Spec 201 D12). Focus stays here.
+            value = if (signingOut) stringResource(R.string.account_signing_out) else null,
+            enabled = !signingOut,
             destructive = true,
             trailingIcon = null,
             onClick = onSignOut,
@@ -345,6 +351,7 @@ private fun SyncedDataTable(rows: List<ProfileSyncStats>) {
                 color = NuvioTheme.marquee.onImage3,
                 modifier = Modifier.weight(NAME_COLUMN_WEIGHT)
             )
+            // A long header ends in an ellipsis and keeps a gap to the column before it (Spec 192 D16, Spec 198 F4).
             headers.forEach { header ->
                 Text(
                     text = header.uppercase(),
@@ -352,7 +359,10 @@ private fun SyncedDataTable(rows: List<ProfileSyncStats>) {
                     color = NuvioTheme.marquee.onImage3,
                     textAlign = TextAlign.End,
                     maxLines = 1,
-                    modifier = Modifier.weight(1f)
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = NuvioTheme.spacing.sm)
                 )
             }
         }
@@ -371,7 +381,7 @@ private fun SyncedDataTable(rows: List<ProfileSyncStats>) {
                     )
                     Text(
                         text = row.profileName,
-                        style = NuvioTheme.textStyles.settingsResultLabel,
+                        style = NuvioTheme.textStyles.settingsResultLabel.forContent(),
                         color = NuvioPrimitives.white,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis

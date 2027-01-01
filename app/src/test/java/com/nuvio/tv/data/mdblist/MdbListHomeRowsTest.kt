@@ -38,8 +38,10 @@ class MdbListHomeRowsTest {
     private val ratingCap = mockk<ActiveRatingCap> { coEvery { current() } answers { cap } }
     private val admitted = mutableListOf<List<String>>()
     private var hidden = emptySet<String>()
+    private val disabledKeys = MutableStateFlow<List<String>>(emptyList())
     private val layout = mockk<LayoutPreferenceDataStore> {
         coEvery { admitMdbListKeys(any(), any()) } answers { admitted += secondArg<List<String>>(); hidden }
+        every { disabledHomeCatalogKeys } returns disabledKeys
     }
 
     private fun TestScope.homeRows() =
@@ -202,6 +204,21 @@ class MdbListHomeRowsTest {
         rows.loadMore("mdblist_watchlist")
         advanceUntilIdle()
         assertEquals(sent, engine.calls.size)
+    }
+
+    @Test
+    fun `the Watchlist row is on Home unless hidden or the profile is capped, with nothing sent, Spec 166 D24`() = runTest {
+        val rows = homeRows()
+        disabledKeys.value = listOf("mdblist_11", "addon_movie_top")
+        assertTrue(rows.watchlistOnHome())
+
+        disabledKeys.value = listOf("mdblist_watchlist")
+        assertFalse(rows.watchlistOnHome())
+
+        disabledKeys.value = emptyList()
+        cap = ContentRatingCap.STRICTEST
+        assertFalse(rows.watchlistOnHome())
+        assertTrue(engine.calls.isEmpty())
     }
 
     @Test

@@ -16,8 +16,9 @@ import javax.inject.Singleton
 /**
  * Builds the Picked for you list (Spec 100) from one profile's history and detail ratings: one TMDB
  * recommendations page per seed (at most [SCOUT_MAX_POSITIVE_SEEDS] + [SCOUT_MAX_NEGATIVE_SEEDS]) plus an
- * IMDb-to-TMDB lookup for each seed TmdbService has not cached and no rating stored the TMDB id of. No key: no request, empty list. A seed whose
- * lookup or page fails is skipped.
+ * IMDb-to-TMDB lookup for each seed TmdbService has not cached and no rating or tracker gave the TMDB id of. No key: no
+ * request, empty list. A seed whose lookup or page fails is skipped. [ratings] may hold tracker ratings and [dropped] the
+ * tracker's Dropped titles (Spec 139 C1); both are never picked.
  */
 @Singleton
 class ScoutPicksBuilder @Inject constructor(
@@ -30,9 +31,10 @@ class ScoutPicksBuilder @Inject constructor(
         progress: List<WatchProgress>,
         ratings: List<ScoutRatingEntry>,
         language: String,
-        now: Long
+        now: Long,
+        dropped: List<ScoutDropped> = emptyList()
     ): List<ScoutPick> {
-        val seeds = scoutSeeds(watched, progress, now, ratings)
+        val seeds = scoutSeeds(watched, progress, now, ratings, dropped)
         // Only minuses (a first Not for me): nothing to ask more of, so no request.
         if (seeds.none { it.weight > 0 }) return emptyList()
         val key = apiKeys.key()
@@ -42,7 +44,7 @@ class ScoutPicksBuilder @Inject constructor(
         val ids = coroutineScope {
             seeds.map { seed ->
                 async {
-                    // A rating's stored TMDB id (D6; every rating has one, D7), so only history is looked up here.
+                    // A rating's stored TMDB id (D6; every detail rating has one, D7) or the tracker's; else a lookup.
                     (seed.tmdbId ?: runCatching { tmdbService.ensureTmdbId(seed.contentId, seed.tv.mediaType()) }
                         .getOrNullUnlessCancelled()?.toIntOrNull())?.let { seed to it }
                 }
@@ -65,7 +67,15 @@ class ScoutPicksBuilder @Inject constructor(
         }
 
         val local = scoutLocalExclusions(watched, progress, tmdbService::cachedTmdbId)
-        val exclusions = local.copy(keys = local.keys + ratedKeys + ids.map { (seed, id) -> scoutKey(id, seed.tv) })
+        val droppedKeys = dropped.flatMapTo(HashSet()) { it.keys }
+        // A Dropped title or a tracker rating with no TMDB id (an anime known by Kitsu or MAL) meets no pick by key:
+        // its name keeps it out, as a watched title's does. Detail ratings always carry one (D7).
+        val untyped = dropped.filter { it.tmdbId == null }.map { it.name to it.tv } +
+            ratings.filter { it.tmdbId == null }.map { it.name to it.tv }
+        val exclusions = ScoutExclusions(
+            keys = local.keys + ratedKeys + droppedKeys + ids.map { (seed, id) -> scoutKey(id, seed.tv) },
+            titles = local.titles + untyped.filter { (name, _) -> name.isNotBlank() }.map { (name, tv) -> scoutTitleKey(name, tv) }
+        )
         return scoutRank(resolved, exclusions)
     }
 

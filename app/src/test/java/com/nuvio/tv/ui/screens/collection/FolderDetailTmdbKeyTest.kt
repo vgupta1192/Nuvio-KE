@@ -93,6 +93,7 @@ class FolderDetailTmdbKeyTest {
         trailerService = mockk(relaxed = true),
         tmdbCollectionSourceResolver = resolver,
         tmdbApiKeys = mockk<TmdbApiKeyProvider> { every { state } returns keyState },
+        tmdbService = mockk(relaxed = true),
         posterOptions = mockk(relaxed = true)
     )
 

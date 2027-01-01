@@ -26,7 +26,12 @@ data class TrailerPreviewCandidate(
      * The grid card's own image model (its Coil request, Spec 123 C5), opaque here: the overlay redraws the card's
      * art from the same request, so it is a memory-cache hit. Null for rows and cards without art.
      */
-    val poster: Any? = null
+    val poster: Any? = null,
+    /**
+     * Whose picks [poster] was drawn with (`ArtworkPicks.profileId`, null = no profile certain): the overlay draws no
+     * preview of another id (Spec 211 P2).
+     */
+    val profileId: Int? = null
 )
 
 data class TrailerPreviewSource(val videoUrl: String, val audioUrl: String?)

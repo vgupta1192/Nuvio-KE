@@ -9,6 +9,7 @@ import com.nuvio.tv.domain.model.LibraryEntryInput
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.Video
 import com.nuvio.tv.domain.model.WatchProgress
+import com.nuvio.tv.domain.model.airedRule
 import com.nuvio.tv.domain.repository.LibraryRepository
 import com.nuvio.tv.domain.repository.MetaRepository
 import com.nuvio.tv.domain.repository.WatchProgressRepository
@@ -16,6 +17,9 @@ import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
@@ -27,6 +31,8 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Reusable controller for the long-press / hold-down poster options menu.
@@ -50,6 +56,11 @@ class PosterOptionsController @Inject constructor(
     private var scope: CoroutineScope? = null
     private var bound = false
     private var showJob: kotlinx.coroutines.Job? = null
+
+    /** Ids whose watched toggle is still being saved. The menu closes at once, so a title can be opened again before that. */
+    private val watchedInFlight = mutableSetOf<String>()
+
+    private fun isWatchedInFlight(vararg ids: String?): Boolean = ids.any { it != null && it in watchedInFlight }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     fun bind(scope: CoroutineScope) {
@@ -89,11 +100,32 @@ class PosterOptionsController @Inject constructor(
             .launchIn(scope)
     }
 
+    /**
+     * Opens the menu on [item]. A TMDB-numbered title needs its IMDb id first, maybe from the network: the menu opens at
+     * once with its two toggles waiting ([PosterOptionsState.isResolving]), at most [CANONICAL_LOOKUP_TIMEOUT_MS]
+     * (Spec 218 L11-04). Every other title opens once its library and watched states are read.
+     */
     fun show(item: MetaPreview, addonBaseUrl: String?) {
         val launchScope = this.scope ?: return
         showJob?.cancel()
+        if (needsLookup(item)) {
+            // The menu open before this one must not write its states onto this title.
+            targetFlow.value = null
+            _state.update { current ->
+                current.copy(
+                    target = item,
+                    originalItemId = item.id,
+                    addonBaseUrl = addonBaseUrl.orEmpty(),
+                    isInLibrary = false,
+                    isWatched = false,
+                    isLibraryPending = false,
+                    isWatchedPending = isWatchedInFlight(item.id),
+                    isResolving = true
+                )
+            }
+        }
         showJob = launchScope.launch {
-            val canonical = canonicalize(item)
+            val canonical = withTimeoutOrNull(CANONICAL_LOOKUP_TIMEOUT_MS) { canonicalize(item) } ?: item
             val isSeries = canonical.apiType.equals("series", ignoreCase = true) ||
                 canonical.apiType.equals("tv", ignoreCase = true) ||
                 canonical.apiType.equals("anime", ignoreCase = true)
@@ -108,6 +140,8 @@ class PosterOptionsController @Inject constructor(
                 }.getOrDefault(false)
             }
 
+            // The runCatching reads above swallow a cancellation: a dismissed menu must not open again.
+            currentCoroutineContext().ensureActive()
             _state.update { current ->
                 current.copy(
                     target = canonical,
@@ -116,12 +150,16 @@ class PosterOptionsController @Inject constructor(
                     isInLibrary = initialIsInLibrary,
                     isWatched = initialIsWatched,
                     isLibraryPending = false,
-                    isWatchedPending = false
+                    isWatchedPending = isWatchedInFlight(canonical.id, item.id),
+                    isResolving = false
                 )
             }
             targetFlow.value = canonical
         }
     }
+
+    private fun needsLookup(item: MetaPreview): Boolean =
+        !item.id.startsWith("tt", ignoreCase = false) && parseTmdbId(item.id) != null
 
     private suspend fun canonicalize(item: MetaPreview): MetaPreview {
         if (item.id.startsWith("tt", ignoreCase = false)) return item
@@ -148,25 +186,27 @@ class PosterOptionsController @Inject constructor(
         showJob?.cancel()
         showJob = null
         targetFlow.value = null
-        _state.update { it.copy(target = null) }
+        _state.update { it.copy(target = null, isResolving = false) }
     }
 
     fun toggleLibrary() {
         val state = _state.value
         if (state.target == null) return
-        if (state.isLibraryPending) return
+        if (state.isLibraryPending || state.isResolving) return
         val scope = this.scope ?: return
 
         _state.update { it.copy(isLibraryPending = true) }
         scope.launch {
-            val canonical = ensureCanonical()
+            // Removed under the id the menu found it by; only an add looks the IMDb id up again.
+            val canonical = if (state.isInLibrary) state.target else ensureCanonical()
             if (canonical == null) {
                 _state.update { it.copy(isLibraryPending = false) }
                 return@launch
             }
             val input = canonical.toLibraryEntryInput(state.addonBaseUrl.takeIf { it.isNotBlank() })
             try {
-                libraryRepository.toggleDefault(input)
+                // What the label said: the id found just above may name a title the menu read as not saved.
+                libraryRepository.setInLibrary(input, inLibrary = !state.isInLibrary)
                 _state.update { it.copy(isLibraryPending = false) }
             } catch (ce: CancellationException) {
                 throw ce
@@ -181,7 +221,7 @@ class PosterOptionsController @Inject constructor(
         val state = _state.value
         val item = state.target ?: return
         if (!item.apiType.equals("movie", ignoreCase = true)) return
-        if (state.isWatchedPending) return
+        if (state.isWatchedPending || state.isResolving) return
         val scope = this.scope ?: return
 
         val currentlyWatched = state.isWatched
@@ -195,29 +235,30 @@ class PosterOptionsController @Inject constructor(
 
         watchProgressRepository.applyOptimisticWatchedMovie(optimisticIds, add = !currentlyWatched)
 
+        watchedInFlight += optimisticIds
         _state.update { it.copy(isWatchedPending = true) }
         scope.launch {
-            val canonical = ensureCanonical()
-            if (canonical == null) {
-                // Target vanished mid-toggle: undo the optimistic flip — the write never ran.
-                watchProgressRepository.revertOptimisticWatchedMovie(optimisticIds, add = !currentlyWatched)
-                _state.update { it.copy(isWatchedPending = false) }
-                return@launch
-            }
+            var applied = false
             try {
-                if (currentlyWatched) {
-                    watchProgressRepository.removeFromHistory(canonical.id, contentType = "movie")
-                } else {
-                    watchProgressRepository.markAsCompleted(buildCompletedMovieProgress(canonical))
+                // Unmarked under the id it was read as watched by, as toggleLibrary removes.
+                val canonical = (if (currentlyWatched) item else ensureCanonical()) ?: return@launch
+                save {
+                    if (currentlyWatched) {
+                        watchProgressRepository.removeFromHistory(canonical.id, contentType = "movie")
+                    } else {
+                        watchProgressRepository.markAsCompleted(buildCompletedMovieProgress(canonical))
+                    }
                 }
+                applied = true
             } catch (ce: CancellationException) {
                 throw ce
             } catch (error: Throwable) {
-                Log.w(TAG, "Failed to toggle watched for ${canonical.id}: ${error.message}")
-                // Revert optimistic update on failure
-                watchProgressRepository.revertOptimisticWatchedMovie(optimisticIds, add = !currentlyWatched)
+                Log.w(TAG, "Failed to toggle watched for ${item.id}: ${error.message}")
+            } finally {
+                // Not saved: the target vanished, the write failed, or the screen was left first (Spec 201 L16-11).
+                if (!applied) watchProgressRepository.revertOptimisticWatchedMovie(optimisticIds, add = !currentlyWatched)
+                endWatchedToggle(optimisticIds)
             }
-            _state.update { it.copy(isWatchedPending = false) }
         }
     }
 
@@ -228,7 +269,7 @@ class PosterOptionsController @Inject constructor(
             item.apiType.equals("tv", ignoreCase = true) ||
             item.apiType.equals("anime", ignoreCase = true)
         if (!isSeries) return
-        if (state.isWatchedPending) return
+        if (state.isWatchedPending || state.isResolving) return
         val scope = this.scope ?: return
 
         val currentlyWatched = state.isWatched
@@ -244,17 +285,14 @@ class PosterOptionsController @Inject constructor(
         }
         watchedSeriesStateHolder.update(applyOptimistic)
 
+        val inFlightIds = setOfNotNull(item.id, state.originalItemId)
+        watchedInFlight += inFlightIds
         _state.update { it.copy(isWatchedPending = true) }
         scope.launch {
-            val canonical = ensureCanonical()
-            if (canonical == null) {
-                // Target vanished mid-toggle: undo the optimistic badge — the write never ran.
-                watchedSeriesStateHolder.update(revertOptimistic)
-                _state.update { it.copy(isWatchedPending = false) }
-                return@launch
-            }
             var applied = false
             try {
+                // Unmarked under the id it was read as watched by, as toggleLibrary removes.
+                val canonical = (if (currentlyWatched) item else ensureCanonical()) ?: return@launch
                 applied = if (currentlyWatched) {
                     unmarkSeriesWatched(canonical)
                 } else {
@@ -263,20 +301,36 @@ class PosterOptionsController @Inject constructor(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (error: Throwable) {
-                Log.w(TAG, "Failed to toggle series watched for ${canonical.id}: ${error.message}")
+                Log.w(TAG, "Failed to toggle series watched for ${item.id}: ${error.message}")
+            } finally {
+                // The write never landed (the target vanished, the meta fetch failed, the write threw, or the
+                // screen was left first). The optimistic badge is persisted to disk, so without this revert it
+                // would keep claiming "watched" until the next CW-pipeline revalidation.
+                if (!applied) watchedSeriesStateHolder.update(revertOptimistic)
+                endWatchedToggle(inFlightIds)
             }
-            if (!applied) {
-                // The write never landed (meta fetch failed or the write threw). The
-                // optimistic badge is persisted to disk, so without this revert it would
-                // keep claiming "watched" until the next CW-pipeline revalidation.
-                watchedSeriesStateHolder.update(revertOptimistic)
-            }
-            _state.update { it.copy(isWatchedPending = false) }
         }
     }
 
-    /** @return true when the watched state was actually written; false when the meta fetch
-     *  failed and nothing was marked (the caller must revert optimistic state). */
+    /** Another title may be open by now, with a toggle of its own still running. */
+    private fun endWatchedToggle(ids: Set<String>) {
+        watchedInFlight -= ids
+        _state.update { it.copy(isWatchedPending = isWatchedInFlight(it.target?.id, it.originalItemId)) }
+    }
+
+    /**
+     * Runs a mark's [write] to its end even if the screen is left meanwhile, so the badge and the stores agree. A screen
+     * left before it starts no write: the lookups ahead of it may have swallowed the cancellation, and the profile it
+     * was meant for may no longer be the active one.
+     */
+    private suspend fun save(write: suspend () -> Unit) {
+        currentCoroutineContext().ensureActive()
+        withContext(NonCancellable) { write() }
+    }
+
+    /** Marks the aired episodes only (Spec 203 D3).
+     *  @return true when the watched state was actually written; false when the meta fetch
+     *  failed or no episode has aired, and nothing was marked (the caller must revert optimistic state). */
     private suspend fun markSeriesWatched(item: MetaPreview): Boolean {
         val episodes = fetchSeriesEpisodes(item)
             ?.filter { it.season != null && it.episode != null && it.season != 0 }
@@ -287,11 +341,14 @@ class PosterOptionsController @Inject constructor(
                 return false
             }
         if (episodes.isEmpty()) {
-            watchProgressRepository.markAsCompleted(buildCompletedMovieProgress(item))
+            save { watchProgressRepository.markAsCompleted(buildCompletedMovieProgress(item)) }
             return true
         }
 
-        val progressList = episodes.map { video ->
+        val airedEpisodes = episodes.filter(episodes.airedRule())
+        if (airedEpisodes.isEmpty()) return false
+
+        val progressList = airedEpisodes.map { video ->
             WatchProgress(
                 contentId = item.id,
                 contentType = item.apiType,
@@ -309,7 +366,7 @@ class PosterOptionsController @Inject constructor(
                 progressPercent = 100f
             )
         }
-        watchProgressRepository.markAsCompletedBatch(progressList)
+        save { watchProgressRepository.markAsCompletedBatch(progressList) }
         return true
     }
 
@@ -323,22 +380,24 @@ class PosterOptionsController @Inject constructor(
                 // Fetch failed: the safe removal is the whole-series key (the same state
                 // the mark path writes), not a guessed episode set.
                 Log.w(TAG, "unmarkSeriesWatched: meta fetch failed for ${item.id}; removing series-level watch state")
-                watchProgressRepository.removeFromHistory(item.id)
+                save { watchProgressRepository.removeFromHistory(item.id) }
                 return true
             }
         if (episodes.isEmpty()) {
-            watchProgressRepository.removeFromHistory(item.id)
+            save { watchProgressRepository.removeFromHistory(item.id) }
             return true
         }
 
         // The video ids and type markSeriesWatched marks with: trackers use them when no stored progress names an episode
         // (Spec 106 S5b).
-        watchProgressRepository.removeFromHistoryBatch(
-            contentId = item.id,
-            episodes = episodes.map { it.season!! to it.episode!! },
-            videoIds = episodes.associate { (it.season!! to it.episode!!) to it.id },
-            contentType = item.apiType
-        )
+        save {
+            watchProgressRepository.removeFromHistoryBatch(
+                contentId = item.id,
+                episodes = episodes.map { it.season!! to it.episode!! },
+                videoIds = episodes.associate { (it.season!! to it.episode!!) to it.id },
+                contentType = item.apiType
+            )
+        }
         return true
     }
 
@@ -361,6 +420,9 @@ class PosterOptionsController @Inject constructor(
 
     companion object {
         private const val TAG = "PosterOptionsCtrl"
+
+        /** The same cap Details puts on this lookup. */
+        private const val CANONICAL_LOOKUP_TIMEOUT_MS = 5_000L
     }
 }
 

@@ -275,17 +275,20 @@ object StreamSweepEngine {
         // absence. Clause order is deliberate: the absolute concurrent cap
         // is tested before the depth floor so the more specific reason wins
         // (both would otherwise surface as a bare null depth).
+        // Shown on screen (stream_test_cell_skipped, the skipped row's note): from resources (Spec 192 T1b.3).
         fun rejectReason(connections: Int, chunkMb: Int): String? = when {
             chunkMb !in minChunkMb..maxChunkMb ->
-                "chunk outside the supported ${minChunkMb}-${maxChunkMb} MB range"
+                context.getString(R.string.stream_test_reject_chunk_range, minChunkMb, maxChunkMb)
             overheadMb(connections, chunkMb) > warningLimitMb ->
-                "estimated ${overheadMb(connections, chunkMb)} MB over the " +
-                    "${warningLimitMb} MB warning limit"
+                context.getString(R.string.stream_test_reject_warning, overheadMb(connections, chunkMb), warningLimitMb)
             connections * chunkMb > MemoryBudget.SWEEP_CELL_MAX_CONCURRENT_MB ->
-                "${connections * chunkMb} MB concurrent over the " +
-                    "${MemoryBudget.SWEEP_CELL_MAX_CONCURRENT_MB} MB cap"
+                context.getString(
+                    R.string.stream_test_reject_concurrent,
+                    connections * chunkMb,
+                    MemoryBudget.SWEEP_CELL_MAX_CONCURRENT_MB
+                )
             cellDepth(connections, chunkMb) == null ->
-                "cannot be bounded within the ${safeLimitMb} MB budget"
+                context.getString(R.string.stream_test_reject_budget, safeLimitMb)
             else -> null
         }
 

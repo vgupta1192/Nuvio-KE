@@ -76,7 +76,7 @@ internal fun MyPhotoPanel(
                     size = tokens.optionsAvatarSize,
                     art = AvatarArt.Photo(photo)
                 )
-                MyPhotoKind.Background -> PhotoBackgroundImage(
+                MyPhotoKind.Background, MyPhotoKind.Poster, MyPhotoKind.Landscape -> PhotoBackgroundImage(
                     photo = photo,
                     contentDescription = null,
                     modifier = Modifier

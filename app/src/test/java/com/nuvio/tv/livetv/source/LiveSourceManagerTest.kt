@@ -10,6 +10,7 @@ import com.nuvio.tv.livetv.parse.EpgChannel
 import com.nuvio.tv.livetv.parse.EpgProgramme
 import com.nuvio.tv.livetv.parse.EpgSnapshot
 import com.nuvio.tv.livetv.parse.XmltvNowNextParser
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
@@ -37,7 +38,10 @@ import java.io.File
 import java.time.Instant
 import java.time.ZoneOffset
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.CoroutineContext
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class LiveSourceManagerTest {
@@ -689,6 +693,23 @@ class LiveSourceManagerTest {
     }
 
     @Test
+    fun `refreshStale stops before its next source once it may not continue, keeping what it saved`() = runTest {
+        val manager = manager()
+        server.enqueue(MockResponse().setBody(playlist("a")))
+        manager.addUrl(server.url("/one.m3u").toString())
+        server.enqueue(MockResponse().setBody(playlist("b")))
+        manager.addUrl(server.url("/two.m3u").toString())
+
+        now += LiveSourceManager.MAX_AGE_MS
+        server.enqueue(MockResponse().setBody(playlist("a", "c")))
+        val requests = server.requestCount
+        manager.refreshStale(mayContinue = { server.requestCount == requests })
+
+        assertEquals(requests + 1, server.requestCount)
+        assertEquals(listOf("s1#id:a.in", "s1#id:c.in", "s2#id:b.in"), channels.channels.value.map { it.key })
+    }
+
+    @Test
     fun `a guide refreshed after a held playlist counts against the held channels`() = runTest {
         now = guideAt
         val manager = manager()
@@ -1030,6 +1051,60 @@ class LiveSourceManagerTest {
         release.countDown()
         stale.join()
         assertTrue(manager.unload())
+    }
+
+    @Test
+    fun `loadChannels loads channels and metadata concurrently`() = runTest {
+        added(manager(), playlist("a"))
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val channelsStarted = CountDownLatch(1)
+            val metadataStarted = CountDownLatch(1)
+            val peerTimedOut = AtomicBoolean(false)
+            fun rendezvousDispatcher(own: CountDownLatch, peer: CountDownLatch) = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    executor.execute {
+                        own.countDown()
+                        if (!peer.await(2, TimeUnit.SECONDS)) {
+                            peerTimedOut.set(true)
+                        }
+                        block.run()
+                    }
+                }
+            }
+            val freshChannels = ChannelRepository(tmp.root, { now }, rendezvousDispatcher(channelsStarted, metadataStarted))
+            val freshMetadata = IptvMetadataRepository(
+                tmp.root,
+                SourceFetcher(OkHttpClient(), io),
+                { now },
+                rendezvousDispatcher(metadataStarted, channelsStarted),
+                "http://127.0.0.1:1/"
+            )
+            val freshManager = LiveSourceManager(
+                SourceStore(tmp.root, io),
+                freshChannels,
+                GuideRepository(tmp.root, io),
+                freshMetadata,
+                SourceFetcher(OkHttpClient(), io),
+                StremioTvAdapter(SourceFetcher(OkHttpClient(), io)),
+                XmltvNowNextParser({ KXmlParser() }),
+                { File(PRESET_PATH).inputStream() },
+                { now },
+                { "s${++ids}" },
+                io,
+                { ZoneOffset.ofHours(-6) },
+                pack = PackStore(tmp.root, io),
+                scans = PackScanStore(tmp.root, io),
+                accounts = XtreamAccountStore(tmp.root, io)
+            )
+            freshManager.loadChannels()
+            assertFalse("Peer load did not start concurrently", peerTimedOut.get())
+            assertEquals("Channels repository did not start", 0L, channelsStarted.count)
+            assertEquals("Metadata repository did not start", 0L, metadataStarted.count)
+            assertEquals(listOf("s1#id:a.in"), freshChannels.channels.value.map { it.key })
+        } finally {
+            executor.shutdownNow()
+        }
     }
 
     private companion object {

@@ -192,6 +192,14 @@ class ChannelPackTest {
     }
 
     @Test
+    fun `a stored pack from before Spec 220 lists its channels without an address in the key`() {
+        val old = PackChannel(
+            "pack#ch:https://h/u/p/1", "A", streams = listOf(PackStream("https://a/1.m3u8", PackState.ALIVE))
+        )
+        assertEquals(ChannelPack.channelKey("https://h/u/p/1", "A", null), ChannelPack.listing(listOf(old)).single().key)
+    }
+
+    @Test
     fun `a scan key is the first 16 hex digits of the URL's SHA-256`() {
         assertEquals("ba7816bf8f01cfea", ChannelPack.scanKey("abc"))
     }

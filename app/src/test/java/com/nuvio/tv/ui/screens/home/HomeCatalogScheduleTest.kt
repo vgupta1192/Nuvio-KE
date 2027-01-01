@@ -31,12 +31,13 @@ class HomeCatalogScheduleTest {
 
     @Test
     fun `debounce table`() {
-        assertEquals(150L, catalogUpdateDebounceMs(firstRender = true, pending = 20))
-        assertEquals(300L, catalogUpdateDebounceMs(firstRender = false, pending = 9))
-        assertEquals(250L, catalogUpdateDebounceMs(firstRender = false, pending = 8))
-        assertEquals(250L, catalogUpdateDebounceMs(firstRender = false, pending = 4))
-        assertEquals(200L, catalogUpdateDebounceMs(firstRender = false, pending = 3))
-        assertEquals(200L, catalogUpdateDebounceMs(firstRender = false, pending = 1))
-        assertEquals(80L, catalogUpdateDebounceMs(firstRender = false, pending = 0))
+        assertEquals(150L, catalogUpdateDebounceMs(noRowsYet = true, pending = 20))
+        assertEquals(80L, catalogUpdateDebounceMs(noRowsYet = true, pending = 0))
+        assertEquals(300L, catalogUpdateDebounceMs(noRowsYet = false, pending = 9))
+        assertEquals(250L, catalogUpdateDebounceMs(noRowsYet = false, pending = 8))
+        assertEquals(250L, catalogUpdateDebounceMs(noRowsYet = false, pending = 4))
+        assertEquals(200L, catalogUpdateDebounceMs(noRowsYet = false, pending = 3))
+        assertEquals(200L, catalogUpdateDebounceMs(noRowsYet = false, pending = 1))
+        assertEquals(80L, catalogUpdateDebounceMs(noRowsYet = false, pending = 0))
     }
 }

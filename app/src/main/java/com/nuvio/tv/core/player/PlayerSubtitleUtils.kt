@@ -10,6 +10,8 @@ import com.nuvio.tv.domain.model.Subtitle
 import java.util.Locale
 
 internal object PlayerSubtitleUtils {
+    /** "Spanish (LA)", "Spanish LAT": Latin America as its own word, so not the "la" in "castellano". */
+    private val latinAmericaWordRegex = Regex("\\b(la|las|lat)\\b")
     private val whitespaceRunRegex = Regex("\\s+")
     private val ssaDialogueLineRegex = Regex("""(?im)^\s*Dialogue:""")
     private val assNameTokenRegex = Regex("""(?i)(?<![a-z])(ass|ssa)(?![a-z])""")
@@ -46,8 +48,9 @@ internal object PlayerSubtitleUtils {
             return "pt"
         }
 
-        if (containsAny("spanish", "espanol", "español", "castellano")) {
-            if (containsAny("latin", "latino", "latinoamerica", "latinoamericano", "lat am", "latam", "es 419", "es419", "la", "(419)")) {
+        if (containsAny("spanish", "espanol", "español", "castellano", "castilian")) {
+            if (containsAny("castellano", "castilian", "spain", "espana", "españa")) return "es"
+            if (containsAny("latin", "latam", "es 419", "es419", "(419)", "venezuela", "guatemala") || latinAmericaWordRegex.containsMatchIn(tokenized)) {
                 return "es-419"
             }
             return "es"
@@ -277,7 +280,20 @@ internal object PlayerSubtitleUtils {
         } else {
             validTexts.distinct().joinToString("\n")
         }
-        return listOf(cues[0].buildUpon().setText(mergedText).build())
+        // A8 N2-5 (NM 1768224fb): cues at different horizontal places take the centred one (or centre the
+        // block), so an {\an1}/{\an3} side cue shown with the dialogue does not drag it sideways.
+        val first = cues[0]
+        val sharesPosition = cues.all { it.position == first.position && it.positionAnchor == first.positionAnchor }
+        val base = when {
+            sharesPosition -> first
+            else -> cues.firstOrNull { it.position == Cue.DIMEN_UNSET }
+                ?: first.buildUpon()
+                    .setPosition(Cue.DIMEN_UNSET)
+                    .setPositionAnchor(Cue.TYPE_UNSET)
+                    .setTextAlignment(null)
+                    .build()
+        }
+        return listOf(base.buildUpon().setText(mergedText).build())
     }
 
     /**

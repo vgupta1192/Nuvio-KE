@@ -27,6 +27,28 @@ class ThemeDataStoreTest {
         assertEquals(SettingsUiStyle.CLASSIC, harness("GARBAGE").settingsUiStyle.first())
     }
 
+    /** Spec 222 X3-05: sync and backups are untrusted, so only a language the picker offers counts. */
+    @Test
+    fun `a profile's language is kept per profile, and one the picker does not offer reads as none`() = runTest {
+        val stores = mapOf(1 to TestPreferencesDataStore(), 2 to TestPreferencesDataStore())
+        val factory = mockk<ProfileDataStoreFactory>()
+        every { factory.get(any(), any()) } answers { stores.getValue(firstArg()) }
+        val profileManager = mockk<ProfileManager>()
+        every { profileManager.activeProfileId } returns MutableStateFlow(2)
+        val store = ThemeDataStore(factory, profileManager)
+
+        store.setProfileLanguageTag("ur")
+        assertEquals("ur", store.profileLanguageTag.first())
+        assertEquals(null, store.profileLanguageTagOf(1).first())
+
+        store.setProfileLanguageTag(null)
+        assertEquals(null, store.profileLanguageTag.first())
+        listOf("xx", "", "EN", "en-Latn-US-x-evil").forEach { tag ->
+            store.setProfileLanguageTag(tag, profileId = 1)
+            assertEquals(tag, null, store.profileLanguageTagOf(1).first())
+        }
+    }
+
     private fun harness(storedStyle: String? = null): ThemeDataStore {
         val backing = TestPreferencesDataStore(
             storedStyle?.let { style ->

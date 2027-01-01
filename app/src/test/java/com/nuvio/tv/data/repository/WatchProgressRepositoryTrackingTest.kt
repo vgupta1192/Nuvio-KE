@@ -70,6 +70,9 @@ class WatchProgressRepositoryTrackingTest {
         every { retainsLocalEpisode(any(), any(), any(), any()) } answers { firstArg<String>().startsWith("kitsu:") }
         every { localRetentionChanges } returns retention
     }
+    private val tmdbService = mockk<TmdbService>(relaxed = true) {
+        every { cachedTmdbId(any()) } returns null
+    }
     private val added = mutableListOf<Pair<TrackingProviderId, List<TrackingHistoryItem>>>()
     private val removed = mutableListOf<Pair<TrackingProviderId, List<TrackingMediaReference>>>()
 
@@ -105,7 +108,7 @@ class WatchProgressRepositoryTrackingTest {
             watchedItemsSyncService = mockk<WatchedItemsSyncService>(relaxed = true),
             authManager = authManager,
             metaRepository = mockk<MetaRepository>(relaxed = true),
-            tmdbService = mockk<TmdbService>(relaxed = true),
+            tmdbService = tmdbService,
             profileManager = profileManager,
             tvRecommendationManager = mockk<TvRecommendationManager>(relaxed = true),
             trackingRouter = router
@@ -126,8 +129,20 @@ class WatchProgressRepositoryTrackingTest {
 
         source.value = TrackingSource.NUVIO
         assertEquals(localProgress.value, repository.allProgress.first())
-        coVerify(exactly = 0) { watchedItemsPreferences.unmarkAsWatched(any(), any(), any(), any()) }
-        coVerify(exactly = 0) { prefs.removeProgress(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { watchedItemsPreferences.unmarkAsWatched(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { prefs.removeProgress(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `a tracker's watched film also shows under its known TMDB id, a local one the tracker lacks does not`() = runTest {
+        every { provider.watchedMovieIds } returns MutableStateFlow(setOf("tt7", "tt8"))
+        every { tmdbService.cachedTmdbId("tt7") } returns 7
+        every { tmdbService.cachedTmdbId(MOVIE_ID) } returns 1
+        val (repository, _) = repository()
+        source.value = TrackingSource.MDBLIST
+
+        // "kitsu:9": the local title this tracker cannot hold.
+        assertEquals(setOf("tt7", "tmdb:7", "tt8", "kitsu:9"), repository.observeWatchedMovieIds().first())
     }
 
     @Test

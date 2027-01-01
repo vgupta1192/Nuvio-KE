@@ -33,9 +33,10 @@ import org.junit.Rule
 import org.junit.Test
 
 /**
- * T-TS: the tracker owns an external player's torrent session from launchPlayer on, so the
- * launching Stream screen can be popped (auto-play) without dropping the stream. It shuts the
- * session down on return, and on any launch that ends without an external player.
+ * T-TS: the tracker owns an external player's torrent session once that player took the stream, so
+ * the launching screen can be popped without dropping the stream, and shuts it down on return. A
+ * launch that ends without an external player leaves the session with the caller, whose own player
+ * is still on it (Spec 215 L6-01).
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ExternalPlaybackTrackerTorrentOwnershipTest {
@@ -55,7 +56,8 @@ class ExternalPlaybackTrackerTorrentOwnershipTest {
         playerSettingsDataStore = playerSettingsDataStore,
         skipIntroRepository = mockk<SkipIntroRepository>(),
         torrentService = torrentService,
-        watchCountDataStore = mockk(relaxed = true)
+        watchCountDataStore = mockk(relaxed = true),
+        profileManager = mockk { every { storedActiveProfileId } returns kotlinx.coroutines.flow.MutableStateFlow(1) }
     )
 
     private val metadata = ExternalPlaybackMetadata(
@@ -94,7 +96,7 @@ class ExternalPlaybackTrackerTorrentOwnershipTest {
     }
 
     @Test
-    fun `launch failing before the intent shuts the torrent session down`() = runBlocking {
+    fun `launch failing before the intent leaves the torrent session to the caller`() = runBlocking {
         every { playerSettingsDataStore.playerSettings } returns emptyFlow()
 
         try {
@@ -103,18 +105,18 @@ class ExternalPlaybackTrackerTorrentOwnershipTest {
         } catch (expected: NoSuchElementException) {
         }
 
-        verify(exactly = 1) { torrentService.shutdown(SESSION) }
+        verify(exactly = 0) { torrentService.shutdown(any()) }
     }
 
     @Test
-    fun `launch cancelled before the intent shuts the torrent session down`() = runBlocking {
+    fun `launch cancelled before the intent leaves the torrent session to the caller`() = runBlocking {
         every { playerSettingsDataStore.playerSettings } returns flow { awaitCancellation() }
 
         val job = launch { launchTorrent(SESSION) }
         yield() // let the launch park on the settings read
         job.cancelAndJoin()
 
-        verify(exactly = 1) { torrentService.shutdown(SESSION) }
+        verify(exactly = 0) { torrentService.shutdown(any()) }
     }
 
     @Test

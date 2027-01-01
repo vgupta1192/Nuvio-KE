@@ -1,6 +1,9 @@
 package com.nuvio.tv.core.player
 
+import android.content.Context
 import androidx.media3.common.MimeTypes
+import androidx.media3.datasource.DataSource
+import io.mockk.mockk
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -10,6 +13,16 @@ import org.junit.Test
 import java.util.Base64
 
 class PlayerMediaSourceFactoryTest {
+
+    @Test
+    fun `one connection reads the prewarmed windows first, a manifest and the Usenet engine never do`() {
+        val http = mockk<DataSource.Factory>()
+        val factory = PlayerMediaSourceFactory(mockk<Context>(relaxed = true)).apply { engineStreamUrl = "http://127.0.0.1/engine" }
+
+        assertTrue(factory.singleConnectionUpstream(http, "http://cdn.example/a.mkv", manifest = false) is PrewarmedWindowDataSource.Factory)
+        assertSame(http, factory.singleConnectionUpstream(http, "http://cdn.example/a.m3u8", manifest = true))
+        assertSame(http, factory.singleConnectionUpstream(http, "http://127.0.0.1/engine", manifest = false))
+    }
 
     @Test
     fun `default user agent only when the addon headers carry none`() {

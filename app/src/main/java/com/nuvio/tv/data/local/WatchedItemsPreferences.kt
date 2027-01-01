@@ -1,6 +1,8 @@
 package com.nuvio.tv.data.local
 
 import android.util.Log
+import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
@@ -9,6 +11,7 @@ import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.domain.model.WatchedItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOn
@@ -41,6 +44,22 @@ internal fun WatchedItem.withArtFrom(art: Map<String, WatchedArt>): WatchedItem 
     return copy(poster = poster ?: known.poster, backdrop = backdrop ?: known.backdrop)
 }
 
+/** Key of a watched item in the stored lists: "<contentId>|<season or _>|<episode or _>". */
+internal fun watchedItemKey(contentId: String, season: Int?, episode: Int?): String =
+    "$contentId|${season ?: "_"}|${episode ?: "_"}"
+
+internal fun WatchedItem.key(): String = watchedItemKey(contentId, season, episode)
+
+/** Content id, season and episode of a [watchedItemKey]. */
+internal fun parseWatchedItemKey(key: String): Triple<String, Int?, Int?> {
+    val title = key.substringBeforeLast('|')
+    return Triple(
+        title.substringBeforeLast('|'),
+        title.substringAfterLast('|').toIntOrNull(),
+        key.substringAfterLast('|').toIntOrNull()
+    )
+}
+
 @Singleton
 class WatchedItemsPreferences @Inject constructor(
     private val factory: ProfileDataStoreFactory,
@@ -55,19 +74,86 @@ class WatchedItemsPreferences @Inject constructor(
         factory.get(profileId, FEATURE)
 
     private val watchedItemsKey = stringSetPreferencesKey("watched_items")
+    // Written by versions before the unsent list; only read, to build that list once (unsentOf).
     private val lastSuccessfulPushMsKey = longPreferencesKey("last_successful_watched_push_ms")
+    // The two lists of UnsentChanges, changed in the same edit as the items.
+    private val unsentKey = stringSetPreferencesKey("watched_items_unsent")
+    private val pendingDeletesKey = stringSetPreferencesKey("watched_items_pending_deletes")
     private val deltaCursorKey = longPreferencesKey("watched_items_delta_cursor")
     private val deltaInitializedKey = booleanPreferencesKey("watched_items_delta_initialized")
 
-    suspend fun getLastSuccessfulPushMs(profileId: Int = profileManager.activeProfileId.value): Long {
-        val prefs = store(profileId).data.first()
-        return prefs[lastSuccessfulPushMsKey] ?: 0L
+    /**
+     * The items the server has not got yet, of [keys] ([watchedItemKey]) or all of them (Spec 201 D7). A marked item
+     * joins the list in the edit that marks it and leaves it when it was sent ([markSent]) or a pull shows the server
+     * has it, so an item the server lacks was unmarked elsewhere unless it is listed here.
+     */
+    suspend fun unsentItems(
+        keys: Set<String>? = null,
+        profileId: Int = profileManager.activeProfileId.value
+    ): List<WatchedItem> {
+        val preferences = store(profileId).data.first()
+        val unsent = unsentOf(preferences)
+        return preferences[watchedItemsKey].orEmpty()
+            .filter { json -> extractWatchedItemKey(json).let { it in unsent && (keys == null || it in keys) } }
+            .mapNotNull(::decodeWatchedItem)
     }
 
-    suspend fun setLastSuccessfulPushMs(timestampMs: Long, profileId: Int = profileManager.activeProfileId.value) {
-        store(profileId).edit { prefs ->
-            prefs[lastSuccessfulPushMsKey] = timestampMs
+    /** Takes [sent] off the unsent list, except an item marked again since it was read. */
+    suspend fun markSent(sent: Collection<WatchedItem>, profileId: Int = profileManager.activeProfileId.value) {
+        if (sent.isEmpty()) return
+        val sentAt = sent.associate { it.key() to it.watchedAt }
+        store(profileId).edit { preferences ->
+            val markedAgain = preferences[watchedItemsKey].orEmpty()
+                .filter { extractWatchedItemKey(it) in sentAt }
+                .mapNotNull(::decodeWatchedItem)
+                .filter { sentAt[it.key()] != it.watchedAt }
+                .mapTo(HashSet()) { it.key() }
+            preferences[unsentKey] = unsentOf(preferences) - (sentAt.keys - markedAgain)
         }
+    }
+
+    /** The removals the server has not got yet, of [keys] or all of them: key to the time it was unmarked here. */
+    suspend fun pendingDeletes(
+        keys: Set<String>? = null,
+        profileId: Int = profileManager.activeProfileId.value
+    ): Map<String, Long> = storedDeletes(store(profileId).data.first()).pendingDeletes(keys)
+
+    /** The title-wide entries of whole-title removals ([UnsentChanges]). */
+    suspend fun titleRemovals(profileId: Int = profileManager.activeProfileId.value): Map<String, Long> =
+        storedDeletes(store(profileId).data.first()).titleRemovals()
+
+    /** Drops [done] ([pendingDeletes] that were sent, [titleRemovals] a pull has applied), except one removed again since. */
+    suspend fun settleDeletes(done: Map<String, Long>, profileId: Int = profileManager.activeProfileId.value) {
+        if (done.isEmpty()) return
+        store(profileId).edit { preferences ->
+            preferences[pendingDeletesKey] = storedDeletes(preferences).apply { settled(done) }.encodeDeletes()
+        }
+    }
+
+    /** The pending deletes alone; its unsent list is not read. */
+    private fun storedDeletes(preferences: Preferences): UnsentChanges =
+        UnsentChanges(emptySet(), preferences[pendingDeletesKey].orEmpty())
+
+    /** Both stored lists. Read them before changing the items of the same edit ([unsentOf]). */
+    private fun changesOf(preferences: Preferences): UnsentChanges =
+        UnsentChanges(unsentOf(preferences), preferences[pendingDeletesKey].orEmpty())
+
+    private fun MutablePreferences.write(changes: UnsentChanges) {
+        this[unsentKey] = changes.unsent.toSet()
+        this[pendingDeletesKey] = changes.encodeDeletes()
+    }
+
+    /**
+     * The stored unsent list. Absent (not merely empty) means none was built yet: the first run after the update that
+     * added it, or a wiped or restored store. Then it is every item newer than the old push watermark, the rule that
+     * decided "not sent yet" before (0 = every item). Read it before changing the items of the same edit.
+     */
+    private fun unsentOf(preferences: Preferences): Set<String> = preferences[unsentKey] ?: run {
+        val watermark = preferences[lastSuccessfulPushMsKey] ?: 0L
+        preferences[watchedItemsKey].orEmpty()
+            .mapNotNull(::decodeWatchedItem)
+            .filter { it.watchedAt > watermark }
+            .mapTo(HashSet()) { it.key() }
     }
 
     suspend fun getDeltaCursor(profileId: Int = profileManager.activeProfileId.value): Long {
@@ -88,13 +174,16 @@ class WatchedItemsPreferences @Inject constructor(
         Log.d(TAG, "setDeltaState: profile=$profileId cursor=${cursor.coerceAtLeast(0L)} initialized=$initialized")
     }
 
+    private val decodeAll = LastDecoded<Set<String>, List<WatchedItem>> { raw -> raw.mapNotNull(::decodeWatchedItem) }
+
+    // Spec 180 S4: decoded only when the watched set changed (not on a cursor or unsent-list edit), and
+    // once per change for every collector.
     internal val allItems: Flow<List<WatchedItem>> = profileManager.activeProfileId.flatMapLatest { pid ->
-        factory.get(pid, FEATURE).data.map { preferences ->
-            val raw = preferences[watchedItemsKey] ?: emptySet()
-            raw.mapNotNull { json ->
-                decodeWatchedItem(json)
-            }
-        }.flowOn(Dispatchers.Default)
+        factory.get(pid, FEATURE).data
+            .map { preferences -> preferences[watchedItemsKey] ?: emptySet() }
+            .distinctUntilChanged()
+            .map { raw -> decodeAll(raw) }
+            .flowOn(Dispatchers.Default)
     }
 
     fun isWatched(contentId: String, season: Int? = null, episode: Int? = null): Flow<Boolean> {
@@ -128,12 +217,15 @@ class WatchedItemsPreferences @Inject constructor(
     ) {
         store(profileId).edit { preferences ->
             val current = preferences[watchedItemsKey] ?: emptySet()
-            val itemKey = watchedItemKey(item)
+            val itemKey = item.key()
+            val changes = changesOf(preferences)
             val art = artFor(current, setOf(item.contentId))
             val filtered = current.filterNot { json ->
                 extractWatchedItemKey(json) == itemKey
             }
             preferences[watchedItemsKey] = filtered.toSet() + encodeWatchedItem(item.withArtFrom(art))
+            changes.saved(itemKey)
+            preferences.write(changes)
         }
     }
 
@@ -144,53 +236,71 @@ class WatchedItemsPreferences @Inject constructor(
         if (items.isEmpty()) return
         store(profileId).edit { preferences ->
             val current = preferences[watchedItemsKey] ?: emptySet()
-            val newKeys = items.map { watchedItemKey(it) }.toSet()
+            val newKeys = items.map { it.key() }.toSet()
+            val changes = changesOf(preferences)
             val art = artFor(current, items.mapTo(HashSet()) { it.contentId })
             val filtered = current.filterNot { json ->
                 extractWatchedItemKey(json) in newKeys
             }
             preferences[watchedItemsKey] = filtered.toSet() + items.map { encodeWatchedItem(it.withArtFrom(art)) }
+            newKeys.forEach(changes::saved)
+            preferences.write(changes)
         }
     }
 
+    /**
+     * Unmarks one item, or without [season] and [episode] the whole title: its own item and every episode, as
+     * WatchProgressPreferences.removeProgress does, or a series unmark would leave episode flags that flip the watched
+     * badge back. [recordDeletes] (signed in) queues the removal for the server in the same edit; signed out it must
+     * not reach an account that signs in later.
+     *
+     * @return the keys ([watchedItemKey]) whose delete was queued.
+     */
     suspend fun unmarkAsWatched(
         contentId: String,
         season: Int? = null,
         episode: Int? = null,
+        recordDeletes: Boolean,
         profileId: Int = profileManager.activeProfileId.value
-    ) {
-        store(profileId).edit { preferences ->
-            val current = preferences[watchedItemsKey] ?: emptySet()
-            // null season/episode = whole-content removal (series-level AND per-episode
-            // entries), mirroring WatchProgressPreferences.removeProgress's null-null
-            // semantics — otherwise a series unmark leaves episode flags behind that can
-            // re-flip the watched badge on the next pipeline run.
-            val filtered = if (season == null && episode == null) {
-                current.filterNot { json ->
-                    extractWatchedItemKey(json).substringBefore('|') == contentId
-                }
-            } else {
-                val removeKey = buildWatchedKey(contentId, season, episode)
-                current.filterNot { json -> extractWatchedItemKey(json) == removeKey }
-            }
-            preferences[watchedItemsKey] = filtered.toSet()
-        }
+    ): Set<String> {
+        val wholeTitle = season == null && episode == null
+        return unmark(contentId, if (wholeTitle) null else setOf(watchedItemKey(contentId, season, episode)), recordDeletes, profileId)
     }
 
+    /** As [unmarkAsWatched], for several episodes in one edit. */
     suspend fun unmarkAsWatchedBatch(
         contentId: String,
         episodes: List<Pair<Int, Int>>,
+        recordDeletes: Boolean,
         profileId: Int = profileManager.activeProfileId.value
-    ) {
-        if (episodes.isEmpty()) return
-        val removeKeys = episodes.map { (s, e) -> buildWatchedKey(contentId, s, e) }.toSet()
+    ): Set<String> {
+        if (episodes.isEmpty()) return emptySet()
+        return unmark(contentId, episodes.mapTo(HashSet()) { (s, e) -> watchedItemKey(contentId, s, e) }, recordDeletes, profileId)
+    }
+
+    /** [itemKeys] null = the whole title. */
+    private suspend fun unmark(contentId: String, itemKeys: Set<String>?, recordDeletes: Boolean, profileId: Int): Set<String> {
+        var queued = emptySet<String>()
         store(profileId).edit { preferences ->
-            val current = preferences[watchedItemsKey] ?: emptySet()
-            val filtered = current.filterNot { json ->
-                extractWatchedItemKey(json) in removeKeys
+            val changes = changesOf(preferences)
+            val (removed, kept) = preferences[watchedItemsKey].orEmpty().partition { json ->
+                val key = extractWatchedItemKey(json)
+                if (itemKeys == null) key.substringBefore('|') == contentId else key in itemKeys
             }
-            preferences[watchedItemsKey] = filtered.toSet()
+            val keptKeys = kept.mapTo(HashSet(), ::extractWatchedItemKey)
+            changes.retainUnsent { it in keptKeys }
+            if (recordDeletes) {
+                val watchedAt = removed.mapNotNull(::decodeWatchedItem).associate { it.key() to it.watchedAt }
+                queued = itemKeys ?: (watchedAt.keys + watchedItemKey(contentId, null, null))
+                // An item from a device whose clock runs ahead must not outlive its own removal, nor stretch another's.
+                val now = System.currentTimeMillis()
+                queued.forEach { changes.removed(it, maxOf(now, watchedAt[it] ?: 0L)) }
+                if (itemKeys == null) changes.titleRemoved(contentId, now)
+            }
+            preferences[watchedItemsKey] = kept.toSet()
+            preferences.write(changes)
         }
+        return queued
     }
 
     suspend fun getAllItems(profileId: Int = profileManager.activeProfileId.value): List<WatchedItem> {
@@ -200,83 +310,83 @@ class WatchedItemsPreferences @Inject constructor(
         }
     }
 
+    /**
+     * Applies one delta page: [upserts] and [deletes] ([watchedItemKey]) hold the last event of each item,
+     * [uploadedAt] the newest watchedAt any upsert event of the page had per item. A local item no newer than that did
+     * reach the server, or a later mark elsewhere replaced it there, so it stops being unsent before the last event applies. A delete keeps an unsent item: it is a
+     * later mark.
+     */
     suspend fun applyRemoteChanges(
         upserts: List<WatchedItem>,
-        deletes: List<Triple<String, Int?, Int?>>,
+        deletes: Collection<String>,
+        uploadedAt: Map<String, Long> = emptyMap(),
         profileId: Int = profileManager.activeProfileId.value
     ) {
         if (upserts.isEmpty() && deletes.isEmpty()) {
             Log.d(TAG, "applyRemoteChanges: no changes for profile $profileId")
             return
         }
-        var beforeCount = 0
-        var afterCount = 0
         store(profileId).edit { preferences ->
-            val current = preferences[watchedItemsKey] ?: emptySet()
-            beforeCount = current.size
-            val itemsByKey = linkedMapOf<Triple<String, Int?, Int?>, WatchedItem>()
-            val currentItems = current.mapNotNull { json ->
-                decodeWatchedItem(json)
+            val currentItems = preferences[watchedItemsKey].orEmpty().mapNotNull(::decodeWatchedItem)
+            val itemsByKey = currentItems.associateByTo(LinkedHashMap()) { it.key() }
+            val changes = changesOf(preferences)
+            changes.retainUnsent { key ->
+                val watchedAt = itemsByKey[key]?.watchedAt ?: return@retainUnsent false
+                (uploadedAt[key] ?: Long.MIN_VALUE) < watchedAt
             }
-            currentItems.forEach { item ->
-                itemsByKey[Triple(item.contentId, item.season, item.episode)] = item
-            }
-            deletes.forEach { key ->
-                itemsByKey.remove(key)
-            }
+            deletes.forEach { key -> if (key !in changes.unsent) itemsByKey.remove(key) }
             val art = watchedArtByContent(currentItems)
-            upserts.forEach { item ->
-                itemsByKey[Triple(item.contentId, item.season, item.episode)] = item.withArtFrom(art)
-            }
-            preferences[watchedItemsKey] = itemsByKey.values
-                .map(::encodeWatchedItem)
-                .toSet()
-            afterCount = itemsByKey.size
+            upserts.forEach { mergeRemoteItem(itemsByKey, changes, it.withArtFrom(art), knownHere = it.key() in itemsByKey) }
+            preferences[watchedItemsKey] = itemsByKey.values.map(::encodeWatchedItem).toSet()
+            preferences.write(changes)
+            Log.d(TAG, "applyRemoteChanges: profile=$profileId before=${currentItems.size} after=${itemsByKey.size} upserts=${upserts.size} deletes=${deletes.size} unsent=${changes.unsent.size}")
         }
-        Log.d(TAG, "applyRemoteChanges: profile=$profileId before=$beforeCount after=$afterCount upserts=${upserts.size} deletes=${deletes.size}")
     }
 
+    /**
+     * Applies a full reply of the server. A local item it lacks was unmarked on another device, unless it is unsent
+     * ([unsentItems]). An empty reply changes nothing while local items exist.
+     *
+     * @return false when an empty reply was ignored.
+     */
     suspend fun replaceWithRemoteItems(
         remoteItems: List<WatchedItem>,
-        lastSuccessfulPushMs: Long = 0L,
         profileId: Int = profileManager.activeProfileId.value
     ): Boolean {
-        var preservedLocalItems = false
+        var applied = true
         store(profileId).edit { preferences ->
-            val current = preferences[watchedItemsKey] ?: emptySet()
-            Log.d(TAG, "replaceWithRemoteItems: profile=$profileId current=${current.size} remote=${remoteItems.size} lastPush=$lastSuccessfulPushMs")
+            val current = preferences[watchedItemsKey].orEmpty()
             if (remoteItems.isEmpty() && current.isNotEmpty()) {
                 Log.w(TAG, "replaceWithRemoteItems: remote list empty while local has ${current.size} entries; preserving local watched items")
+                applied = false
                 return@edit
             }
-            val localItems = current.mapNotNull { json ->
-                decodeWatchedItem(json)
-            }
+            val localItems = current.mapNotNull(::decodeWatchedItem)
+            val localKeys = localItems.mapTo(HashSet()) { it.key() }
+            val changes = changesOf(preferences)
+            changes.retainUnsent { it in localKeys }
+            val merged = localItems.filter { it.key() in changes.unsent }.associateByTo(LinkedHashMap()) { it.key() }
             val art = watchedArtByContent(localItems)
-            val deduped = linkedMapOf<Triple<String, Int?, Int?>, WatchedItem>()
-            remoteItems.forEach { item ->
-                deduped[Triple(item.contentId, item.season, item.episode)] = item.withArtFrom(art)
-            }
-            // Preserve local items marked as watched after the profile's push watermark:
-            // they may not have reached remote yet, so their absence doesn't mean deletion
-            // on another device. A watermark of 0 (never stamped) protects every local item
-            // (L9-10): the old `> 0L` guard mirrored remote instead, deleting any item whose
-            // incremental push was skipped or failed, and since a full push only runs when
-            // something was preserved, the watermark could never get stamped.
-            localItems.forEach { localItem ->
-                val key = Triple(localItem.contentId, localItem.season, localItem.episode)
-                if (key !in deduped && localItem.watchedAt > lastSuccessfulPushMs) {
-                    deduped[key] = localItem
-                    preservedLocalItems = true
-                    Log.d(TAG, "replaceWithRemoteItems: preserved local item ${localItem.contentId} s${localItem.season}e${localItem.episode} (watchedAt=${localItem.watchedAt} > lastPush=$lastSuccessfulPushMs)")
-                }
-            }
-            preferences[watchedItemsKey] = deduped.values
-                .map(::encodeWatchedItem)
-                .toSet()
-            Log.d(TAG, "replaceWithRemoteItems: profile=$profileId stored=${deduped.size} preservedLocal=$preservedLocalItems")
+            remoteItems.forEach { mergeRemoteItem(merged, changes, it.withArtFrom(art), knownHere = it.key() in localKeys) }
+            preferences[watchedItemsKey] = merged.values.map(::encodeWatchedItem).toSet()
+            preferences.write(changes)
+            Log.d(TAG, "replaceWithRemoteItems: profile=$profileId local=${current.size} remote=${remoteItems.size} stored=${merged.size} unsent=${changes.unsent.size}")
         }
-        return preservedLocalItems
+        return applied
+    }
+
+    /** The server's item wins, except over a newer unsent local mark, and when it was unmarked here since. */
+    private fun mergeRemoteItem(
+        items: MutableMap<String, WatchedItem>,
+        changes: UnsentChanges,
+        remote: WatchedItem,
+        knownHere: Boolean
+    ) {
+        val key = remote.key()
+        if (changes.settleRemote(key, remote.contentId, remote.watchedAt, knownHere)) return
+        if (key in changes.unsent && items.getValue(key).watchedAt > remote.watchedAt) return
+        items[key] = remote
+        changes.uploaded(key)
     }
 
     /**
@@ -308,6 +418,8 @@ class WatchedItemsPreferences @Inject constructor(
     suspend fun clearAll(profileId: Int = profileManager.activeProfileId.value) {
         store(profileId).edit { preferences ->
             preferences.remove(watchedItemsKey)
+            preferences.remove(unsentKey)
+            preferences.remove(pendingDeletesKey)
             preferences.remove(deltaCursorKey)
             preferences.remove(deltaInitializedKey)
         }
@@ -319,12 +431,6 @@ class WatchedItemsPreferences @Inject constructor(
     private fun encodeWatchedItem(item: WatchedItem): String =
         localStoreJson.encodeToString(WatchedItem.serializer(), item)
 
-    private fun watchedItemKey(item: WatchedItem): String =
-        buildWatchedKey(item.contentId, item.season, item.episode)
-
-    private fun buildWatchedKey(contentId: String, season: Int?, episode: Int?): String =
-        "$contentId|${season ?: "_"}|${episode ?: "_"}"
-
     /**
      * Extracts a composite key from a raw JSON string without full deserialization.
      * Looks for "contentId", "season", "episode" fields via simple string search.
@@ -335,12 +441,12 @@ class WatchedItemsPreferences @Inject constructor(
         val season = extractJsonIntField(json, "season")
         val episode = extractJsonIntField(json, "episode")
         if (contentId != null) {
-            return buildWatchedKey(contentId, season, episode)
+            return watchedItemKey(contentId, season, episode)
         }
         // Fallback: full deserialization (should rarely happen with well-formed JSON)
         val item = decodeWatchedItem(json)
             ?: return json // use raw json as unique key for malformed entries
-        return watchedItemKey(item)
+        return item.key()
     }
 
     private fun extractJsonStringField(json: String, field: String): String? {

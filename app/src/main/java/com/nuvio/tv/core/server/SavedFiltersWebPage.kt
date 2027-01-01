@@ -3,6 +3,7 @@ package com.nuvio.tv.core.server
 import android.content.Context
 import com.nuvio.tv.R
 import com.nuvio.tv.core.stream.SavedStreamFilters
+import com.nuvio.tv.core.util.withAppLocale
 
 /**
  * The phone page of [SavedFiltersConfigServer] (sandbox `spec-65-stream-filters` stage 9, the house
@@ -18,7 +19,7 @@ object SavedFiltersWebPage {
         fun text(id: Int): String = context.getString(id).jsEscaped()
         return """
 <!DOCTYPE html>
-<html>
+<html ${context.htmlLangDir()}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -35,10 +36,10 @@ object SavedFiltersWebPage {
   .pg { max-width: 600px; margin: 0 auto; padding: 20px 20px 48px; }
   h1 { font-size: 17px; line-height: 22px; font-weight: 700; margin-bottom: 3px; }
   .sub { font-size: 14px; line-height: 20px; font-weight: 300; color: rgba(255,255,255,.44); margin-bottom: 16px; }
-  .rw { display: flex; gap: 10px; align-items: center; border: 1px solid rgba(255,255,255,.12); border-radius: 16px; padding: 12px 12px 12px 4px; background: rgba(255,255,255,.02); margin-bottom: 10px; }
+  .rw { display: flex; gap: 10px; align-items: center; border: 1px solid rgba(255,255,255,.12); border-radius: 16px; padding: 12px; padding-inline-start: 4px; background: rgba(255,255,255,.02); margin-bottom: 10px; }
   .rw.ed { border-color: rgba(255,255,255,.42); }
   .rw.drag { border-color: #fff; background: rgba(255,255,255,.08); }
-  .hdl { flex: 0 0 auto; width: 36px; height: 44px; display: flex; align-items: center; justify-content: center; color: rgba(255,255,255,.35); font-size: 17px; font-weight: 700; letter-spacing: -7px; padding-right: 7px; touch-action: none; cursor: grab; user-select: none; -webkit-user-select: none; }
+  .hdl { flex: 0 0 auto; width: 36px; height: 44px; display: flex; align-items: center; justify-content: center; color: rgba(255,255,255,.35); font-size: 17px; font-weight: 700; letter-spacing: -7px; padding-inline-end: 7px; touch-action: none; cursor: grab; user-select: none; -webkit-user-select: none; }
   .tx { flex: 1; min-width: 0; }
   .tx b { display: block; font-size: 16px; line-height: 21px; font-weight: 600; overflow-wrap: anywhere; }
   .tx span { display: block; font-size: 13px; line-height: 18px; color: rgba(255,255,255,.48); overflow-wrap: anywhere; }

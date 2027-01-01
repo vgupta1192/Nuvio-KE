@@ -10,6 +10,7 @@ import com.nuvio.tv.core.server.DeviceIpAddress
 import com.nuvio.tv.core.server.StreamBadgeConfigServer
 import com.nuvio.tv.core.streams.StreamBadgeRules
 import com.nuvio.tv.core.streams.StreamBadgeSettings
+import com.nuvio.tv.core.util.appLanguageContext
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
 import com.nuvio.tv.data.local.StreamBadgeSettingsDataStore
 import com.nuvio.tv.data.local.TrailerSettingsDataStore
@@ -23,6 +24,8 @@ import com.nuvio.tv.domain.model.TrailerAutoplayMode
 import com.nuvio.tv.domain.model.TrailerPreviewDelay
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +37,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import javax.inject.Inject
+import kotlin.time.Duration.Companion.minutes
 
 data class LayoutSettingsUiState(
     /**
@@ -65,6 +69,7 @@ data class LayoutSettingsUiState(
     val nextUpFromFurthestEpisode: Boolean = true,
     val showUnairedNextUp: Boolean = true,
     val continueWatchingEnabled: Boolean = true,
+    val calendarEnabled: Boolean = true,
     val continueWatchingSortMode: ContinueWatchingSortMode = ContinueWatchingSortMode.DEFAULT,
     val continueWatchingCardStyle: ContinueWatchingCardStyle = ContinueWatchingCardStyle.CARD,
 )
@@ -90,6 +95,7 @@ sealed class LayoutSettingsEvent {
     data class SetShowFullReleaseDate(val enabled: Boolean) : LayoutSettingsEvent()
     data class SetNextUpFromFurthestEpisode(val enabled: Boolean) : LayoutSettingsEvent()
     data class SetShowUnairedNextUp(val enabled: Boolean) : LayoutSettingsEvent()
+    data class SetCalendarEnabled(val enabled: Boolean) : LayoutSettingsEvent()
     data class SetContinueWatchingEnabled(val enabled: Boolean) : LayoutSettingsEvent()
     data class SetContinueWatchingSortMode(val mode: ContinueWatchingSortMode) : LayoutSettingsEvent()
     data class SetContinueWatchingCardStyle(val style: ContinueWatchingCardStyle) : LayoutSettingsEvent()
@@ -108,6 +114,7 @@ class LayoutSettingsViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(LayoutSettingsUiState())
     val uiState: StateFlow<LayoutSettingsUiState> = _uiState.asStateFlow()
     private var streamBadgeServer: StreamBadgeConfigServer? = null
+    private var streamBadgeLifetimeJob: Job? = null
     private var logoBytes: ByteArray? = null
 
     /**
@@ -158,6 +165,7 @@ class LayoutSettingsViewModel @Inject constructor(
         layoutPreferenceDataStore.showFullReleaseDate.bindTo { copy(showFullReleaseDate = it) }
         layoutPreferenceDataStore.nextUpFromFurthestEpisode.bindTo { copy(nextUpFromFurthestEpisode = it) }
         layoutPreferenceDataStore.showUnairedNextUp.bindTo { copy(showUnairedNextUp = it) }
+        layoutPreferenceDataStore.calendarEnabled.bindTo { copy(calendarEnabled = it) }
         layoutPreferenceDataStore.continueWatchingEnabled.bindTo { copy(continueWatchingEnabled = it) }
         layoutPreferenceDataStore.continueWatchingSortMode.bindTo { copy(continueWatchingSortMode = it) }
         layoutPreferenceDataStore.continueWatchingCardStyle.bindTo { copy(continueWatchingCardStyle = it) }
@@ -214,6 +222,7 @@ class LayoutSettingsViewModel @Inject constructor(
             is LayoutSettingsEvent.SetShowFullReleaseDate -> setShowFullReleaseDate(event.enabled)
             is LayoutSettingsEvent.SetNextUpFromFurthestEpisode -> setNextUpFromFurthestEpisode(event.enabled)
             is LayoutSettingsEvent.SetShowUnairedNextUp -> setShowUnairedNextUp(event.enabled)
+            is LayoutSettingsEvent.SetCalendarEnabled -> setCalendarEnabled(event.enabled)
             is LayoutSettingsEvent.SetContinueWatchingEnabled -> setContinueWatchingEnabled(event.enabled)
             is LayoutSettingsEvent.SetContinueWatchingSortMode -> setContinueWatchingSortMode(event.mode)
             is LayoutSettingsEvent.SetContinueWatchingCardStyle -> setContinueWatchingCardStyle(event.style)
@@ -223,7 +232,7 @@ class LayoutSettingsViewModel @Inject constructor(
     fun startStreamBadgeQrMode() {
         val ip = DeviceIpAddress.get(context)
         if (ip == null) {
-            _streamBadgeUiState.update { it.copy(serverError = context.getString(R.string.error_network_required)) }
+            _streamBadgeUiState.update { it.copy(serverError = context.appLanguageContext().getString(R.string.error_network_required)) }
             return
         }
         stopStreamBadgeServer()
@@ -239,7 +248,7 @@ class LayoutSettingsViewModel @Inject constructor(
         )
         val server = streamBadgeServer
         if (server == null) {
-            _streamBadgeUiState.update { it.copy(serverError = context.getString(R.string.error_server_ports_unavailable)) }
+            _streamBadgeUiState.update { it.copy(serverError = context.appLanguageContext().getString(R.string.error_server_ports_unavailable)) }
             return
         }
         val url = server.url(ip)
@@ -250,6 +259,10 @@ class LayoutSettingsViewModel @Inject constructor(
                 serverUrl = url,
                 serverError = null
             )
+        }
+        streamBadgeLifetimeJob = viewModelScope.launch {
+            delay(STREAM_BADGE_QR_LIFETIME)
+            stopStreamBadgeQrMode()
         }
     }
 
@@ -286,6 +299,8 @@ class LayoutSettingsViewModel @Inject constructor(
     }
 
     private fun stopStreamBadgeServer() {
+        streamBadgeLifetimeJob?.cancel()
+        streamBadgeLifetimeJob = null
         streamBadgeServer?.stop()
         streamBadgeServer = null
     }
@@ -434,6 +449,13 @@ class LayoutSettingsViewModel @Inject constructor(
         }
     }
 
+    private fun setCalendarEnabled(enabled: Boolean) {
+        if (_uiState.value.calendarEnabled == enabled) return
+        viewModelScope.launch {
+            layoutPreferenceDataStore.setCalendarEnabled(enabled)
+        }
+    }
+
     private fun setContinueWatchingEnabled(enabled: Boolean) {
         if (_uiState.value.continueWatchingEnabled == enabled) return
         viewModelScope.launch {
@@ -458,6 +480,11 @@ class LayoutSettingsViewModel @Inject constructor(
     override fun onCleared() {
         stopStreamBadgeServer()
         super.onCleared()
+    }
+
+    internal companion object {
+        /** As the other phone pages: one left open is not reachable for long. */
+        val STREAM_BADGE_QR_LIFETIME = 10.minutes
     }
 }
 

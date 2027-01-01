@@ -5,6 +5,17 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import androidx.media3.exoplayer.upstream.DefaultAllocator
+import com.nuvio.tv.data.local.BufferSettings
+
+/**
+ * These durations as Media3 accepts them. DefaultLoadControl throws when the minimum is under either start
+ * threshold, or the maximum under the minimum, and the settings store each value on its own (Spec 204 L10-02).
+ * Both load controls are built from this; the stored and shown values stay as the user set them.
+ */
+internal fun BufferSettings.withPlayableDurations(): BufferSettings {
+    val minMs = maxOf(minBufferMs, bufferForPlaybackMs, bufferForPlaybackAfterRebufferMs)
+    return copy(minBufferMs = minMs, maxBufferMs = maxOf(maxBufferMs, minMs))
+}
 
 /**
  * DefaultLoadControl with a byte target tied to the device memory budget, adjustable

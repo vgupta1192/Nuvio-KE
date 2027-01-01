@@ -1,16 +1,17 @@
 package com.nuvio.tv.domain.model
 
-enum class AppTheme(val displayName: String) {
-    GOLD("Gold"),
-    JADE("Jade"),
-    ROSE_GOLD("Rose Gold"),
-    ARCTIC_BLUE("Arctic Blue"),
-    GRAPHITE("Graphite"),
-    CRIMSON("Crimson"),
-    OCEAN("Ocean"),
-    VIOLET("Violet"),
-    EMERALD("Emerald"),
-    AMBER("Amber"),
-    ROSE("Rose"),
-    WHITE("White")
+/** Accent themes; their names are `R.string.theme_color_*` (ThemeSettingsScreen). */
+enum class AppTheme {
+    GOLD,
+    JADE,
+    ROSE_GOLD,
+    ARCTIC_BLUE,
+    GRAPHITE,
+    CRIMSON,
+    OCEAN,
+    VIOLET,
+    EMERALD,
+    AMBER,
+    ROSE,
+    WHITE
 }

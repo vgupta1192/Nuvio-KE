@@ -2,10 +2,20 @@ package com.nuvio.tv.ui.screens.search
 
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.MetaPreview
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.unit.dp
 import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.ui.theme.NuvioMarquee
 import com.nuvio.tv.ui.util.asStable
+import io.mockk.mockk
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -112,6 +122,42 @@ class DiscoverBandTest {
         assertTrue(discoverShouldAutoLoad(lastLaidOutRow = 13, rowCount = 15))
         assertTrue(discoverShouldAutoLoad(lastLaidOutRow = 0, rowCount = 2))
         assertFalse(discoverShouldAutoLoad(lastLaidOutRow = -1, rowCount = 0))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `Back to the pills forgets the saved card, but does not ask a failed page again`() = runTest {
+        val focusedIndex = mutableIntStateOf(12)
+        val grid = grid(List(18) { PosterShape.POSTER }, DiscoverGridAction.LoadMore)
+        val band = DiscoverBand(
+            viewModel = mockk(relaxed = true),
+            listState = LazyListState(),
+            // Never run: the scroll and the pills' focus need a screen.
+            scope = TestScope(),
+            firstGridItem = 1,
+            settle = MarqueeHeroSettle(12),
+            focusedIndex = focusedIndex,
+            restoreFocus = mutableStateOf(false),
+            restoreOnResume = mutableStateOf(false),
+            initialFilterKey = "",
+            gridState = mutableStateOf(grid),
+            isItemWatchedState = mutableStateOf({ false }),
+            onNavigateToDetailState = mutableStateOf({ _, _, _ -> })
+        )
+        val waiting = launch { band.awaitCardFocusMove() }
+        runCurrent()
+
+        band.backToFilters()
+        Snapshot.sendApplyNotifications()
+        runCurrent()
+        assertEquals("a later visit starts at the top", 0, focusedIndex.intValue)
+        assertEquals(0, band.activeRow.intValue)
+        assertTrue("no card took focus", waiting.isActive)
+
+        band.onItemFocused(0, grid.items[0])
+        Snapshot.sendApplyNotifications()
+        runCurrent()
+        assertTrue("card 1 did", waiting.isCompleted)
     }
 
     @Test

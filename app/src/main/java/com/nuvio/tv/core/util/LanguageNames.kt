@@ -39,6 +39,8 @@ internal val LANGUAGE_OVERRIDES = mapOf(
     "rus" to "ru",
     "pol" to "pl",
     "spa" to "es",
+    "spn" to "es",
+    "sp" to "es",
     "spl" to "es-419",
     "es-419" to "es-419",
     "es_419" to "es-419",
@@ -55,6 +57,7 @@ internal val LANGUAGE_OVERRIDES = mapOf(
     "ell" to "el",
     "gre" to "el",
     "heb" to "he",
+    "iw" to "he",
     "tha" to "th",
     "vie" to "vi",
     "ind" to "id",
@@ -222,13 +225,36 @@ internal fun resolveLanguageNameAlias(tokenized: String): String? {
         .filter { it in LANGUAGE_NAME_ALIASES }
         .maxByOrNull { it.length }
         ?.let { LANGUAGE_NAME_ALIASES[it] }
+        ?: COUNTRY_LANGUAGE_NAMES.firstOrNull { (name, _) -> " $tokenized ".contains(" $name ") }?.second
 }
 
-fun languageCodeToName(code: String): String {
+/**
+ * Names built on a country, tried only when no language is named: "Chinese Malaysia" stays Chinese. "Bahasa
+ * Indonesia" is found by its second word.
+ */
+private val COUNTRY_LANGUAGE_NAMES = listOf(
+    "indonesia" to "id",
+    "malaysian" to "ms",
+    "bahasa malaysia" to "ms",
+    "bahasa melayu" to "ms"
+)
+
+/** Runs of whitespace, compiled once (A8 N3-8, NM d1b9ba4ce): the subtitle menu resolves names per row. */
+internal val WHITESPACE_RUN = Regex("\\s+")
+
+/**
+ * [code]'s name in [displayLocale], by default the default locale (MainActivity sets it to the app's language).
+ * [unknownLabel] names und/unknown: shown text passes the resource; the English default serves matchers and data.
+ */
+fun languageCodeToName(
+    code: String,
+    unknownLabel: String = "Unknown",
+    displayLocale: Locale = Locale.getDefault()
+): String {
     val lowerCode = code.lowercase()
     if (lowerCode == "none") return "None"
     if (lowerCode == "und" || lowerCode == "unknown" || lowerCode == "unk") {
-        return "Unknown"
+        return unknownLabel
     }
     LANGUAGE_DISPLAY_OVERRIDES[lowerCode]?.let { return it }
     val tokenized = lowerCode
@@ -236,7 +262,7 @@ fun languageCodeToName(code: String): String {
         .replace('-', ' ')
         .replace('.', ' ')
         .replace('/', ' ')
-        .replace(Regex("\\s+"), " ")
+        .replace(WHITESPACE_RUN, " ")
         .trim()
     val bcp47 = LANGUAGE_OVERRIDES[lowerCode]
         ?: LANGUAGE_OVERRIDES[lowerCode.replace('_', '-')]
@@ -246,17 +272,17 @@ fun languageCodeToName(code: String): String {
     return try {
         val locale = Locale.forLanguageTag(bcp47)
         val name = if (locale.country.isNotEmpty()) {
-            val displayName = locale.getDisplayName(Locale.getDefault())
+            val displayName = locale.getDisplayName(displayLocale)
             // Locale.forLanguageTag("es-419") returns country="419" which Android may not resolve
             if (displayName.contains("419")) {
-                val langName = locale.getDisplayLanguage(Locale.getDefault())
+                val langName = locale.getDisplayLanguage(displayLocale)
                     .replaceFirstChar { it.uppercase() }
                 "$langName (Latinoamérica)"
             } else {
                 displayName
             }
         } else {
-            locale.getDisplayLanguage(Locale.getDefault())
+            locale.getDisplayLanguage(displayLocale)
         }
         if (name.isNotBlank() && name != bcp47) name.replaceFirstChar { it.uppercase() }
         else code.uppercase()

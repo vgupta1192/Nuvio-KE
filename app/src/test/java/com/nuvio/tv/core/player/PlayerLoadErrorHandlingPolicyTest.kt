@@ -12,6 +12,8 @@ import com.nuvio.tv.core.player.PlayerStartupWatchdogPolicy.StartupLoadHold.NONE
 import com.nuvio.tv.core.player.PlayerStartupWatchdogPolicy.StartupLoadHold.TIMEOUTS
 import io.mockk.mockk
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -357,6 +359,79 @@ class PlayerLoadErrorHandlingPolicyTest {
         val p = PlayerLoadErrorHandlingPolicy()
         p.startupLoadHold = { ALL_ERRORS }
         p.getRetryDelayMsFor(errorInfo(java.io.IOException("connection refused")))
+        assertEquals(Int.MAX_VALUE, p.getMinimumLoadableRetryCount(C.DATA_TYPE_MEDIA))
+    }
+
+    // --- A8 Y2-8 / Y1-11 ---
+
+    @Test
+    fun `every 4xx but the self-clearing ones is permanent and fails fast`() {
+        for (code in intArrayOf(400, 401, 403, 404, 405, 410, 428, 451)) {
+            assertTrue("$code", isPermanentHttpStatus(code))
+            assertEquals("code $code", C.TIME_UNSET, policy.getRetryDelayMsFor(errorInfo(httpError(code))))
+        }
+        for (code in intArrayOf(200, 206, 302, 408, 416, 421, 425, 429, 500, 502, 503, 504)) {
+            assertFalse("$code", isPermanentHttpStatus(code))
+        }
+        assertEquals(0L, policy.getRetryDelayMsFor(errorInfo(httpError(408))))
+    }
+
+    @Test
+    fun `before the first frame a rate-limit streak gives up at the start ceiling`() {
+        val base = 1_000_000L
+        var now = base
+        var beforeFirstFrame = true
+        val p = PlayerLoadErrorHandlingPolicy { now }
+        p.beforeFirstFrame = { beforeFirstFrame }
+        var t = base
+        while (t <= base + PlayerLoadErrorHandlingPolicy.RATE_LIMIT_START_CEILING_MS) {
+            now = t
+            assertTrue(p.getRetryDelayMsFor(errorInfo(httpError(429), errorCount = 3)) > 0L)
+            t += 5_000L
+        }
+        now = base + PlayerLoadErrorHandlingPolicy.RATE_LIMIT_START_CEILING_MS + 1
+        assertEquals(6, p.getMinimumLoadableRetryCount(C.DATA_TYPE_MEDIA))
+        assertEquals(C.TIME_UNSET, p.getRetryDelayMsFor(errorInfo(httpError(503), errorCount = 4)))
+
+        // After the first frame the same age is well inside the mid-play ceiling.
+        beforeFirstFrame = false
+        val q = PlayerLoadErrorHandlingPolicy { now }
+        q.beforeFirstFrame = { beforeFirstFrame }
+        now = base
+        q.getRetryDelayMsFor(errorInfo(httpError(429)))
+        now = base + 5_000L
+        q.getRetryDelayMsFor(errorInfo(httpError(429)))
+        now = base + 10_000L
+        q.getRetryDelayMsFor(errorInfo(httpError(429)))
+        now = base + PlayerLoadErrorHandlingPolicy.RATE_LIMIT_START_CEILING_MS + 1
+        assertEquals(4000L, q.getRetryDelayMsFor(errorInfo(httpError(429), errorCount = 4)))
+        assertEquals(Int.MAX_VALUE, q.getMinimumLoadableRetryCount(C.DATA_TYPE_MEDIA))
+    }
+
+    @Test
+    fun `only a 429 since the start with nothing read skips the player retry`() {
+        assertTrue(skipsPlayerRetryOnRateLimit(429, firstFrameRendered = false, bytesRead = 0L))
+        assertFalse(skipsPlayerRetryOnRateLimit(429, firstFrameRendered = true, bytesRead = 0L))
+        assertFalse(skipsPlayerRetryOnRateLimit(429, firstFrameRendered = false, bytesRead = 1L))
+        assertFalse(skipsPlayerRetryOnRateLimit(503, firstFrameRendered = false, bytesRead = 0L))
+        assertFalse(skipsPlayerRetryOnRateLimit(null, firstFrameRendered = false, bytesRead = 0L))
+    }
+
+    @Test
+    fun `a new build starts its own rate-limit streak`() {
+        val base = 1_000_000L
+        var now = base
+        val p = PlayerLoadErrorHandlingPolicy { now }
+        p.beforeFirstFrame = { true }
+        var t = base
+        while (t <= base + 40_000L) {
+            now = t
+            p.getRetryDelayMsFor(errorInfo(httpError(429), errorCount = 2))
+            t += 5_000L
+        }
+        p.resetRateLimitStreak()
+        now = base + 41_000L
+        assertEquals(1000L, p.getRetryDelayMsFor(errorInfo(httpError(429), errorCount = 1)))
         assertEquals(Int.MAX_VALUE, p.getMinimumLoadableRetryCount(C.DATA_TYPE_MEDIA))
     }
 }

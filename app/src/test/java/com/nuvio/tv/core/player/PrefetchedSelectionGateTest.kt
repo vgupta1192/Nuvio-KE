@@ -22,7 +22,8 @@ class PrefetchedSelectionGateTest {
     private fun inputs(
         mode: StreamAutoPlayMode = StreamAutoPlayMode.QUALITY_RANK,
         bingeGroup: String? = null,
-        hiddenKeys: Set<String> = emptySet()
+        hiddenKeys: Set<String> = emptySet(),
+        p2pEnabled: Boolean = true
     ) = AutoPlaySelection.Inputs(
         mode = mode,
         regexPattern = "",
@@ -30,15 +31,17 @@ class PrefetchedSelectionGateTest {
         installedAddonNames = setOf("Torrentio"),
         selectedAddons = emptySet(),
         preferredBingeGroup = bingeGroup,
-        hiddenKeys = hiddenKeys
+        hiddenKeys = hiddenKeys,
+        p2pEnabled = p2pEnabled
     )
 
     private fun snapshot(
         mode: StreamAutoPlayMode = StreamAutoPlayMode.QUALITY_RANK,
         order: List<String> = listOf("Torrentio"),
-        hiddenKeys: Set<String> = emptySet()
+        hiddenKeys: Set<String> = emptySet(),
+        p2pEnabled: Boolean = true
     ) = SelectionSnapshot(
-        inputs = inputs(mode, hiddenKeys = hiddenKeys),
+        inputs = inputs(mode, hiddenKeys = hiddenKeys, p2pEnabled = p2pEnabled),
         installedAddonOrder = order
     )
 
@@ -359,5 +362,18 @@ class PrefetchedSelectionGateTest {
         )
         val prefetchedFilm = PrefetchedSelection(snapshot().copy(inputs = snapshot().inputs.copy(filmSizeFloors = true)), a, listOf(a))
         assertEquals(SelectionOutcome.Hit(a), PrefetchedSelectionGate.resolve(prefetchedFilm, press, listOf(a)))
+    }
+
+    // Spec 165 S1: P2P switched between the prefetch and the press: the winner was ranked under the
+    // other consent state (it may be a torrent row), so the press ranks live.
+    @Test
+    fun `a p2p switch between prefetch and press ranks live`() {
+        val ranked = listOf(stream("a"), stream("b"))
+        val outcome = PrefetchedSelectionGate.resolve(
+            prefetched = PrefetchedSelection(snapshot(p2pEnabled = true), ranked.first(), ranked),
+            snapshot = snapshot(p2pEnabled = false),
+            streams = ranked
+        )
+        assertEquals(PrefetchedSelectionGate.REASON_INPUTS_CHANGED, (outcome as SelectionOutcome.Live).reason)
     }
 }

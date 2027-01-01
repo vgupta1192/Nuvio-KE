@@ -232,4 +232,71 @@ class ContinueWatchingImageModelTest {
             )
         )
     }
+
+    @Test
+    fun `series backdrop sent as episode thumbnail is not blurred`() {
+        val nextUpItem = nextUp(
+            poster = "poster.jpg",
+            backdrop = "backdrop.jpg",
+            thumbnail = " backdrop.jpg "
+        )
+        val inProgressItem = inProgress(
+            poster = "poster.jpg",
+            backdrop = "backdrop.jpg",
+            thumbnail = "backdrop.jpg"
+        )
+
+        assertFalse(
+            continueWatchingShouldBlur(
+                item = nextUpItem,
+                blurUnwatchedEpisodes = true,
+                useEpisodeThumbnails = true,
+                preferPosterArtwork = false
+            )
+        )
+        assertFalse(
+            continueWatchingShouldBlur(
+                item = inProgressItem,
+                blurUnwatchedEpisodes = true,
+                useEpisodeThumbnails = true,
+                preferPosterArtwork = false
+            )
+        )
+    }
+
+    @Test
+    fun `series poster sent as episode thumbnail is not blurred`() {
+        val item = nextUp(
+            poster = "poster.jpg",
+            backdrop = "backdrop.jpg",
+            thumbnail = "poster.jpg"
+        )
+
+        assertFalse(
+            continueWatchingShouldBlur(
+                item = item,
+                blurUnwatchedEpisodes = true,
+                useEpisodeThumbnails = true,
+                preferPosterArtwork = false
+            )
+        )
+    }
+
+    @Test
+    fun `distinct episode still on next up is blurred`() {
+        val item = nextUp(
+            poster = "poster.jpg",
+            backdrop = "backdrop.jpg",
+            thumbnail = "still-s1e2.jpg"
+        )
+
+        assertTrue(
+            continueWatchingShouldBlur(
+                item = item,
+                blurUnwatchedEpisodes = true,
+                useEpisodeThumbnails = true,
+                preferPosterArtwork = false
+            )
+        )
+    }
 }

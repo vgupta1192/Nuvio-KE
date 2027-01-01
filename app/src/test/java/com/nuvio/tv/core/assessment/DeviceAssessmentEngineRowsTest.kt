@@ -271,7 +271,7 @@ class DeviceAssessmentEngineRowsTest {
             defaults.copy(bufferSettings = BufferSettings(backBufferDurationMs = 0, retainBackBufferFromKeyframe = false))
         ),
         sc(
-            "buffer_no_bitrate_max_buffer_soft_divergence",
+            "buffer_no_bitrate",
             base.copy(bitrateMbps = null, sweep = null)
         ),
         sc(
@@ -336,7 +336,7 @@ class DeviceAssessmentEngineRowsTest {
         ),
         // profiles
         sc(
-            "profiles_unstable_link_capped_min",
+            "profiles_unstable_link",
             base.copy(bitrateMbps = 400.0, sweep = sweep(VerdictKind.RECOMMEND_CONFIG, cov = 0.3))
         ),
         // review 2026-10-09-185917 coverage additions
@@ -361,7 +361,7 @@ class DeviceAssessmentEngineRowsTest {
             defaults.copy(
                 internalPlayerEngine = InternalPlayerEngine.AUTO,
                 allowLargeTargetBuffer = true,
-                bufferSettings = BufferSettings(targetBufferSizeMb = 950, maxBufferMs = 95_000)
+                bufferSettings = BufferSettings(targetBufferSizeMb = 950, maxBufferMs = 120_000)
             )
         ),
         sc("buffer_low_ram_allow_large_on", lowRam, defaults.copy(allowLargeTargetBuffer = true)),
@@ -469,6 +469,44 @@ class DeviceAssessmentEngineRowsTest {
         }
     }
 
+    private val presetFields get() = currentPresetValues(defaults).keys
+
+    /** What setNuvioPerformanceModeEnabled overwrites, less the min/initial/rebuffer trio the profile writes. */
+    private fun currentPresetValues(s: PlayerSettings): Map<String, Any> = mapOf(
+        "bufferBudgetManaged" to s.bufferBudgetManaged,
+        "allowLargeTargetBuffer" to s.allowLargeTargetBuffer,
+        "targetBufferSizeMb" to s.bufferSettings.targetBufferSizeMb,
+        "maxBufferMs" to s.bufferSettings.maxBufferMs,
+        "backBufferDurationMs" to s.bufferSettings.backBufferDurationMs,
+        "useParallelConnections" to s.useParallelConnections,
+        "parallelConnectionCount" to s.parallelConnectionCount,
+        "parallelChunkSizeKb" to s.parallelChunkSizeKb
+    )
+
+    @Test
+    fun `turning performance mode on states every preset field, so the preset changes nothing else`() {
+        val settings = defaults.copy(nuvioPerformanceModeEnabled = false, useParallelConnections = false)
+        val plan = DeviceAssessmentEngine.assemble(base, settings, text).applyPlan
+        assertEquals(true, plan.nuvioPerformanceModeEnabled)
+        val byName = planFields().associateBy { it.name }
+        presetFields.forEach { assertTrue("$it left to the preset", byName.getValue(it).get(plan) != null) }
+        // Performance mode unchanged: untouched fields stay out of the plan.
+        val on = DeviceAssessmentEngine.assemble(base, settings.copy(nuvioPerformanceModeEnabled = true), text).applyPlan
+        assertEquals(null, on.nuvioPerformanceModeEnabled)
+        assertEquals(null, on.backBufferDurationMs)
+    }
+
+    @Test
+    fun `the max buffer and the profiles do not depend on the last title's bitrate`() {
+        // Spec 204 L17-03: 100 MB at 63 Mbps holds 12 s; that figure must not become the device-wide cap.
+        val twoGb = base.copy(device = device.copy(safeLimitMb = 250, warningLimitMb = 325, tierMaxTargetMb = 100))
+        val results = listOf(63.0, 4.0, null).map { DeviceAssessmentEngine.assemble(twoGb.copy(bitrateMbps = it), defaults, text) }
+        results.forEach { r ->
+            assertEquals(120_000, r.applyPlan.maxBufferMs)
+            assertEquals(listOf(10_000, 20_000, 30_000), r.profiles.map { it.minBufferMs })
+        }
+    }
+
     @Test
     fun `scenario names are unique`() {
         assertEquals(scenarios.size, scenarios.map { it.name }.toSet().size)
@@ -523,6 +561,11 @@ class DeviceAssessmentEngineRowsTest {
                     continue
                 }
                 val row = rows[key]
+                if (f.name in presetFields && row?.changeNeeded != true && r.applyPlan.nuvioPerformanceModeEnabled != null) {
+                    // Held through the performance-mode preset, not changed (Spec 204 L17-04).
+                    assertEquals("${s.name}: ${f.name} held at another value", currentPresetValues(s.settings)[f.name], f.get(r.applyPlan))
+                    continue
+                }
                 assertTrue("${s.name}: ${f.name} set without row $key", row != null)
                 assertTrue("${s.name}: ${f.name} set but $key says no change", row!!.changeNeeded)
                 assertTrue("${s.name}: ${f.name} set from VERIFY row $key", row.tier != AssessmentTier.VERIFY)

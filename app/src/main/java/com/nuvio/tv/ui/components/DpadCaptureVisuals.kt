@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -33,7 +34,9 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.tv.material3.Text
 import com.nuvio.tv.ui.theme.NuvioTheme
 
@@ -210,48 +213,51 @@ internal fun DpadSlots(
     // The ring's success easing, so ring and slots turn green together.
     val colorFade = tween<Color>(tokens.successFadeMs, easing = LinearOutSlowInEasing)
     val widthFade = tween<Dp>(tokens.successFadeMs, easing = LinearOutSlowInEasing)
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(tokens.dpadSlotGap),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        repeat(slotCount) { index ->
-            val filled = index < filledCount
-            val next = outcome == DpadCaptureOutcome.Idle && index == filledCount
-            val look = when {
-                outcome == DpadCaptureOutcome.Fail ->
-                    SlotLook(tokens.boxActiveOutlineWidth, tokens.boxErrorOutline, tokens.boxErrorFill, tokens.pinErrorText)
-                success -> SlotLook(tokens.boxActiveOutlineWidth, tokens.successOutline, tokens.successFill, tokens.successText)
-                next -> SlotLook(tokens.boxActiveOutlineWidth, Color.White, tokens.boxActiveFill, Color.White)
-                filled -> SlotLook(tokens.boxOutlineWidth, tokens.boxFilledOutline, tokens.boxFilledFill, Color.White)
-                else -> SlotLook(tokens.boxOutlineWidth, tokens.dpadSlotOutline, Color.Transparent, Color.White)
-            }
-            // Success fades in with the ring (Spec 43f F3). Every other state shows its target
-            // directly (the snap only keeps the animations' start point current), so it stays
-            // instant, in the same frame as the ring.
-            val edgeColorFade by animateColorAsState(look.edge, if (success) colorFade else snap(), label = "slotEdge")
-            val fillColorFade by animateColorAsState(look.fill, if (success) colorFade else snap(), label = "slotFill")
-            val dotColorFade by animateColorAsState(look.dot, if (success) colorFade else snap(), label = "slotDot")
-            val edgeWidthFade by animateDpAsState(look.edgeWidth, if (success) widthFade else snap(), label = "slotEdgeWidth")
-            val edgeColor = if (success) edgeColorFade else look.edge
-            val fillColor = if (success) fillColorFade else look.fill
-            val dotColor = if (success) dotColorFade else look.dot
-            val edgeWidth = if (success) edgeWidthFade else look.edgeWidth
-            Box(
-                modifier = Modifier
-                    .size(tokens.dpadSlotWidth, tokens.dpadSlotHeight)
-                    .clip(shape)
-                    .background(fillColor)
-                    .border(edgeWidth, edgeColor, shape),
-                contentAlignment = Alignment.Center
-            ) {
-                if (filled) {
-                    Box(
-                        modifier = Modifier
-                            .size(tokens.dpadSlotDot)
-                            .clip(CircleShape)
-                            .background(dotColor)
-                    )
+    // The slots fill left to right in every language, like the PIN boxes (Spec 192 D19 PIN1; Spec 198 F2).
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Row(
+            modifier = modifier,
+            horizontalArrangement = Arrangement.spacedBy(tokens.dpadSlotGap),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            repeat(slotCount) { index ->
+                val filled = index < filledCount
+                val next = outcome == DpadCaptureOutcome.Idle && index == filledCount
+                val look = when {
+                    outcome == DpadCaptureOutcome.Fail ->
+                        SlotLook(tokens.boxActiveOutlineWidth, tokens.boxErrorOutline, tokens.boxErrorFill, tokens.pinErrorText)
+                    success -> SlotLook(tokens.boxActiveOutlineWidth, tokens.successOutline, tokens.successFill, tokens.successText)
+                    next -> SlotLook(tokens.boxActiveOutlineWidth, Color.White, tokens.boxActiveFill, Color.White)
+                    filled -> SlotLook(tokens.boxOutlineWidth, tokens.boxFilledOutline, tokens.boxFilledFill, Color.White)
+                    else -> SlotLook(tokens.boxOutlineWidth, tokens.dpadSlotOutline, Color.Transparent, Color.White)
+                }
+                // Success fades in with the ring (Spec 43f F3). Every other state shows its target
+                // directly (the snap only keeps the animations' start point current), so it stays
+                // instant, in the same frame as the ring.
+                val edgeColorFade by animateColorAsState(look.edge, if (success) colorFade else snap(), label = "slotEdge")
+                val fillColorFade by animateColorAsState(look.fill, if (success) colorFade else snap(), label = "slotFill")
+                val dotColorFade by animateColorAsState(look.dot, if (success) colorFade else snap(), label = "slotDot")
+                val edgeWidthFade by animateDpAsState(look.edgeWidth, if (success) widthFade else snap(), label = "slotEdgeWidth")
+                val edgeColor = if (success) edgeColorFade else look.edge
+                val fillColor = if (success) fillColorFade else look.fill
+                val dotColor = if (success) dotColorFade else look.dot
+                val edgeWidth = if (success) edgeWidthFade else look.edgeWidth
+                Box(
+                    modifier = Modifier
+                        .size(tokens.dpadSlotWidth, tokens.dpadSlotHeight)
+                        .clip(shape)
+                        .background(fillColor)
+                        .border(edgeWidth, edgeColor, shape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (filled) {
+                        Box(
+                            modifier = Modifier
+                                .size(tokens.dpadSlotDot)
+                                .clip(CircleShape)
+                                .background(dotColor)
+                        )
+                    }
                 }
             }
         }

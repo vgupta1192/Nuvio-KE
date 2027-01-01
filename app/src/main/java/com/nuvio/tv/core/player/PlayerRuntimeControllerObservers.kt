@@ -86,8 +86,9 @@ internal suspend fun PlayerRuntimeController.fetchAddonSubtitlesNow(
             val key = streamCacheKey
             // As persistSelectedStreamForReuse/persistTorrentStreamForReuse: written whatever
             // "Reuse last link" says (Spec 86 R12; the Last played markers read it). A stream the
-            // runtime guard rejected while this hash ran stays forgotten (Spec 42 P2).
-            if (key != null && !failedReleases.isExcludedUrl(hashedStreamUrl)) {
+            // runtime guard rejected while this hash ran stays forgotten (Spec 42 P2). A Usenet session URL is never
+            // saved (Spec 163 D26: a capability, gone with the session).
+            if (key != null && currentUsenetHandle == null && !failedReleases.isExcludedUrl(hashedStreamUrl)) {
                 val state = _uiState.value
                 val torrentInfoHash = currentInfoHash
                 if (isTorrentStream && torrentInfoHash != null) {
@@ -185,6 +186,7 @@ internal fun PlayerRuntimeController.fetchAddonSubtitles() {
             // A superseded fetch may have left the flag set; nothing else clears
             // it on this exit.
             _uiState.update { it.copy(isLoadingAddonSubtitles = false) }
+            restoreAndPickSubtitleAfterFetch()
             return@launch
         }
         _uiState.update { it.copy(isLoadingAddonSubtitles = true) }
@@ -221,11 +223,7 @@ internal fun PlayerRuntimeController.fetchAddonSubtitles() {
                     return@launch
                 }
             }
-            applyPersistedTrackPreference(
-                audioTracks = _uiState.value.audioTracks,
-                subtitleTracks = _uiState.value.subtitleTracks
-            )
-            tryAutoSelectPreferredSubtitleFromAvailableTracks()
+            restoreAndPickSubtitleAfterFetch()
         } catch (e: CancellationException) {
             // Superseded or stream changed: the canceller owns the loading state.
             throw e
@@ -233,8 +231,22 @@ internal fun PlayerRuntimeController.fetchAddonSubtitles() {
             _uiState.update {
                 it.copy(isLoadingAddonSubtitles = false)
             }
+            restoreAndPickSubtitleAfterFetch()
         }
     }
+}
+
+/**
+ * The addon list is as full as it gets (loaded, turned off or failed): the restore, then the automatic pick. With no
+ * addon subtitle at all, a remembered one stops waiting for the list.
+ */
+private fun PlayerRuntimeController.restoreAndPickSubtitleAfterFetch() {
+    applyPersistedTrackPreference(
+        audioTracks = _uiState.value.audioTracks,
+        subtitleTracks = _uiState.value.subtitleTracks
+    )
+    if (_uiState.value.addonSubtitles.isEmpty()) trackSelection.addonListEmpty(pickLoading = mpvAddonSubtitleKeyInFlight() != null)
+    tryAutoSelectPreferredSubtitleFromAvailableTracks()
 }
 
 // nt6: on Exo, attaching an addon subtitle that is neither sidecar-capable nor
@@ -309,10 +321,14 @@ internal fun PlayerRuntimeController.resetSubtitlesForEpisodeSwitch() {
     cancelAutomaticSubtitleSync() // Spec 108
     attachedAddonSubtitleKeys = emptySet()
     stopSidecarAddonSubtitle(clearView = true)
+    stopSecondSubtitle()
     _uiState.update {
         it.copy(
             addonSubtitles = emptyList(),
             selectedAddonSubtitle = null,
+            phoneSubtitle = null, // the episode's own is looked up by its start
+            // Its list, and the phone's page, are the old episode's (the next one can start by itself under them).
+            showSubtitleOverlay = false,
             // Reset to no selection; track selection re-runs on the new
             // player (keepDisabled only decides whether subtitles stay off,
             // not which index to select).
@@ -379,14 +395,13 @@ internal fun PlayerRuntimeController.observeEpisodeWatchProgress() {
     val id = contentId ?: return
     val type = contentType ?: return
     if (type.lowercase() != "series") return
-    val baseId = id.split(":").firstOrNull() ?: id
     scope.launch {
-        watchProgressRepository.getAllEpisodeProgress(baseId).collectLatest { progressMap ->
+        watchProgressRepository.getAllEpisodeProgress(id).collectLatest { progressMap ->
             _uiState.update { it.copy(episodeWatchProgressMap = progressMap) }
         }
     }
     scope.launch {
-        watchedItemsPreferences.getWatchedEpisodesForContent(baseId).collectLatest { watchedSet ->
+        watchedItemsPreferences.getWatchedEpisodesForContent(id).collectLatest { watchedSet ->
             _uiState.update { it.copy(watchedEpisodeKeys = watchedSet) }
         }
     }
@@ -442,6 +457,9 @@ internal fun PlayerRuntimeController.observeSubtitleSettings() {
                     showLoadingOverlay = shouldShowOverlay,
                     pauseOverlayEnabled = settings.pauseOverlayEnabled,
                     osdClockEnabled = settings.osdClockEnabled,
+                    osdControlsLayout = settings.osdControlsLayout,
+                    osdTitleLogo = settings.osdTitleLogo,
+                    confirmExitPlayer = settings.confirmExitPlayer,
                     internalPlayerEngine = resolvedInternalPlayerEngine,
                     frameRateMatchingMode = settings.frameRateMatchingMode,
                     tunnelingEnabled = settings.effectiveTunnelingEnabled &&
@@ -541,7 +559,12 @@ internal fun PlayerRuntimeController.observeSubtitleSettings() {
                     settings.subtitleStyle.preferredLanguage,
                     settings.subtitleStyle.secondaryPreferredLanguage
                 )
-                if (!trackSelection.subtitleDisabledByPersistedPreference && !trackSelection.subtitleAddonRestoredByPersistedPreference) trackSelection.autoSubtitleSelected = false
+                if (!trackSelection.subtitleDisabledByPersistedPreference &&
+                    !trackSelection.subtitleAddonRestoredByPersistedPreference &&
+                    !trackSelection.subtitleChoiceRestored
+                ) {
+                    trackSelection.autoSubtitleSelected = false
+                }
                 lastSubtitlePreferredLanguage = settings.subtitleStyle.preferredLanguage
                 lastSubtitleSecondaryLanguage = settings.subtitleStyle.secondaryPreferredLanguage
                 lastUseForcedSubtitles = settings.subtitleStyle.useForcedSubtitles
@@ -555,7 +578,7 @@ internal fun PlayerRuntimeController.observeSubtitleSettings() {
                         state.copy(
                             addonSubtitles = visibleSubtitles,
                             selectedAddonSubtitle = state.selectedAddonSubtitle?.takeIf { selected ->
-                                visibleSubtitles.any { it.id == selected.id }
+                                selected.isFromPhone || visibleSubtitles.any { it.id == selected.id }
                             }
                         )
                     }
@@ -613,7 +636,7 @@ internal fun PlayerRuntimeController.loadSavedProgressFor(season: Int?, episode:
 
         progress?.let { saved ->
 
-            if (saved.isInProgress()) {
+            if (saved.canResume()) {
                 pendingResumeProgress = saved
                 if (isUsingMpvEngine()) {
                     _uiState.update { it.copy(pendingSeekPosition = null) }
@@ -653,7 +676,7 @@ internal suspend fun PlayerRuntimeController.loadSavedProgressSuspend(season: In
     }
 
     progress?.let { saved ->
-        if (saved.isInProgress()) {
+        if (saved.canResume()) {
             pendingResumeProgress = saved
             Log.d(
                 PlayerRuntimeController.TAG,
@@ -692,7 +715,8 @@ internal suspend fun PlayerRuntimeController.awaitSavedProgressLoad() {
             "awaitSavedProgressLoad: read failed, starting without resume: ${e.message}"
         )
     }
-    savedProgressDeferred = null
+    // A newer start may have put its own read here meanwhile.
+    if (savedProgressDeferred === deferred) savedProgressDeferred = null
     android.util.Log.i(
         "TTFF_STAGE",
         "SAVED_PROGRESS_AWAIT ms=${android.os.SystemClock.elapsedRealtime() - awaitT0}"
@@ -760,12 +784,15 @@ internal fun PlayerRuntimeController.tryApplyPendingResumeProgress(player: Playe
         return
     }
     val duration = player.duration
-    val target = rewindSavedStart(
-        when {
-            duration > 0L -> saved.resolveResumePosition(duration)
-            saved.position > 0L -> saved.position
-            else -> 0L
-        }
+    val target = PlayerStartPosition.withinTheFile(
+        rewindSavedStart(
+            when {
+                duration > 0L -> saved.resolveResumePosition(duration)
+                saved.position > 0L -> saved.position
+                else -> 0L
+            }
+        ),
+        duration
     )
 
     if (target > 0L) {
@@ -1038,7 +1065,7 @@ internal fun PlayerRuntimeController.startupWatchdogFailure(
     val answer = PlaybackFailureCauses.startupHttpAnswer(fireReason, networkBytes, startupLoadHttpError)
     return playbackFailure(
         cause = PlaybackFailureCauses.ofStartupWatchdog(fireReason, measured, needed, answer?.httpCode),
-        message = context.getString(PlayerStartupWatchdogPolicy.messageRes(fireReason)),
+        message = textContext.getString(PlayerStartupWatchdogPolicy.messageRes(fireReason)),
         facts = FailureFacts(
             httpCode = answer?.httpCode,
             httpStatus = answer?.httpStatus,
@@ -1391,7 +1418,7 @@ internal fun PlayerRuntimeController.scheduleDeferredPlayerReinitialize(
             // Pending seek set (or cleared) above.
             rebuildCurrentStream(reason, positionMs = 0L, paused = paused)
         }.onFailure { e ->
-            val failure = engineFailure(e.toDisplayMessage(context))
+            val failure = engineFailure(e.toDisplayMessage(textContext))
             _uiState.update {
                 it.copy(
                     error = failure,

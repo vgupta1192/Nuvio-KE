@@ -212,6 +212,6 @@ internal fun PlayerRuntimeController.engineFailure(message: String): PlaybackFai
 internal fun PlayerRuntimeController.playbackFailureOf(error: PlaybackException): PlaybackFailure =
     playbackFailure(
         cause = error.failureCause(hasRenderedFirstFrame),
-        message = error.toDisplayMessage(context),
+        message = error.toDisplayMessage(textContext),
         facts = error.failureFacts()
     )

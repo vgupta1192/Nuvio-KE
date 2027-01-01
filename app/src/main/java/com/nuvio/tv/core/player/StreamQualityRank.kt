@@ -36,26 +36,29 @@ object StreamQualityRank {
      */
     fun rank(streams: List<Stream>, filmSizeFloors: Boolean = false): List<Stream> {
         if (streams.size <= 1) return streams
-        val factsByStream = streams.associateWith { ReleaseFactsParser.factsFor(it) }
-        val suspect = streams.associateWith { stream ->
-            val facts = factsByStream.getValue(stream)
-            facts.suspect || (filmSizeFloors && ReleaseFactsParser.belowFilmSizeFloor(facts))
+        // Keyed by list index: a Stream-keyed map would deep-hash the whole Stream on every
+        // comparator lookup (Spec 162 S12, A8 Y2-5).
+        val facts = streams.map { ReleaseFactsParser.factsFor(it) }
+        val suspect = BooleanArray(streams.size) { i ->
+            facts[i].suspect || (filmSizeFloors && ReleaseFactsParser.belowFilmSizeFloor(facts[i]))
         }
-        val pool = streams.filter {
-            ReleaseFactsParser.passesExclusionFilters(factsByStream.getValue(it))
-        }.ifEmpty { streams }
+        val pool = streams.indices.filter {
+            ReleaseFactsParser.passesExclusionFilters(facts[it])
+        }.ifEmpty { streams.indices.toList() }
+        val containers = IntArray(streams.size)
+        pool.forEach { containers[it] = containerScore(streams[it]) }
         return pool.sortedWith(
-            compareBy<Stream> { suspect.getValue(it) }
-                .thenBy { factsByStream.getValue(it).resolutionRank }
-                .thenBy { factsByStream.getValue(it).qualityRank }
-                .thenBy { factsByStream.getValue(it).groupRank }
-                .thenBy { factsByStream.getValue(it).visualRank }
-                .thenBy { factsByStream.getValue(it).audioRank }
-                .thenBy { factsByStream.getValue(it).channelRank }
-                .thenBy { factsByStream.getValue(it).encodeRank }
-                .thenByDescending { factsByStream.getValue(it).size ?: -1L }
-                .thenByDescending { containerScore(it) }
-        )
+            compareBy<Int> { suspect[it] }
+                .thenBy { facts[it].resolutionRank }
+                .thenBy { facts[it].qualityRank }
+                .thenBy { facts[it].groupRank }
+                .thenBy { facts[it].visualRank }
+                .thenBy { facts[it].audioRank }
+                .thenBy { facts[it].channelRank }
+                .thenBy { facts[it].encodeRank }
+                .thenByDescending { facts[it].size ?: -1L }
+                .thenByDescending { containers[it] }
+        ).map(streams::get)
     }
 
     internal fun containerScore(stream: Stream): Int {

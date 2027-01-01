@@ -30,6 +30,8 @@ object NuvioPrimitives {
     val violet500 = Color(0xFF8E24AA)
     val violet700 = Color(0xFF6A1B9A)
     val violet300 = Color(0xFFAB47BC)
+    /** Premiere chip / line text on dark or tinted fill (Marquee `#D2A2E4`, Spec 175 D7). */
+    val violetOnTint = Color(0xFFD2A2E4)
     val green500 = Color(0xFF43A047)
     val green700 = Color(0xFF2E7D32)
     val green300 = Color(0xFF66BB6A)

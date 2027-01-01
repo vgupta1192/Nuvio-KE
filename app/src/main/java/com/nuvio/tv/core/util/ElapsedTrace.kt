@@ -18,12 +18,17 @@ internal class ElapsedTrace(
     @Volatile private var t0ElapsedMs: Long = 0L
     @Volatile private var lastMarkElapsedMs: Long = 0L
 
+    // A cold start marks from both the main thread and Dispatchers.IO (AuthManager's restore job
+    // starts inside Hilt injection, Spec 177 S1), so the read-modify-write of lastMarkElapsedMs is
+    // serialized: interleaved marks otherwise log negative or duplicated steps.
+    @Synchronized
     fun begin(name: String, atElapsedMs: Long = now()) {
         t0ElapsedMs = atElapsedMs
         lastMarkElapsedMs = atElapsedMs
         log("[$name] t=0 ms (trace begin)")
     }
 
+    @Synchronized
     fun mark(name: String) {
         val at = now()
         if (t0ElapsedMs == 0L) {

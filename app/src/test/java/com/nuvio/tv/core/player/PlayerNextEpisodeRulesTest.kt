@@ -170,4 +170,12 @@ class PlayerNextEpisodeRulesTest {
         assertFalse(showCard(581_999L, 600_000L, NextEpisodeThresholdMode.PERCENTAGE, intervals))
         assertTrue(showCard(582_000L, 600_000L, NextEpisodeThresholdMode.PERCENTAGE, intervals))
     }
+
+    @Test
+    fun `next episode card fires at the start of the last outro, not the first`() {
+        val intervals = listOf(outro(400.0, 450.0), outro(500.0, 590.0))
+        assertFalse(showCard(450_000L, 600_000L, NextEpisodeThresholdMode.MINUTES_BEFORE_END, intervals))
+        assertFalse(showCard(499_999L, 600_000L, NextEpisodeThresholdMode.MINUTES_BEFORE_END, intervals))
+        assertTrue(showCard(500_000L, 600_000L, NextEpisodeThresholdMode.MINUTES_BEFORE_END, intervals))
+    }
 }

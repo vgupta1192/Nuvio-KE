@@ -28,6 +28,7 @@ class PersonPageTest {
         override fun asRole(roles: String) = "as $roles"
         override fun episodes(count: Int) = if (count == 1) "1 ep" else "$count eps"
         override fun type(series: Boolean) = if (series) "Series" else "Movie"
+        override fun department(name: String) = name
     }
     private val today = LocalDate.of(2026, 10, 16)
     private val dates = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.UK)::format

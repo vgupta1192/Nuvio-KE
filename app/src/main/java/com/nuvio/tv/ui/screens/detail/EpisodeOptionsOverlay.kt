@@ -3,6 +3,7 @@ package com.nuvio.tv.ui.screens.detail
 import android.content.Context
 import android.view.KeyEvent as AndroidKeyEvent
 import com.nuvio.tv.ui.components.marquee.formatRatingScore
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.isSelectKey
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
@@ -155,7 +156,7 @@ internal fun EpisodeOptionsOverlay(
             stringResource(R.string.season_episode_format, episode.season, episode.episode)
         }
         episode.episode != null -> {
-            "${stringResource(R.string.episodes_episode)} ${episode.episode}"
+            stringResource(R.string.episodes_episode_number, episode.episode.toString())
         }
         else -> stringResource(R.string.episodes_dialog_subtitle)
     }
@@ -351,14 +352,14 @@ internal fun EpisodeOptionsOverlay(
 
                     Text(
                         text = title,
-                        style = titleStyle,
+                        style = titleStyle.forContent(),
                         color = Color.White
                     )
 
                     if (description.isNotBlank()) {
                         Text(
                             text = description,
-                            style = descriptionStyle,
+                            style = descriptionStyle.forContent(),
                             color = Color.White.copy(alpha = 0.72f)
                         )
                     }

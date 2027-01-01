@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.annotation.DrawableRes
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.key
@@ -21,8 +22,11 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Text
 import com.nuvio.tv.ui.components.marquee.MarqueeTab
+import com.nuvio.tv.ui.screens.settings.trackers.TrackerLogo
+import com.nuvio.tv.ui.screens.settings.trackers.TrackerLogoSize
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 /** Detail sections, in tab order (Marquee spec §Screens "Detail as decided at the U2 slice"). */
@@ -37,7 +41,8 @@ internal data class DetailSectionTab(val section: DetailSection, val label: Stri
  * on focus (views, not destinations) and report [onTabFocused]; entering the strip lands on the
  * selected tab; Up from a tab goes to [upTarget] (resolved when focus moves), Right from the
  * last tab stays put. Content items take Up to their own tab's requester in [tabRequesters]. [trailingLabel] sits right-aligned in the strip (the
- * TMDB attribution while More like this shows).
+ * TMDB attribution while More like this shows); [trailingMark] draws a tracker's mark before it (Spec 166 F7: "Similar on
+ * WeTrakr" with WeTrakr's tile), none by default.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -50,6 +55,7 @@ internal fun DetailSectionsBand(
     onTabFocused: () -> Unit,
     trailingLabel: String?,
     modifier: Modifier = Modifier,
+    @DrawableRes trailingMark: Int? = null,
     content: @Composable (DetailSection) -> Unit
 ) {
     val marquee = NuvioTheme.marquee
@@ -77,7 +83,7 @@ internal fun DetailSectionsBand(
                             .focusRequester(tabRequesters.getValue(tab.section))
                             .focusProperties {
                                 up = upTarget()
-                                if (tab.section == last) right = FocusRequester.Cancel
+                                if (tab.section == last) end = FocusRequester.Cancel
                             }
                             .onFocusChanged {
                                 if (!it.isFocused) return@onFocusChanged
@@ -89,13 +95,19 @@ internal fun DetailSectionsBand(
             }
             if (trailingLabel != null) {
                 Spacer(modifier = Modifier.weight(1f))
-                Text(
-                    text = trailingLabel,
-                    style = NuvioTheme.textStyles.caption,
-                    color = marquee.onImage3,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                // Its own row: the strip's tab gap would otherwise sit between the mark and the words.
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (trailingMark != null) {
+                        TrackerLogo(logoRes = trailingMark, name = trailingLabel, size = TrackerLogoSize.LABEL)
+                    }
+                    Text(
+                        text = trailingLabel,
+                        style = NuvioTheme.textStyles.caption,
+                        color = marquee.onImage3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
         Spacer(modifier = Modifier.height(detail.sectionTabsToContent))

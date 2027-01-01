@@ -9,8 +9,9 @@ import java.util.Locale
 
 /**
  * Spec 102: a title's non-US age ratings (the addon's `app_extras.certifications`, country -> code)
- * read onto the Spec 64 ladder, for a title whose US rating is unknown. Fail closed: anything this
- * cannot place returns null, and a null tier is hidden under every cap (64/D1).
+ * read onto the Spec 64 ladder, for a title whose US rating is unknown, and to cross-check a known one
+ * ([medianTierOf], Spec 167 A). Fail closed: anything this cannot place returns null, and a null tier
+ * is hidden under every cap (64/D1).
  *
  * - R2 [BOARDS]: each country's codes by the board's own minimum or advisory age (0 -> 1, 1-9 -> 2,
  *   10-14 -> 3, 15-17 -> 4, 18+ -> 5; age-less parental guidance -> 2), from TMDB's certification
@@ -20,8 +21,11 @@ import java.util.Locale
  * - R4: an entry no row knows can only raise the tier, never set it or count as a board: the
  *   strictest of a number in its text by the age rule (when that gives 3+), a lettered code from
  *   [RAISE_CODES], and a US-ladder code (PR, VI, a US-style code under any key, an unreadable US).
- *   R1 reads a known US code before this ([ContentRatingCap.effectiveTierOf]).
+ *   R1 reads a known US code before this ([ContentRatingCap.effectiveTierOf]); the boards overrule it
+ *   only by their median (Spec 167 A).
  * - R5: never below [OLDER_KIDS], so Little kids sees no title rated only this way.
+ * - Spec 167 A: a change that can raise [medianTierOf] (rows, [FAMILY], [MIN_FAMILIES]) needs a
+ *   `CatalogRepositoryImpl` disk cache format bump (see `ContentRatingCap.BOARD_OVERRULE_GAP`).
  * - R6: unrated markers (`NR`, `Unrated`, `Exempt`...) are in no row and carry no digits: ignored.
  */
 object NonUsRatingBoards {
@@ -37,6 +41,25 @@ object NonUsRatingBoards {
             if (entry.tier > strictest) strictest = entry.tier
         }
         return strictest.takeIf { families.size >= MIN_FAMILIES }
+    }
+
+    /**
+     * The boards' consensus tier for the R1 cross-check (Spec 167 A), or null when under [MIN_FAMILIES]
+     * families know a code: one vote per family (its strictest known non-US code), then the median vote,
+     * the stricter middle one on an even count. Raise-only and US entries cast no vote (R4, R1).
+     */
+    fun medianTierOf(ratings: Map<String, String>): ContentRatingCap? {
+        val votes = HashMap<String, ContentRatingCap>()
+        for ((rawCountry, code) in ratings) {
+            val country = countryKey(rawCountry)
+            if (country == US) continue
+            // Only a row's code votes; US is skipped above, so this is exactly entryOf's known case.
+            val tier = BOARDS[country]?.get(normalise(code)) ?: continue
+            val family = FAMILY[country] ?: country
+            votes[family] = maxOf(votes[family] ?: tier, tier)
+        }
+        if (votes.size < MIN_FAMILIES) return null
+        return votes.values.sorted()[votes.size / 2]
     }
 
     /** The strictest known US-ladder code among [ratings]' US entries (R1), or null. */

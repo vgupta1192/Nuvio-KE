@@ -38,7 +38,9 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
@@ -65,6 +67,7 @@ import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.ui.util.BlurTransformation
 import com.nuvio.tv.ui.util.localizeEpisodeTitle
+import com.nuvio.tv.ui.util.rememberFocusRestorerTarget
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -74,6 +77,87 @@ private const val EPISODE_SCROLL_REPEAT_THROTTLE_MS = 80L
 private const val EPISODE_RESTORE_FALLBACK_MS = 250L
 private const val SEASON_SELECT_ON_FOCUS_MS = 150L
 private val CARD_BACKING_PAINTER = ColorPainter(NuvioPrimitives.neutral900)
+
+/** Direction of horizontal edge navigation in the episode row (logical, RTL-aware). */
+enum class EpisodeRowEdgeDirection {
+    PREVIOUS,
+    NEXT
+}
+
+/** Which end of the destination season's episode row should receive focus after crossing a boundary. */
+enum class SeasonEdgeEpisodeTarget {
+    FIRST,
+    LAST
+}
+
+internal data class SeasonEdgeNavigationTarget(
+    val season: Int,
+    val episodeTarget: SeasonEdgeEpisodeTarget
+)
+
+/** Numbered seasons ascending, with Specials (season 0) last. */
+internal fun sortSeasonsSpecialsLast(seasons: List<Int>): List<Int> =
+    seasons.filter { it > 0 }.distinct().sorted() + seasons.filter { it == 0 }.distinct()
+
+internal fun SeasonEdgeEpisodeTarget.resolveIndex(episodeCount: Int): Int? {
+    if (episodeCount <= 0) return null
+    return when (this) {
+        SeasonEdgeEpisodeTarget.FIRST -> 0
+        SeasonEdgeEpisodeTarget.LAST -> episodeCount - 1
+    }
+}
+
+internal fun horizontalKeyToEdgeDirection(
+    keyCode: Int,
+    isRtl: Boolean
+): EpisodeRowEdgeDirection? = when (keyCode) {
+    AndroidKeyEvent.KEYCODE_DPAD_RIGHT ->
+        if (isRtl) EpisodeRowEdgeDirection.PREVIOUS else EpisodeRowEdgeDirection.NEXT
+    AndroidKeyEvent.KEYCODE_DPAD_LEFT ->
+        if (isRtl) EpisodeRowEdgeDirection.NEXT else EpisodeRowEdgeDirection.PREVIOUS
+    else -> null
+}
+
+/**
+ * Decides whether a horizontal press at [focusedEpisodeIndex] of [currentSeason] crosses into a
+ * neighbouring season. Numbered seasons run ascending with Specials (season 0) last; no
+ * wrap-around at either end; returns null if the neighbouring season has no episodes yet.
+ */
+internal fun resolveSeasonEdgeNavigation(
+    seasons: List<Int>,
+    currentSeason: Int,
+    focusedEpisodeIndex: Int,
+    episodeCount: Int,
+    direction: EpisodeRowEdgeDirection,
+    hasEpisodesInSeason: (Int) -> Boolean = { true }
+): SeasonEdgeNavigationTarget? {
+    if (episodeCount <= 0 || focusedEpisodeIndex !in 0 until episodeCount) return null
+    val isAtEdge = when (direction) {
+        EpisodeRowEdgeDirection.PREVIOUS -> focusedEpisodeIndex == 0
+        EpisodeRowEdgeDirection.NEXT -> focusedEpisodeIndex == episodeCount - 1
+    }
+    if (!isAtEdge) return null
+
+    val orderedSeasons = sortSeasonsSpecialsLast(seasons)
+    val currentSeasonIndex = orderedSeasons.indexOf(currentSeason)
+    if (currentSeasonIndex < 0) return null
+
+    val targetSeasonIndex = when (direction) {
+        EpisodeRowEdgeDirection.PREVIOUS -> currentSeasonIndex - 1
+        EpisodeRowEdgeDirection.NEXT -> currentSeasonIndex + 1
+    }
+    val targetSeason = orderedSeasons.getOrNull(targetSeasonIndex) ?: return null
+    if (!hasEpisodesInSeason(targetSeason)) return null
+
+    val episodeTarget = when (direction) {
+        EpisodeRowEdgeDirection.PREVIOUS -> SeasonEdgeEpisodeTarget.LAST
+        EpisodeRowEdgeDirection.NEXT -> SeasonEdgeEpisodeTarget.FIRST
+    }
+    return SeasonEdgeNavigationTarget(
+        season = targetSeason,
+        episodeTarget = episodeTarget
+    )
+}
 
 /**
  * First visible card of a (re)built episode row: the restore target, else the scroll target,
@@ -123,7 +207,7 @@ internal fun SeasonChips(
 ) {
     val detail = NuvioTheme.marquee.detail
     val sortedSeasons = remember(seasons) {
-        seasons.filter { it > 0 }.sorted() + seasons.filter { it == 0 }
+        sortSeasonsSpecialsLast(seasons)
     }
     val initialSeasonIndex = remember(sortedSeasons, selectedSeason) {
         sortedSeasons.indexOf(selectedSeason).coerceAtLeast(0)
@@ -148,17 +232,18 @@ internal fun SeasonChips(
         suppressFocusSwitch = false
     }
 
+    // W5.1: the selected chip is a lazy item; only resolve while composed.
+    val restorerTarget = rememberFocusRestorerTarget {
+        if (lazyListState.layoutInfo.visibleItemsInfo.any { it.key == selectedSeason }) {
+            selectedChipFocusRequester
+        } else {
+            FocusRequester.Default
+        }
+    }
     LazyRow(
         modifier = Modifier
             .fillMaxWidth()
-            .focusRestorer(
-                // W5.1: the selected chip is a lazy item; only resolve while composed.
-                if (lazyListState.layoutInfo.visibleItemsInfo.any { it.key == selectedSeason }) {
-                    selectedChipFocusRequester
-                } else {
-                    FocusRequester.Default
-                }
-            )
+            .focusRestorer(restorerTarget)
             .focusGroup(),
         state = lazyListState,
         contentPadding = contentPadding,
@@ -239,6 +324,13 @@ private fun SeasonChip(
  * [anchorEpisodeId] (the season's last focused card, read once when the row is built) is where
  * the row starts otherwise; Up/Down go to [upFocusRequester]/[downFocusRequester] (the latter
  * resolved when focus moves).
+ *
+ * Season edges (A9 N2-5): a fresh Left/Right on the first/last card asks
+ * [onSeasonEdgeNavigation] to cross into the neighbouring season; only a press without repeats
+ * may cross, so a held key never walks through seasons. [seasonEdgeFocusToken] carries a one-shot
+ * request to land on [seasonEdgeFocusTarget]'s card, cleared by that card's focus or by
+ * [onSeasonEdgeFocusHandled] after the fallback, and horizontal keys are swallowed while a switch
+ * or a restore is in flight.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -269,13 +361,24 @@ fun EpisodesRow(
     onEpisodeFocused: (episode: Video) -> Unit = {},
     scrollToEpisodeId: String? = null,
     onScrollToEpisodeHandled: () -> Unit = {},
-    anchorEpisodeId: () -> String? = { null }
+    anchorEpisodeId: () -> String? = { null },
+    seasonEdgeFocusTarget: SeasonEdgeEpisodeTarget? = null,
+    seasonEdgeFocusToken: Int = 0,
+    onSeasonEdgeFocusHandled: () -> Unit = {},
+    onSeasonEdgeNavigation: (focusedIndex: Int, episodeCount: Int, direction: EpisodeRowEdgeDirection) -> Boolean = { _, _, _ -> false }
 ) {
     val detail = NuvioTheme.marquee.detail
     val cardGap = NuvioTheme.marquee.home.cardGap
     val dedupedEpisodes = remember(episodes) { episodes.distinctBy { it.id } }
     val restoreTargetRequester = restoreEpisodeId?.let { episodeFocusRequesters[it] }
+    val edgeTargetIndex = remember(dedupedEpisodes, seasonEdgeFocusTarget, seasonEdgeFocusToken) {
+        if (seasonEdgeFocusToken > 0) seasonEdgeFocusTarget?.resolveIndex(dedupedEpisodes.size) else null
+    }
+    val edgeTargetEpisodeId = edgeTargetIndex?.let { dedupedEpisodes.getOrNull(it)?.id }
+    val edgeTargetRequester = edgeTargetEpisodeId?.let { episodeFocusRequesters[it] }
     var optionsEpisode by remember { mutableStateOf<Video?>(null) }
+    var focusedEpisodeId by remember { mutableStateOf<String?>(null) }
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     // Device-level presentation pref (see EpisodeOptionsStylePreference); RICH is the
     // approved default, CLASSIC is the pre-existing dialog — flip in Appearance to roll back.
     val context = LocalContext.current
@@ -285,10 +388,12 @@ fun EpisodesRow(
     // A restored/scrolled-to card lands about a third of a card in from the row start.
     val targetOffsetPx = with(density) { (detail.cardWidth * 2f / 3f - cardGap).roundToPx() }
     val rowPrefetchStrategy = remember { LazyListPrefetchStrategy(nestedPrefetchItemCount = 2) }
-    val initialEpisodeIndex = remember(dedupedEpisodes, restoreEpisodeId, scrollToEpisodeId) {
-        // Unobserved read: the anchor's source is written on every card move.
-        val anchorId = Snapshot.withoutReadObservation { anchorEpisodeId() }
-        episodeRowInitialIndex(dedupedEpisodes.map { it.id }, restoreEpisodeId, scrollToEpisodeId, anchorId)
+    val initialEpisodeIndex = remember(dedupedEpisodes, restoreEpisodeId, scrollToEpisodeId, edgeTargetIndex) {
+        edgeTargetIndex ?: run {
+            // Unobserved read: the anchor's source is written on every card move.
+            val anchorId = Snapshot.withoutReadObservation { anchorEpisodeId() }
+            episodeRowInitialIndex(dedupedEpisodes.map { it.id }, restoreEpisodeId, scrollToEpisodeId, anchorId)
+        }
     }
     val lazyListState = rememberLazyListState(
         initialFirstVisibleItemIndex = initialEpisodeIndex,
@@ -318,6 +423,24 @@ fun EpisodesRow(
         onRestoreFocusHandled()
     }
 
+    LaunchedEffect(seasonEdgeFocusToken, seasonEdgeFocusTarget, edgeTargetIndex, edgeTargetRequester, dedupedEpisodes) {
+        if (seasonEdgeFocusToken <= 0 || seasonEdgeFocusTarget == null) return@LaunchedEffect
+        val targetIndex = edgeTargetIndex
+        if (targetIndex == null) {
+            delay(EPISODE_RESTORE_FALLBACK_MS)
+            onSeasonEdgeFocusHandled()
+            return@LaunchedEffect
+        }
+        lazyListState.scrollToItem(targetIndex)
+        val focusRequested = edgeTargetRequester?.requestFocusAfterFrames(frames = 1) == true
+        if (!focusRequested) {
+            onSeasonEdgeFocusHandled()
+            return@LaunchedEffect
+        }
+        delay(EPISODE_RESTORE_FALLBACK_MS)
+        onSeasonEdgeFocusHandled()
+    }
+
     LaunchedEffect(scrollToEpisodeId, dedupedEpisodes) {
         if (scrollToEpisodeId.isNullOrBlank()) return@LaunchedEffect
         val index = dedupedEpisodes.indexOfFirst { it.id == scrollToEpisodeId }
@@ -329,20 +452,30 @@ fun EpisodesRow(
     LazyRow(
         modifier = Modifier
             .fillMaxWidth()
+            .onFocusChanged {
+                if (!it.hasFocus) focusedEpisodeId = null
+            }
             .onPreviewKeyEvent { event ->
                 val native = event.nativeKeyEvent
-                val isHorizontalKey = native.keyCode == AndroidKeyEvent.KEYCODE_DPAD_LEFT ||
-                    native.keyCode == AndroidKeyEvent.KEYCODE_DPAD_RIGHT
-                if (
-                    isHorizontalKey &&
-                    native.action == AndroidKeyEvent.ACTION_DOWN &&
-                    native.repeatCount > 0
-                ) {
-                    val now = System.currentTimeMillis()
-                    if (now - lastHorizontalKeyRepeatTime < EPISODE_SCROLL_REPEAT_THROTTLE_MS) {
+                val direction = horizontalKeyToEdgeDirection(native.keyCode, isRtl)
+                if (direction != null && native.action == AndroidKeyEvent.ACTION_DOWN) {
+                    if (seasonEdgeFocusToken > 0 || !restoreEpisodeId.isNullOrBlank()) {
                         return@onPreviewKeyEvent true
                     }
-                    lastHorizontalKeyRepeatTime = now
+                    if (native.repeatCount == 0) {
+                        val focusedIndex = focusedEpisodeId?.let { id ->
+                            dedupedEpisodes.indexOfFirst { it.id == id }
+                        } ?: -1
+                        if (focusedIndex >= 0 && onSeasonEdgeNavigation(focusedIndex, dedupedEpisodes.size, direction)) {
+                            return@onPreviewKeyEvent true
+                        }
+                    } else {
+                        val now = System.currentTimeMillis()
+                        if (now - lastHorizontalKeyRepeatTime < EPISODE_SCROLL_REPEAT_THROTTLE_MS) {
+                            return@onPreviewKeyEvent true
+                        }
+                        lastHorizontalKeyRepeatTime = now
+                    }
                 }
                 false
             },
@@ -363,10 +496,26 @@ fun EpisodesRow(
             // the focused one feeds the scrolled-state block.
             val episodeOnClick = remember(episode) { { onEpisodeClick(episode) } }
             val episodeOnLongPress = remember(episode) { { optionsEpisode = episode } }
-            val episodeOnFocused = remember(episode) { { onEpisodeFocused(episode) } }
+            val episodeOnFocused = remember(episode) {
+                {
+                    focusedEpisodeId = episode.id
+                    onEpisodeFocused(episode)
+                }
+            }
             val isRestoreTarget = episode.id == restoreEpisodeId
-            val episodeOnFocusRestored = remember(isRestoreTarget, onRestoreFocusHandled) {
-                if (isRestoreTarget) onRestoreFocusHandled else null
+            val isEdgeFocusTarget = edgeTargetEpisodeId != null && episode.id == edgeTargetEpisodeId
+            val episodeOnFocusRestored = remember(isRestoreTarget, isEdgeFocusTarget, onRestoreFocusHandled, onSeasonEdgeFocusHandled) {
+                when {
+                    isRestoreTarget && isEdgeFocusTarget -> {
+                        {
+                            onRestoreFocusHandled()
+                            onSeasonEdgeFocusHandled()
+                        }
+                    }
+                    isRestoreTarget -> onRestoreFocusHandled
+                    isEdgeFocusTarget -> onSeasonEdgeFocusHandled
+                    else -> null
+                }
             }
             DetailEpisodeCard(
                 episode = episode,
@@ -379,7 +528,8 @@ fun EpisodesRow(
                 upFocusRequester = upFocusRequester,
                 downFocusRequester = downFocusRequester,
                 focusRequester = episodeFocusRequester,
-                isFocusEnabled = restoreEpisodeId.isNullOrBlank() || isRestoreTarget,
+                isFocusEnabled = (restoreEpisodeId.isNullOrBlank() || isRestoreTarget) &&
+                    (edgeTargetEpisodeId == null || isEdgeFocusTarget),
                 onFocused = episodeOnFocused,
                 onFocusRestored = episodeOnFocusRestored
             )

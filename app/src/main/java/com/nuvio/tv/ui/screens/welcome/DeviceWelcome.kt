@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import androidx.annotation.OptIn
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -30,6 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,6 +40,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -241,8 +249,9 @@ private fun DeviceWelcomeCard(
  * The Welcome card's frame (Spec 33 D8), shared with Spec 80's What's new card (D8): the opaque
  * card over the veil, the wordmark top-left; eyebrow, [title] and [subtitle] (none when empty) on
  * top, [body] scrolling inside the card if a large UI scale overflows it, [actions] in a row that
- * stays put. [initialFocus] goes on the button the card opens with. [styledEyebrow], when set,
- * is drawn instead of [eyebrow] as given (the caller uppercases it; Spec 89's amber TEST RELEASE).
+ * stays put; Up and Down scroll the body from the buttons (it holds nothing to focus). [initialFocus] goes on the
+ * button the card opens with. [styledEyebrow], when set, is drawn instead of [eyebrow] as given (the caller uppercases
+ * it; Spec 89's amber TEST RELEASE).
  */
 @Composable
 internal fun WelcomeCardFrame(
@@ -261,8 +270,16 @@ internal fun WelcomeCardFrame(
     MarqueeVeilDialog(onDismissRequest = onDismissRequest, veil = tokens.veil, initialFocus = initialFocus) {
         ProfileWordmark()
         val shape = RoundedCornerShape(card.signInCardRadius)
+        val bodyScroll = rememberScrollState()
+        val scope = rememberCoroutineScope()
         Column(
             modifier = Modifier
+                .onPreviewKeyEvent { event ->
+                    val delta = bodyScrollDelta(event.key, bodyScroll)
+                    if (event.type != KeyEventType.KeyDown || delta == 0) return@onPreviewKeyEvent false
+                    scope.launch { bodyScroll.animateScrollBy(delta.toFloat()) }
+                    true
+                }
                 .align(Alignment.TopCenter)
                 .padding(top = tokens.cardTop, bottom = tokens.cardBottom)
                 .width(tokens.cardWidth)
@@ -296,7 +313,7 @@ internal fun WelcomeCardFrame(
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(bodyScroll),
                 verticalArrangement = Arrangement.spacedBy(tokens.cardGap),
                 content = body
             )
@@ -307,6 +324,13 @@ internal fun WelcomeCardFrame(
             )
         }
     }
+}
+
+/** How far Up or Down moves the card's body: half its height, 0 at that end or for any other key. */
+private fun bodyScrollDelta(key: Key, scroll: ScrollState): Int = when (key) {
+    Key.DirectionDown -> if (scroll.canScrollForward) scroll.viewportSize / 2 else 0
+    Key.DirectionUp -> if (scroll.canScrollBackward) -scroll.viewportSize / 2 else 0
+    else -> 0
 }
 
 /** `.l33r`: an icon, the label, the value at the end. */

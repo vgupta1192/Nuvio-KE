@@ -1,8 +1,6 @@
 package com.nuvio.tv.ui.screens.stream
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -40,22 +38,32 @@ class StreamRequestIdTest {
     }
 
     @Test
-    fun `embedded lookup runs for a movie whose request id is not the meta id`() {
-        // Regression (L5-25): gated on videoId (= meta id) this was false, so the
+    fun `embedded lookup runs first for a movie whose request id is not the meta id`() {
+        // Regression (L5-25): gated on videoId (= meta id) this was skipped, so the
         // request-id match in the embedded lookup was unreachable.
-        assertTrue(shouldAttemptEmbeddedMetaStreamLookup("mymeta", "movie", "mymeta-video1"))
+        assertEquals(EmbeddedLookup.BEFORE_SEARCH, embeddedMetaStreamLookup("mymeta", "movie", "mymeta-video1"))
+        assertEquals(EmbeddedLookup.BEFORE_SEARCH, embeddedMetaStreamLookup("yt_channel:abc", "movie", "yt_id:v1"))
+        // Not an episode id of kitsu:12, though it starts with it.
+        assertEquals(EmbeddedLookup.BEFORE_SEARCH, embeddedMetaStreamLookup("kitsu:12", "series", "kitsu:123:4"))
     }
 
     @Test
-    fun `embedded lookup is skipped when the request id belongs to the meta`() {
-        assertFalse(shouldAttemptEmbeddedMetaStreamLookup("tt1", "series", "tt1:1:2"))
-        assertFalse(shouldAttemptEmbeddedMetaStreamLookup("tt1", "movie", "tt1"))
+    fun `embedded lookup is skipped when the request id belongs to an unprefixed meta`() {
+        assertEquals(EmbeddedLookup.NEVER, embeddedMetaStreamLookup("tt1", "series", "tt1:1:2"))
+        assertEquals(EmbeddedLookup.NEVER, embeddedMetaStreamLookup("tt1", "movie", "tt1"))
     }
 
     @Test
-    fun `embedded lookup always runs for type other and never without a meta id`() {
-        assertTrue(shouldAttemptEmbeddedMetaStreamLookup("tt1", "other", "tt1"))
-        assertFalse(shouldAttemptEmbeddedMetaStreamLookup(null, "movie", "x:1"))
-        assertFalse(shouldAttemptEmbeddedMetaStreamLookup("meta", "", "x:1"))
+    fun `a prefixed title's own id searches first and looks only when nothing was found`() {
+        // Spec 204 L8-04: only the prefix was compared, so these waited for the meta.
+        assertEquals(EmbeddedLookup.IF_SEARCH_EMPTY, embeddedMetaStreamLookup("kitsu:123", "series", "kitsu:123:4"))
+        assertEquals(EmbeddedLookup.IF_SEARCH_EMPTY, embeddedMetaStreamLookup("tmdb:603", "movie", "TMDB:603"))
+    }
+
+    @Test
+    fun `embedded lookup always runs first for type other and never without a meta id`() {
+        assertEquals(EmbeddedLookup.BEFORE_SEARCH, embeddedMetaStreamLookup("tt1", "other", "tt1"))
+        assertEquals(EmbeddedLookup.NEVER, embeddedMetaStreamLookup(null, "movie", "x:1"))
+        assertEquals(EmbeddedLookup.NEVER, embeddedMetaStreamLookup("meta", "", "x:1"))
     }
 }

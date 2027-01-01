@@ -12,7 +12,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 enum class TrackingSource(val storageId: String, val providerId: TrackingProviderId?) {
     NUVIO("nuvio", null),
     MDBLIST("mdblist", TrackingProviderId.MDBLIST),
-    SIMKL("simkl", TrackingProviderId.SIMKL);
+    SIMKL("simkl", TrackingProviderId.SIMKL),
+    WETRAKR("wetrakr", TrackingProviderId.WETRAKR);
 
     companion object {
         val DEFAULT: TrackingSource = NUVIO

@@ -41,16 +41,20 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
+import com.nuvio.tv.livetv.data.LiveReminderId
+import com.nuvio.tv.livetv.parse.EpgProgramme
 import com.nuvio.tv.livetv.player.LiveTuneState
 import com.nuvio.tv.ui.components.marquee.FACT_SEPARATOR
 import com.nuvio.tv.ui.components.marquee.MarqueeEyebrow
@@ -59,6 +63,9 @@ import com.nuvio.tv.ui.components.marquee.SUFFIX_ALPHA
 import com.nuvio.tv.ui.screens.detail.formatWeekdayDayMonth
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
+import com.nuvio.tv.ui.util.bidiIsolate
+import com.nuvio.tv.ui.util.dpadStartKey
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
 import kotlinx.coroutines.launch
 import java.text.DateFormat
@@ -68,17 +75,18 @@ import java.util.Date
 import kotlin.math.ceil
 
 /**
- * The day schedule column (Spec 67 G2, sandbox `spec-67-day-schedule` v2, D3), in place of the
- * preview chrome and info block: the picture's head ([LiveTvScheduleHead]; the screen draws the
- * picture at the head's size), the channel, the Today / tomorrow chips (select on focus; an empty
- * day dims and takes no focus, Q4) and that day's programmes. It opens focused on the airing
- * programme with two earlier rows above (Q5); Up from the first row reaches the shown day's chip.
- * The column is one focus group no D-pad move can leave (Arshad 2026-11-09, after red-team rounds
- * found Up and then Down escapes): Left (but from the tomorrow chip, which moves to Today) or Back
+ * The day schedule column (Spec 67 G2, sandbox `spec-67-day-schedule` v2, D3), in place of the preview
+ * chrome and info block: the picture's head ([LiveTvScheduleHead]; the screen draws the picture at the
+ * head's size), the channel, the Today / tomorrow chips (select on focus; an empty day dims and takes no
+ * focus, Q4) and that day's programmes. It opens focused on the airing programme with two earlier rows
+ * above (Q5); Up from the first row reaches the shown day's chip. The column is one focus group no D-pad
+ * move can leave (Arshad 2026-11-09, after red-team rounds found Up and then Down escapes): Left, toward
+ * the list (Right in RTL, Spec 192 D13; but from the tomorrow chip, which moves to Today) or Back
  * ([onClose], the screen's BackHandler) closes it back to the channel row (Q2); OK on the airing
- * programme goes full screen ([onFullScreen], Q3). If the focused programme row goes (it ended
- * after midnight, the day rolled over, a guide refresh changed the list), focus moves to the nearest
- * remaining row, else the Today chip (D6); the column leaving composition cancels that request.
+ * programme goes full screen ([onFullScreen], Q3), on a later one it sets or removes its reminder ([onRemind],
+ * Spec 225 D4; those in [reminders] wear a bell). If the focused programme row goes (it ended after
+ * midnight, the day rolled over, a guide refresh changed the list), focus moves to the nearest remaining
+ * row, else the Today chip (D6); the column leaving composition cancels that request.
  */
 @Composable
 internal fun LiveTvScheduleColumn(
@@ -86,8 +94,10 @@ internal fun LiveTvScheduleColumn(
     tune: LiveTuneState,
     number: String?,
     timeFormat: DateFormat,
+    reminders: Set<LiveReminderId>,
     onClose: () -> Unit,
     onFullScreen: () -> Unit,
+    onRemind: (EpgProgramme) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val marquee = NuvioTheme.marquee
@@ -101,6 +111,7 @@ internal fun LiveTvScheduleColumn(
     val todayChip = remember { FocusRequester() }
     val tomorrowChip = remember { FocusRequester() }
     var tomorrowFocused by remember { mutableStateOf(false) }
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     var hadFocus by remember(key) { mutableStateOf(false) }
     var lastFocusedStart by remember(key, dayIndex) { mutableStateOf<Long?>(null) }
     val scope = rememberCoroutineScope()
@@ -138,11 +149,11 @@ internal fun LiveTvScheduleColumn(
             }
             .onPreviewKeyEvent { event ->
                 val k = event.nativeKeyEvent
-                if (k.keyCode != KeyEvent.KEYCODE_DPAD_LEFT || tomorrowFocused) return@onPreviewKeyEvent false
+                if (k.keyCode != dpadStartKey(rtl) || tomorrowFocused) return@onPreviewKeyEvent false
                 if (k.action == KeyEvent.ACTION_DOWN && k.repeatCount == 0) onClose()
                 true
             }
-            // Containment: every move out of the column is cancelled; Left closes it above instead.
+            // Containment: every move out of the column is cancelled; the key toward the list closes it above instead.
             .focusProperties { onExit = { cancelFocusChange() } }
             .focusGroup(),
         verticalArrangement = Arrangement.spacedBy(live.scheduleGap)
@@ -166,8 +177,8 @@ internal fun LiveTvScheduleColumn(
                     accent = { live.accent }
                 )
                 Text(
-                    text = schedule.row.channel.shownName,
-                    style = NuvioTheme.textStyles.osdTitle,
+                    text = schedule.row.shownName,
+                    style = NuvioTheme.textStyles.osdTitle.forContent(),
                     color = NuvioPrimitives.white,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -216,7 +227,15 @@ internal fun LiveTvScheduleColumn(
                     item = item,
                     nowMs = schedule.nowMs,
                     timeFormat = timeFormat,
-                    onClick = { if (item.time == ScheduleTime.NOW) onFullScreen() },
+                    reminded = item.time == ScheduleTime.LATER &&
+                        LiveReminderId(schedule.row.channel.key, item.programme.startMs) in reminders,
+                    onClick = {
+                        when (item.time) {
+                            ScheduleTime.NOW -> onFullScreen()
+                            ScheduleTime.LATER -> onRemind(item.programme)
+                            ScheduleTime.PAST -> Unit
+                        }
+                    },
                     modifier = Modifier
                         .focusRequester(requesterFor(i))
                         .onFocusChanged { if (it.isFocused) lastFocusedStart = item.programme.startMs }
@@ -229,7 +248,7 @@ internal fun LiveTvScheduleColumn(
                     Text(
                         text = stringResource(
                             R.string.live_tv_schedule_guide_ends,
-                            schedule.guideName.orEmpty(),
+                            schedule.guideName?.let { name -> schedule.guideId?.let { sourceNameText(it, name) } ?: name }.orEmpty(),
                             timeFormat.format(Date(ends))
                         ),
                         style = NuvioTheme.textStyles.caption,
@@ -283,13 +302,14 @@ internal fun LiveTvPictureHead(tune: LiveTuneState, channelKey: String?, radius:
 /**
  * One programme (`.s67r`): start time, title, then "n min · category"; the airing one reads
  * "Now · n min left · category" over its progress bar on [scheduleNowFill]; past ones dim.
- * Focus = white row, black text.
+ * Focus = white row, black text. [reminded]: a bell before the title.
  */
 @Composable
 private fun LiveTvScheduleRow(
     item: ScheduleItem,
     nowMs: Long,
     timeFormat: DateFormat,
+    reminded: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -336,12 +356,15 @@ private fun LiveTvScheduleRow(
                 modifier = Modifier.widthIn(min = live.scheduleTimeWidth)
             )
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = p.title,
-                    style = NuvioTheme.textStyles.button,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (reminded) LiveTvReminderBell(focused = focused)
+                    Text(
+                        text = p.title,
+                        style = NuvioTheme.textStyles.button.forContent(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 val minutes = ((p.stopMs - p.startMs) / 60_000L).toInt()
                 val left = ceil((p.stopMs - nowMs).coerceAtLeast(0L) / 60_000.0).toInt()
                 Text(
@@ -350,7 +373,7 @@ private fun LiveTvScheduleRow(
                         if (airing) pluralStringResource(R.plurals.live_tv_min_left, left, left)
                         else pluralStringResource(R.plurals.live_tv_schedule_minutes, minutes, minutes),
                         p.category
-                    ).joinToString(FACT_SEPARATOR),
+                    ).joinToString(FACT_SEPARATOR, transform = ::bidiIsolate),
                     style = NuvioTheme.textStyles.caption,
                     color = secondary,
                     maxLines = 1,

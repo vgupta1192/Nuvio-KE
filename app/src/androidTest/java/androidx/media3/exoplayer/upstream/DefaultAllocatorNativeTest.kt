@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -67,10 +68,8 @@ class DefaultAllocatorNativeTest {
         val arenaBaseAddress = fieldBase.get(null) as Long
         val arenaEndAddress = fieldEnd.get(null) as Long
 
-        // If JNI is not available (e.g. running on JVM / non-Android environment), skip test
-        if (arenaBaseAddress == 0L) {
-            return
-        }
+        // No arena (its native reservation failed): report a skip, not a pass.
+        assumeTrue("Native arena is not available", arenaBaseAddress != 0L)
 
         // Exhaust the Arena pool (capacity is 512 chunks)
         val arenaAllocations = (1..512).map {

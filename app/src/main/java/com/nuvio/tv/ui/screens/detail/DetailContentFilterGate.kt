@@ -39,6 +39,9 @@ internal class DetailFilterGate private constructor(
     private val broken: Boolean,
     private val profileName: String?
 ) {
+    /** Whether [judge] can block a title for what it is. Previewing, a hit opens. */
+    val mayHide: Boolean get() = broken || (active?.filter != null && !active.preview)
+
     /**
      * The block for [meta], or null when Detail may open it. Tags not cached are fetched first in
      * line (NOW), forgetting a failed fetch's backoff (every open is a person asking, Retry included),
@@ -77,7 +80,7 @@ internal class DetailFilterGate private constructor(
     }
 }
 
-/** What the content filter judges of a Detail title: as a catalog card would carry it (id, type, name, description, genres). */
+/** What the content filter judges of a Detail title: as a catalog card would carry it (id, type, name, description, genres, IMDb id). */
 private fun Meta.filterSubject() = MetaPreview(
     id = id,
     type = type,
@@ -90,5 +93,6 @@ private fun Meta.filterSubject() = MetaPreview(
     description = description,
     releaseInfo = null,
     imdbRating = null,
-    genres = genres
+    genres = genres,
+    imdbId = imdbId
 )

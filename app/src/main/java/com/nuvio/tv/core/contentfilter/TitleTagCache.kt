@@ -1,6 +1,8 @@
 package com.nuvio.tv.core.contentfilter
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.util.Log
 import com.nuvio.tv.data.local.localStoreJson
 import com.nuvio.tv.domain.contentfilter.TitleTags
@@ -35,6 +37,10 @@ internal sealed interface CachedTags {
  * profiles (tags describe a title, not a profile). Entries live 30 days (words-only verdicts 7), at most
  * [maxEntries] each (oldest dropped); writes are debounced snapshots (temp file + rename); a corrupt
  * or oversized file reads as empty. Reads before [ensureLoaded] see nothing.
+ *
+ * Spec 180 S3: the snapshot (up to ~2-3 MB) is written [writeDelayMs] after the first unwritten put,
+ * so browsing rewrites it a few times a minute rather than every 2 s; leaving the app (UI hidden,
+ * [onAppHidden]) writes a pending snapshot at once, before the process becomes killable in the background.
  */
 @Singleton
 class TitleTagCache internal constructor(
@@ -52,7 +58,18 @@ class TitleTagCache internal constructor(
         System::currentTimeMillis,
         CoroutineScope(SupervisorJob() + Dispatchers.IO),
         Dispatchers.IO
-    )
+    ) {
+        context.applicationContext.registerComponentCallbacks(object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) onAppHidden()
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+            @Deprecated("Deprecated in Java")
+            override fun onLowMemory() = Unit
+        })
+    }
 
     private class Stored(val tags: TitleTags, val at: Long)
     private class Alias(val tmdbId: Int, val at: Long)
@@ -69,6 +86,23 @@ class TitleTagCache internal constructor(
     private var loaded = false
 
     val isLoaded: Boolean get() = loaded
+
+    /**
+     * Spec 168 H3: starts [ensureLoaded] on this cache's IO scope and returns at once, so the file is read
+     * at app start rather than when Home first asks (until then every read is Missing: every title held).
+     */
+    fun preload() {
+        scope.launch {
+            try {
+                ensureLoaded()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // readFile already turns a bad file into an empty cache; this is a last guard for app start.
+                Log.w(TAG, "tag cache preload failed: ${e.javaClass.simpleName}")
+            }
+        }
+    }
 
     suspend fun ensureLoaded() {
         if (loaded) return
@@ -140,17 +174,28 @@ class TitleTagCache internal constructor(
         }
     }
 
+    /** The app left the screen: a pending snapshot is written now, not after the rest of its delay. */
+    internal fun onAppHidden() {
+        if (writePending.get()) scope.launch { flushIfPending() }
+    }
+
     private fun scheduleWrite() {
         if (!writePending.compareAndSet(false, true)) return
         scope.launch {
             delay(writeDelayMs)
-            try {
-                flush()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "tag cache write failed: ${e.javaClass.simpleName}")
-            }
+            flushIfPending()
+        }
+    }
+
+    // Skips when an earlier write (onAppHidden's, or a test's flush) already took this pending snapshot.
+    private suspend fun flushIfPending() {
+        if (!writePending.get()) return
+        try {
+            flush()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "tag cache write failed: ${e.javaClass.simpleName}")
         }
     }
 
@@ -240,7 +285,7 @@ class TitleTagCache internal constructor(
         const val TAGS_TTL_MS = 30L * 24 * 60 * 60 * 1000
         const val WORDS_ONLY_TTL_MS = 7L * 24 * 60 * 60 * 1000
         const val MAX_ENTRIES = 20_000
-        const val WRITE_DELAY_MS = 2_000L
+        const val WRITE_DELAY_MS = 15_000L
 
         // ~2-3 MB at the cap; anything far larger was not written by this code.
         const val MAX_FILE_BYTES = 16L * 1024 * 1024

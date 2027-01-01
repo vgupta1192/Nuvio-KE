@@ -98,9 +98,12 @@ internal const val ABOUT_UPDATE_ROW_KEY = "about_update"
  * Spec 81 T3 (sandbox spec-81-donate v3, stage a-about): a Support section ends the pane, one Tip
  * the developer row that opens the tip card, while a tip link is set (D4; a locked profile never
  * reaches Settings). Spec 124 (sandbox spec-124-community-row v1): a Community section ends it in
- * every build, one r/nuvioke row whose QR dialog ([CommunityDialog]) opens the subreddit on a phone.
+ * every build, one row whose QR dialog ([CommunityDialog]) opens Nuvio KE's GitHub Discussions on a
+ * phone (Spec 157; r/nuvioke before).
  * Spec 116 A1: a Help section with Send a report sits just above Support in a build with a report
  * address; its panel ([ReportPanelHost]) closes, stopping a send, on Home or when the pane leaves.
+ * Spec 163 U1b (sandbox spec-163-licences): a Licences section ends the pane in every build, one Open-source licences
+ * row; OK swaps the pane to the licences list ([LicencesList]), as Changelog does, and Back returns to the row.
  */
 @Composable
 fun AboutSettingsContent(
@@ -109,7 +112,8 @@ fun AboutSettingsContent(
     onUpdatePanelOpened: () -> Unit = {},
     viewModel: UpdateViewModel = hiltViewModel(),
     changelog: ChangelogViewModel = hiltViewModel(),
-    tipViewModel: TipViewModel = hiltViewModel()
+    tipViewModel: TipViewModel = hiltViewModel(),
+    licences: LicencesViewModel = hiltViewModel()
 ) {
     val tipLink = tipViewModel.link.collectAsStateWithLifecycle().value
     val tip = remember { TipEntryState() }
@@ -128,6 +132,17 @@ fun AboutSettingsContent(
             changelogRow.requester.requestFocusAfterFrames()
         }
     }
+    val licencesOpen = licences.listOpen.collectAsStateWithLifecycle().value
+    val licencesList = licences.list.collectAsStateWithLifecycle().value
+    // Only Back from the list returns here (no sub-route or deep entry), so a plain requester.
+    val licencesRow = remember { FocusRequester() }
+    var backToLicencesRow by remember { mutableStateOf(false) }
+    LaunchedEffect(licencesOpen) {
+        if (!licencesOpen && backToLicencesRow) {
+            backToLicencesRow = false
+            licencesRow.requestFocusAfterFrames()
+        }
+    }
 
     LaunchedEffect(openUpdatePanel) {
         if (openUpdatePanel) {
@@ -136,7 +151,19 @@ fun AboutSettingsContent(
         }
     }
 
-    if (changelogOpen) {
+    if (licencesOpen) {
+        LicencesList(
+            state = licencesList,
+            focusOn = licences.lastOpened,
+            initialFocusRequester = initialFocusRequester,
+            onRetry = licences::retry,
+            onOpen = licences::openPage,
+            onBack = {
+                backToLicencesRow = true
+                licences.closeList()
+            }
+        )
+    } else if (changelogOpen) {
         ChangelogList(
             state = changelogList,
             focusOn = changelog.lastOpened,
@@ -205,6 +232,11 @@ fun AboutSettingsContent(
                 onOpen = { community.open(COMMUNITY_URL) },
                 modifier = Modifier.focusRequester(community.focus)
             )
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(NuvioTheme.marquee.settings.rowGap)) {
+            SettingsSectionLabel(text = stringResource(R.string.licences_section))
+            AboutLicencesRow(onOpen = licences::openList, modifier = Modifier.focusRequester(licencesRow))
         }
     }
     // The Community row, just below Support, is in every build's pane.

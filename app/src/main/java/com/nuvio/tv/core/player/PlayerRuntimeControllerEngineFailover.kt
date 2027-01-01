@@ -37,7 +37,7 @@ internal fun PlayerRuntimeController.maybeAutoSwitchInternalPlayerOnStartupError
     startupEngineFailoverTriggered = true
 
     val targetEngineLabel = targetEngineLabel(targetEngine)
-    val switchMessage = context.getString(R.string.player_engine_switching_message, targetEngineLabel)
+    val switchMessage = textContext.getString(R.string.player_engine_switching_message, targetEngineLabel)
 
     hidePlayerEngineSwitchInfoJob?.cancel()
     showRecoveryOverlay()
@@ -205,7 +205,7 @@ internal fun PlayerRuntimeController.switchInternalPlayerEngineManually() {
             return
         }
     val targetEngineLabel = targetEngineLabel(targetEngine)
-    val switchMessage = context.getString(R.string.player_engine_switching_manual_message, targetEngineLabel)
+    val switchMessage = textContext.getString(R.string.player_engine_switching_manual_message, targetEngineLabel)
 
     rememberCurrentTrackPreferenceForEngineSwitch()
 
@@ -237,6 +237,7 @@ internal fun PlayerRuntimeController.switchInternalPlayerEngineManually() {
             showSubtitleOverlay = false,
             showSubtitleDelayOverlay = false,
             showSpeedPanel = false,
+            showSleepPanel = false,
             showChaptersPanel = false,
             showMoreDialog = false,
             internalPlayerEngine = targetEngine,
@@ -270,9 +271,9 @@ private fun PlayerRuntimeController.isStartupPhaseForEngineFailover(): Boolean {
 
 private fun PlayerRuntimeController.targetEngineLabel(targetEngine: InternalPlayerEngine): String {
     return when (targetEngine) {
-        InternalPlayerEngine.EXOPLAYER -> context.getString(R.string.playback_engine_exoplayer)
-        InternalPlayerEngine.MVP_PLAYER -> context.getString(R.string.playback_engine_mvplayer)
-        InternalPlayerEngine.AUTO -> context.getString(R.string.playback_player_auto)
+        InternalPlayerEngine.EXOPLAYER -> textContext.getString(R.string.playback_engine_exoplayer)
+        InternalPlayerEngine.MVP_PLAYER -> textContext.getString(R.string.playback_engine_mvplayer)
+        InternalPlayerEngine.AUTO -> textContext.getString(R.string.playback_player_auto)
     }
 }
 
@@ -280,7 +281,10 @@ internal fun PlayerRuntimeController.clearPendingEngineSwitchTrackPreference() {
     trackSelection.pendingEngineSwitchTrackPreference = null
 }
 
-private fun PlayerRuntimeController.rememberCurrentTrackPreferenceForEngineSwitch() {
+internal fun PlayerRuntimeController.rememberCurrentTrackPreferenceForEngineSwitch() {
+    // Asked first: the engine and the track list still name the rewind's subtitle as selected right after it ends.
+    val offButForRewind = rewindSubtitleSelected()
+    endRewindSubtitles()
     val state = _uiState.value
     val sourceEngine = currentInternalPlayerEngine
 
@@ -288,10 +292,14 @@ private fun PlayerRuntimeController.rememberCurrentTrackPreferenceForEngineSwitc
         state = state,
         sourceEngine = sourceEngine
     )
-    val rememberedSubtitle = resolveCurrentSubtitleSelectionForEngineSwitch(
-        state = state,
-        sourceEngine = sourceEngine
-    )
+    val rememberedSubtitle = if (offButForRewind) {
+        PlayerRuntimeController.RememberedSubtitleSelection.Disabled
+    } else {
+        resolveCurrentSubtitleSelectionForEngineSwitch(
+            state = state,
+            sourceEngine = sourceEngine
+        )
+    }
 
     val mergedPreference = PlayerRuntimeController.TrackPreference(
         audio = rememberedAudio,
@@ -386,7 +394,8 @@ private fun PlayerRuntimeController.captureCurrentSubtitleSelectionForEngineSwit
                         id = addon.id,
                         url = addon.url,
                         language = addon.lang,
-                        addonName = addon.addonName
+                        addonName = addon.addonName,
+                        label = addon.label
                     )
                 }
                 state.selectedAddonSubtitle?.let { selectedAddonFromUi ->
@@ -394,7 +403,8 @@ private fun PlayerRuntimeController.captureCurrentSubtitleSelectionForEngineSwit
                         id = selectedAddonFromUi.id,
                         url = selectedAddonFromUi.url,
                         language = selectedAddonFromUi.lang,
-                        addonName = selectedAddonFromUi.addonName
+                        addonName = selectedAddonFromUi.addonName,
+                        label = selectedAddonFromUi.label
                     )
                 }
             }
@@ -449,20 +459,8 @@ private fun PlayerRuntimeController.captureCurrentSubtitleSelectionForEngineSwit
                     }
                 }
             }
-            val selected = selectedTrack ?: run {
-                val preferredTargets = subtitleLanguageTargets()
-                internalTracks.firstOrNull { track ->
-                    preferredTargets.any { target ->
-                        val normalizedTarget = target.trim().lowercase()
-                        if (normalizedTarget == "forced") {
-                            track.isForced
-                        } else {
-                            PlayerSubtitleUtils.matchesLanguageCode(track.language, target)
-                        }
-                    }
-                } ?: internalTracks.firstOrNull { !it.isForced }
-                    ?: internalTracks.firstOrNull()
-            } ?: return@run null
+            // Never a guess: the panel lists what the player does not play.
+            val selected = selectedTrack ?: return@run null
             val selectedIndex = selected.indexHint ?: return@run selected
             val selectedInternalTrack = internalTracks.getOrNull(selectedIndex) ?: return@run selected
             val selectedVariant = PlayerSubtitleUtils.detectTrackLanguageVariant(
@@ -488,8 +486,10 @@ private fun PlayerRuntimeController.captureCurrentSubtitleSelectionForEngineSwit
                 languageIndexHint = languageCandidates.indexOf(selectedIndex).takeIf { it >= 0 }
             )
         }
-        if (exoSelectedText == null && exoTextTrackDisabled) {
-            return PlayerRuntimeController.RememberedSubtitleSelection.Disabled
+        if (exoSelectedText == null) {
+            // Drawn by the app, beside a player with its own text off.
+            state.selectedAddonSubtitle?.let { return it.toRememberedSelection() }
+            if (exoTextTrackDisabled && !automaticSubtitlePickWaits(state)) return PlayerRuntimeController.RememberedSubtitleSelection.Disabled
         }
         if (exoSelectedText != null) {
             val formatId = exoSelectedText.id
@@ -506,7 +506,8 @@ private fun PlayerRuntimeController.captureCurrentSubtitleSelectionForEngineSwit
                         id = addon.id,
                         url = addon.url,
                         language = addon.lang,
-                        addonName = addon.addonName
+                        addonName = addon.addonName,
+                        label = addon.label
                     )
                 }
                 state.selectedAddonSubtitle?.let { selectedAddonFromUi ->
@@ -514,7 +515,8 @@ private fun PlayerRuntimeController.captureCurrentSubtitleSelectionForEngineSwit
                         id = selectedAddonFromUi.id,
                         url = selectedAddonFromUi.url,
                         language = selectedAddonFromUi.lang,
-                        addonName = selectedAddonFromUi.addonName
+                        addonName = selectedAddonFromUi.addonName,
+                        label = selectedAddonFromUi.label
                     )
                 }
             }
@@ -545,28 +547,14 @@ private fun PlayerRuntimeController.captureCurrentSubtitleSelectionForEngineSwit
             )
         )
     }
-    if (sourceEngine == InternalPlayerEngine.EXOPLAYER) {
-        val uiFallbackTrack = pickUiInternalSubtitleTrackForEngineSwitchFallback(state)
-        if (uiFallbackTrack != null) {
-            return PlayerRuntimeController.RememberedSubtitleSelection.Internal(
-                track = buildRememberedInternalSubtitleSelectionForEngineSwitch(
-                    state = state,
-                    language = uiFallbackTrack.language,
-                    name = uiFallbackTrack.name,
-                    trackId = uiFallbackTrack.trackId,
-                    isForced = uiFallbackTrack.isForced,
-                    selectedUiTrackOverride = uiFallbackTrack
-                )
-            )
-        }
-    }
 
     state.selectedAddonSubtitle?.let { selectedAddonFromUi ->
         return PlayerRuntimeController.RememberedSubtitleSelection.Addon(
             id = selectedAddonFromUi.id,
             url = selectedAddonFromUi.url,
             language = selectedAddonFromUi.lang,
-            addonName = selectedAddonFromUi.addonName
+            addonName = selectedAddonFromUi.addonName,
+            label = selectedAddonFromUi.label
         )
     }
 
@@ -581,17 +569,23 @@ private fun PlayerRuntimeController.captureCurrentSubtitleSelectionForEngineSwit
     } else {
         false
     }
-    if (mpvHasSubtitleTracks || exoHasSubtitleTracks) {
+    if ((mpvHasSubtitleTracks || exoHasSubtitleTracks) && !automaticSubtitlePickWaits(state)) {
         return PlayerRuntimeController.RememberedSubtitleSelection.Disabled
     }
 
     return null
 }
 
+/** Nothing is on because the automatic pick has not run yet, not because it took nothing: the new engine makes it. */
+private fun PlayerRuntimeController.automaticSubtitlePickWaits(state: PlayerUiState): Boolean =
+    !trackSelection.autoSubtitleSelected &&
+        (state.isLoadingAddonSubtitles || !hasScannedTextTracksOnce || !hasRenderedFirstFrame)
+
 private fun PlayerRuntimeController.resolveCurrentSubtitleSelectionForEngineSwitch(
     state: PlayerUiState,
     sourceEngine: InternalPlayerEngine
 ): PlayerRuntimeController.RememberedSubtitleSelection? {
+    if (state.selectedAddonSubtitle?.isFromPhone == true) return PlayerRuntimeController.RememberedSubtitleSelection.Phone
     val capturedSelection = captureCurrentSubtitleSelectionForEngineSwitch(
         state = state,
         sourceEngine = sourceEngine
@@ -621,36 +615,6 @@ private fun PlayerRuntimeController.resolveCurrentSubtitleSelectionForEngineSwit
     }
 
     return capturedSelection
-}
-
-private fun PlayerRuntimeController.pickUiInternalSubtitleTrackForEngineSwitchFallback(
-    state: PlayerUiState
-): TrackInfo? {
-    if (state.subtitleTracks.isEmpty()) {
-        return null
-    }
-
-    state.subtitleTracks.getOrNull(state.selectedSubtitleTrackIndex)?.let {
-        return it
-    }
-    state.subtitleTracks.firstOrNull { it.isSelected }?.let {
-        return it
-    }
-
-    val preferredIndex = findBestInternalSubtitleTrackIndex(
-        subtitleTracks = state.subtitleTracks,
-        targets = subtitleLanguageTargets()
-    )
-    if (preferredIndex >= 0) {
-        state.subtitleTracks.getOrNull(preferredIndex)?.let {
-            return it
-        }
-    }
-
-    state.subtitleTracks.firstOrNull { !it.isForced }?.let {
-        return it
-    }
-    return state.subtitleTracks.firstOrNull()
 }
 
 internal fun PlayerRuntimeController.buildRememberedInternalSubtitleSelectionForEngineSwitch(

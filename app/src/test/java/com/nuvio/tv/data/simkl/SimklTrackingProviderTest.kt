@@ -39,8 +39,7 @@ class SimklTrackingProviderTest {
             accounts, deviceAuth, SimklAppIdSetup(store, client, { listOf(1) }, { }, backgroundScope),
             SimklScrobbler(
                 session,
-                SimklHistoryWriter(session, SimklPendingMarks(Files.createTempDirectory("simkl").toFile(), Dispatchers.Unconfined)),
-                active
+                SimklHistoryWriter(session, SimklPendingMarks(Files.createTempDirectory("simkl").toFile(), Dispatchers.Unconfined))
             ),
             quota, active,
             backgroundScope

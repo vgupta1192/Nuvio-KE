@@ -3,6 +3,8 @@ package com.nuvio.tv.livetv.ui
 import com.nuvio.tv.livetv.data.ChannelIdentity
 import com.nuvio.tv.livetv.data.ChannelMeta
 import com.nuvio.tv.livetv.data.IptvMetadata
+import com.nuvio.tv.livetv.data.LiveChannelChoice
+import com.nuvio.tv.livetv.data.LiveChannelLimit
 import com.nuvio.tv.livetv.model.Channel
 import com.nuvio.tv.livetv.model.EpgOverride
 import com.nuvio.tv.livetv.model.EpgRef
@@ -72,6 +74,36 @@ class LiveTvModelTest {
         assertEquals(listOf("a2"), lineup.channels.map { it.key })
         // Not even Favorites or Recents list an NSFW channel.
         assertEquals(listOf("a2"), lineup.withLost.map { it.key })
+    }
+
+    @Test
+    fun `a limit leaves only its channels in every part of the lineup, numbers unchanged`() {
+        val all = listOf(
+            ch("a", "a1", groups = listOf("Kids")), ch("a", "a2", groups = listOf("News")),
+            ch("a", "a3", groups = listOf("Kids"), lostAtMs = 5), ch("a", "a4", groups = listOf("Kids")).copy(tvgId = "Toon.us"),
+            ch("a", "a5"), ch("a", "a6", groups = listOf("Kids"))
+        )
+        fun lineup(limit: LiveChannelChoice, meta: IptvMetadata? = null) =
+            LiveTvModel.lineup(all, listOf("a"), meta, hidden = setOf("a6"), limit = LiveChannelLimit.Stored(limit))
+
+        // iptv-org's data not loaded: a channel with a tvg-id joins by its own tick only.
+        val kids = lineup(LiveChannelChoice(true, categories = setOf("kids")))
+        assertEquals(listOf("a1"), kids.channels.map { it.key })
+        assertEquals(listOf("a1", "a3"), kids.withLost.map { it.key })
+        assertEquals(setOf("a1", "a3"), kids.tags.keys)
+        assertEquals(mapOf("kids" to "Kids"), kids.categoryLabels)
+        assertEquals("5", kids.numbers["a5"])
+        assertEquals(listOf("a1", "a4"), lineup(LiveChannelChoice(true, setOf("kids"), setOf("a4"))).channels.map { it.key })
+
+        // Loaded: its category there decides, not the playlist's group.
+        fun meta(category: String) = IptvMetadata(0, mapOf("toon.us" to ChannelMeta(name = "Toon", country = "us", categories = listOf(category))))
+        assertEquals(listOf("a1", "a4"), lineup(LiveChannelChoice(true, setOf("kids")), meta("kids")).channels.map { it.key })
+        assertEquals(listOf("a1"), lineup(LiveChannelChoice(true, setOf("kids")), meta("movies")).channels.map { it.key })
+
+        assertEquals(listOf("a5"), lineup(LiveChannelChoice(true, setOf(LiveTvFilter.OTHER))).channels.map { it.key })
+        assertTrue(lineup(LiveChannelChoice(true)).withLost.isEmpty())
+        assertTrue(LiveTvModel.lineup(all, listOf("a"), null, emptySet(), limit = LiveChannelLimit.Unreadable).withLost.isEmpty())
+        assertEquals(4, lineup(LiveChannelChoice(false, setOf("kids"))).channels.size)
     }
 
     private fun tagged(
@@ -164,12 +196,36 @@ class LiveTvModelTest {
     }
 
     @Test
-    fun `language names, including ISO 639-3 codes the JVM names only via two letters`() {
+    fun `language names, including ISO 639-3 codes the JVM names only via two letters`() = inLocale(java.util.Locale.ENGLISH) {
         assertEquals("English", LiveTvModel.languageName("eng"))
         assertEquals("Bengali", LiveTvModel.languageName("ben")) // CLDR's "Bangla", pinned to the mockup's word
         assertEquals("French", LiveTvModel.languageName("fra"))
         assertEquals("Chinese", LiveTvModel.languageName("zho"))
         assertEquals("qqq", LiveTvModel.languageName("qqq"))
+    }
+
+    @Test
+    fun `language and country names follow the app language`() = inLocale(java.util.Locale.GERMAN) {
+        assertEquals("Französisch", LiveTvModel.languageName("fra"))
+        assertEquals("Indien", LiveTvModel.countryName("in"))
+        assertEquals("India", LiveTvModel.englishCountryName("in"))
+    }
+
+    @Test
+    fun `a language switch starts the country names over`() {
+        inLocale(java.util.Locale.GERMAN) { assertEquals("Indien", LiveTvModel.countryName("in")) }
+        inLocale(java.util.Locale.ENGLISH) { assertEquals("India", LiveTvModel.countryName("in")) }
+    }
+
+    // Locale.getDefault() is the app language on a device (MainActivity.attachBaseContext); the test JVM's varies.
+    private fun inLocale(locale: java.util.Locale, block: () -> Unit) {
+        val saved = java.util.Locale.getDefault()
+        java.util.Locale.setDefault(locale)
+        try {
+            block()
+        } finally {
+            java.util.Locale.setDefault(saved)
+        }
     }
 
     @Test
@@ -185,6 +241,9 @@ class LiveTvModelTest {
         // "gone" was pruned from the cache, a4 is hidden: both drop out.
         val user = LiveTvModel.userLists(lineup, favorites = listOf("a3", "a2", "p1", "a4", "gone"), recents = listOf("a2", "gone", "a1", "a4"))
         assertEquals(listOf("p1", "a2", "a3"), user.favorites.map { it.key })
+        // Spec 225 D2: the viewer's own order, numbers as they are.
+        val own = LiveTvModel.userLists(lineup, listOf("a3", "gone", "p1", "a2"), emptyList(), ordered = true)
+        assertEquals(listOf("a3", "p1", "a2"), own.favorites.map { it.key })
         assertEquals(listOf("a2", "a1"), user.recents.map { it.key })
         assertEquals(setOf("p1", "a2", "a3"), user.favoriteKeys)
 

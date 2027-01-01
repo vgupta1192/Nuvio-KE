@@ -12,8 +12,8 @@ import java.net.SocketTimeoutException
 
 /**
  * W2.7: dead debrid links surface immediately instead of burning the retry
- * budget — 400/401/403/404/410 fail fast (single-URL items have nothing to
- * fail over to, and a 4xx never heals), socket timeouts get a short fixed
+ * budget — a permanent 4xx ([isPermanentHttpStatus]) fails fast (single-URL
+ * items have nothing to fail over to, and such a 4xx never heals), socket timeouts get a short fixed
  * ladder (750 ms / 1500 ms / 3000 ms — flaky hosts stay flowing without the
  * default's long waits), everything else keeps the default policy at an
  * elevated minimum retry count of 6 (covers unknown-length progressive
@@ -23,12 +23,31 @@ import java.net.SocketTimeoutException
  * the error-class contract is unit-pinned.
  */
 /**
- * HTTP codes treated as dead links (fail fast — a 4xx of this class never
- * heals, and a single-URL debrid item has nothing to fail over to). Shared by
- * the load-error policy and the player's error-recovery classifier so the two
- * can never drift apart.
+ * HTTP codes that say the link itself is dead or refused. Read by the PRDS Spec 91 K3 re-resolve
+ * (ParallelRangeDataSource), the link-refresh rung (PlayerErrorRecoveryPolicy LINK_REFUSED_HTTP_CODES)
+ * and the Live TV load policy. Whether a retry can help is [isPermanentHttpStatus]'s question (the
+ * load-error policy and isRetryablePlaybackError); widening this set changes link refresh and Live TV.
  */
 internal val DEAD_LINK_HTTP_RESPONSE_CODES = setOf(400, 401, 403, 404, 410)
+
+/**
+ * A8 Y2-8 (ysosrs 5c1de6687): HTTP statuses a retry of the same request gets again, so retrying only
+ * delays the error: every 4xx except the few that do clear on their own (timeout, range, misdirected,
+ * too early, rate limit). A superset of [DEAD_LINK_HTTP_RESPONSE_CODES], which keeps its narrower
+ * "the link itself is dead" meaning for failover and link refresh.
+ */
+internal fun isPermanentHttpStatus(code: Int): Boolean =
+    code in 400..499 && code !in RETRYABLE_CLIENT_HTTP_STATUSES
+
+private val RETRYABLE_CLIENT_HTTP_STATUSES = setOf(408, 416, 421, 425, 429)
+
+/**
+ * A8 Y1-11 (ysosrs d14c13cbc): a host that answered 429 to every request since the stream began, after
+ * the data source and the loader spent their own paced retries, will not change its mind on a player
+ * retry; the start goes on to the next source instead. Any byte read means the host did serve once.
+ */
+internal fun skipsPlayerRetryOnRateLimit(httpStatus: Int?, firstFrameRendered: Boolean, bytesRead: Long): Boolean =
+    httpStatus == 429 && !firstFrameRendered && bytesRead == 0L
 
 /**
  * T4 (ysosrs 94b0c5df2, fatal-429 Build 1): clock injectable so the streak
@@ -67,6 +86,28 @@ internal class PlayerLoadErrorHandlingPolicy(
     @Volatile
     private var heldUri: Uri? = null
 
+    /**
+     * A8 Y1-11 (ysosrs c113f7eb5): true until the stream's first frame, set by the player. Before it,
+     * a continuous 429/503 streak gives up at [RATE_LIMIT_START_CEILING_MS]: a source refusing from the
+     * first request is over its own limit, and two minutes of asking again only keeps the viewer waiting.
+     */
+    @Volatile
+    internal var beforeFirstFrame: () -> Boolean = { false }
+
+    private fun rateLimitCeilingMs(): Long =
+        if (beforeFirstFrame()) RATE_LIMIT_START_CEILING_MS else RATE_LIMIT_STREAK_CEILING_MS
+
+    /**
+     * Each player build starts its own streak (Spec 162 S1 review b8c3f665): a mid-play storm older than
+     * [RATE_LIMIT_START_CEILING_MS] must not end the rebuilt start on its first 429.
+     */
+    internal fun resetRateLimitStreak() {
+        synchronized(streakLock) {
+            rateLimitLastHitMs = 0L
+            rateLimitStreakStartMs = 0L
+        }
+    }
+
     /** Spec 138: forgets a held error (a new torrent start installs its hold). */
     internal fun clearHeldError() {
         heldUri = null
@@ -86,6 +127,9 @@ internal class PlayerLoadErrorHandlingPolicy(
         // (Upstream's planned Build 2 replaces this fixed ceiling with a
         // buffer-aware trigger; not yet shipped upstream, not pre-built here.)
         internal const val RATE_LIMIT_STREAK_CEILING_MS = 120_000L
+
+        // A8 Y1-11: the same ceiling before the first frame (see [beforeFirstFrame]).
+        internal const val RATE_LIMIT_START_CEILING_MS = 15_000L
 
         // Spec 138 F1: retry pace under the watchdog's box (as slow as the timeout ladder's last
         // step); the box's 20 s grace stop ends the loads.
@@ -107,7 +151,7 @@ internal class PlayerLoadErrorHandlingPolicy(
         // Spec 138 F1: under the watchdog's box no error ends the start, a fail-fast one included.
         if (holdsAll) return HELD_ERROR_RETRY_DELAY_MS
         val httpException = loadErrorInfo.exception.findCause<HttpDataSource.InvalidResponseCodeException>()
-        if (httpException != null && httpException.responseCode in DEAD_LINK_HTTP_RESPONSE_CODES) {
+        if (httpException != null && isPermanentHttpStatus(httpException.responseCode)) {
             return C.TIME_UNSET
         }
         // T4 (ysosrs 94b0c5df2): 429/503 is transient server rate-limiting, not a
@@ -130,7 +174,7 @@ internal class PlayerLoadErrorHandlingPolicy(
                     rateLimitStreakStartMs = now
                 }
                 val streakMs = now - rateLimitStreakStartMs
-                if (streakMs > RATE_LIMIT_STREAK_CEILING_MS) {
+                if (streakMs > rateLimitCeilingMs()) {
                     rateLimitLastHitMs = 0L
                     true
                 } else {
@@ -138,10 +182,7 @@ internal class PlayerLoadErrorHandlingPolicy(
                 }
             }
             if (giveUp) {
-                Log.w(
-                    TAG,
-                    "Rate-limit streak over ${RATE_LIMIT_STREAK_CEILING_MS}ms; giving up (clean fatal for failover)"
-                )
+                Log.w(TAG, "Rate-limit streak over ${rateLimitCeilingMs()}ms; giving up (clean fatal for failover)")
                 return C.TIME_UNSET
             }
             return minOf(1000L * loadErrorInfo.errorCount, 5_000L)
@@ -185,7 +226,7 @@ internal class PlayerLoadErrorHandlingPolicy(
             if (last != 0L) {
                 val now = clock()
                 now - last <= RATE_LIMIT_STREAK_QUIET_RESET_MS &&
-                    now - rateLimitStreakStartMs <= RATE_LIMIT_STREAK_CEILING_MS
+                    now - rateLimitStreakStartMs <= rateLimitCeilingMs()
             } else {
                 false
             }

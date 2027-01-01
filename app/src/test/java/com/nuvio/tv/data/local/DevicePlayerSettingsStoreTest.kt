@@ -270,6 +270,9 @@ class DevicePlayerSettingsStoreTest {
         call("setPauseOverlayEnabled") { setPauseOverlayEnabled(true) }
         call("setResumeRewindSeconds") { setResumeRewindSeconds(10) }
         call("setOsdClockEnabled") { setOsdClockEnabled(false) }
+        call("setOsdControlsLayout") { setOsdControlsLayout(OsdControlsLayout.MINIMAL) }
+        call("setOsdTitleLogo") { setOsdTitleLogo(false) }
+        call("setConfirmExitPlayer") { setConfirmExitPlayer(false) }
         call("setSkipIntroEnabled") { setSkipIntroEnabled(false) }
         call("setParentalGuideEnabled") { setParentalGuideEnabled(false) }
         call("setAutoSkipSegmentTypeEnabled") { setAutoSkipSegmentTypeEnabled(AutoSkipSegmentType.INTRO, true) }
@@ -295,12 +298,15 @@ class DevicePlayerSettingsStoreTest {
         call("setAddonSubtitlesEnabled") { setAddonSubtitlesEnabled(true) }
         call("setSubtitlePreferredLanguage") { setSubtitlePreferredLanguage("es") }
         call("setSubtitleSecondaryLanguage") { setSubtitleSecondaryLanguage("it") }
+        // Before the rows it writes, so the read assertions below still see their own values.
+        call("setSubtitlePreset") { setSubtitlePreset(SubtitleStylePreset.SOFT) }
         call("setSubtitleSize") { setSubtitleSize(130) }
         call("setSubtitleVerticalOffset") { setSubtitleVerticalOffset(8) }
         call("setSubtitleBold") { setSubtitleBold(true) }
         call("setSubtitleFont") { setSubtitleFont("font-1", "Montserrat Medium") }
         call("setSubtitleTextColor") { setSubtitleTextColor(1) }
         call("setSubtitleBackgroundColor") { setSubtitleBackgroundColor(2) }
+        call("setSubtitleBoxCorners") { setSubtitleBoxCorners(SubtitleBoxCorners.ROUND) }
         call("setSubtitleEdgeStyle") { setSubtitleEdgeStyle(SubtitleEdgeStyle.DROP_SHADOW) }
         call("setSubtitleOutlineColor") { setSubtitleOutlineColor(3) }
         call("setSubtitleOutlineWidth") { setSubtitleOutlineWidth(4) }
@@ -312,6 +318,7 @@ class DevicePlayerSettingsStoreTest {
         call("setSubtitleShowOnlyPreferredLanguages") { setSubtitleShowOnlyPreferredLanguages(true) }
         call("setSubtitleStripSdh") { setSubtitleStripSdh(true) }
         call("setSubtitleAutoSyncEnabled") { setSubtitleAutoSyncEnabled(true) }
+        call("setSubtitlesAfterRewind") { setSubtitlesAfterRewind(true) }
         call("setLastPlaybackDiagnostics") { setLastPlaybackDiagnostics(LastPlaybackDiagnostics.EMPTY) }
 
         // Drift guard: a new public writer must join this test (and pick its store).

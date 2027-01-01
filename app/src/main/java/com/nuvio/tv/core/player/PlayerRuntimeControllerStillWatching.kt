@@ -25,7 +25,6 @@ internal fun PlayerRuntimeController.enterStillWatchingPromptMode() {
         return
     }
     pauseForStillWatchingPrompt()
-    stillWatchingPromptJob?.cancel()
     _uiState.update {
         it.copy(
             postPlayMode = PostPlayMode.StillWatching(
@@ -35,6 +34,12 @@ internal fun PlayerRuntimeController.enterStillWatchingPromptMode() {
             showControls = false,
         )
     }
+    startStillWatchingCountdown()
+}
+
+/** The prompt's minute, from the top: also after the sleep timer's card over it was answered. */
+internal fun PlayerRuntimeController.startStillWatchingCountdown() {
+    stillWatchingPromptJob?.cancel()
     val job = scope.launch {
         try {
             for (remaining in (STILL_WATCHING_COUNTDOWN_SECONDS - 1) downTo 0) {

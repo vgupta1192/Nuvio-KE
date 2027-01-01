@@ -103,6 +103,8 @@ internal sealed interface PreviewSummary {
     data class On(val count: Int) : PreviewSummary
     /** No pack on, but My words: the preview still catches titles. */
     data object MyWordsOnly : PreviewSummary
+    /** Spec 167 C (escalation a560ea9a): no pack on, no My words, but hidden titles. */
+    data object HiddenTitlesOnly : PreviewSummary
     data object NothingOn : PreviewSummary
     /** Its read failed: a preview of it catches every built-in pack (122/V1; D35, almost never shown). */
     data object Unreadable : PreviewSummary
@@ -149,6 +151,7 @@ private fun previewSummary(read: ContentFilterRead?, listed: List<ListedPack>): 
     return when {
         count > 0 -> PreviewSummary.On(count)
         settings.myWords.isNotEmpty() -> PreviewSummary.MyWordsOnly
+        settings.hiddenTitles.isNotEmpty() -> PreviewSummary.HiddenTitlesOnly
         else -> PreviewSummary.NothingOn
     }
 }

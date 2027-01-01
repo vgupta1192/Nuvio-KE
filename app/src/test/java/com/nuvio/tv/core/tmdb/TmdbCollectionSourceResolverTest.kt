@@ -39,6 +39,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import okhttp3.ResponseBody.Companion.toResponseBody
+import com.nuvio.tv.data.remote.api.TmdbCompanySearchResponse
 import retrofit2.Response
 import retrofit2.http.Query
 
@@ -452,5 +454,56 @@ class TmdbCollectionSourceResolverTest {
         assertEquals(listOf(18), fromList.tmdbGenreIds)
         assertTrue(fromList.tmdbAdult)
     }
-}
 
+    // ---- Spec 218 L11-08: Hide unreleased ----
+
+    private suspend fun latestMovieDateAsked(hideUnreleased: Boolean, filters: TmdbCollectionFilters): String? {
+        val api = mockk<TmdbApi>()
+        var asked: String? = "not asked"
+        coEvery {
+            api.discoverMovies(
+                any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()
+            )
+        } answers {
+            asked = arg(5)
+            Response.success(TmdbDiscoverResponse(page = 1, totalPages = 1, results = emptyList()))
+        }
+        TmdbCollectionSourceResolver(context, api, settings, TEST_TMDB_KEYS, testRatingCap(), noContentFilter())
+            .resolve(
+                TmdbCollectionSource(
+                    sourceType = TmdbCollectionSourceType.DISCOVER,
+                    title = "Recent",
+                    sortBy = "primary_release_date.desc",
+                    filters = filters
+                ),
+                hideUnreleased = hideUnreleased
+            )
+            .first { it is NetworkResult.Success }
+        return asked
+    }
+
+    @Test
+    fun `hide unreleased ends a discover query at today or at the source's own earlier end`() = runTest {
+        val before = java.time.LocalDate.now().toString()
+        val asked = latestMovieDateAsked(hideUnreleased = true, TmdbCollectionFilters())
+        assertTrue("got $asked", asked in setOf(before, java.time.LocalDate.now().toString()))
+        assertEquals("2020-01-01", latestMovieDateAsked(hideUnreleased = true, TmdbCollectionFilters(releaseDateLte = "2020-01-01")))
+        val future = latestMovieDateAsked(hideUnreleased = true, TmdbCollectionFilters(releaseDateLte = "2999-01-01"))
+        assertTrue("got $future", future in setOf(before, java.time.LocalDate.now().toString()))
+        // The field is free text: what is no date goes out as typed.
+        assertEquals("soon", latestMovieDateAsked(hideUnreleased = true, TmdbCollectionFilters(releaseDateLte = "soon")))
+        assertEquals("2999-01-01", latestMovieDateAsked(hideUnreleased = false, TmdbCollectionFilters(releaseDateLte = "2999-01-01")))
+        assertEquals(null, latestMovieDateAsked(hideUnreleased = false, TmdbCollectionFilters()))
+    }
+
+    @Test
+    fun `a refused search throws and an empty one is an empty list`() = runTest {
+        val api = mockk<TmdbApi>()
+        coEvery { api.searchCompanies(any(), "busy") } returns Response.error(429, "".toResponseBody())
+        coEvery { api.searchCompanies(any(), "pixr") } returns Response.success(TmdbCompanySearchResponse(results = emptyList()))
+        val resolver = TmdbCollectionSourceResolver(context, api, settings, TEST_TMDB_KEYS, testRatingCap(), noContentFilter())
+
+        assertTrue(runCatching { resolver.searchCompanies("busy") }.isFailure)
+        assertTrue(resolver.searchCompanies("pixr").isEmpty())
+    }
+}

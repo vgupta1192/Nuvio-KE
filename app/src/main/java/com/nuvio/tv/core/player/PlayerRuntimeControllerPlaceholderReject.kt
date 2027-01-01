@@ -58,7 +58,7 @@ internal fun PlayerRuntimeController.rejectPlaceholderStream(
     cancelNextEpisodeAutoPlayOnFatalError()
     val failure = playbackFailure(
         cause = com.nuvio.tv.core.stream.FailureCause.PLACEHOLDER,
-        message = context.getString(R.string.player_error_placeholder_stream),
+        message = textContext.getString(R.string.player_error_placeholder_stream),
         facts = FailureFacts(engineMessage = verdict.detail)
     )
     if (advanceToNextLiveSource(failure, FailureReason.PLACEHOLDER)) return

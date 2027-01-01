@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.Lifecycle
@@ -26,11 +27,14 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
+import androidx.annotation.StringRes
 import com.nuvio.tv.R
+import com.nuvio.tv.data.local.BuiltInSubtitleFont
 import com.nuvio.tv.data.local.SubtitleStyleSettings
 import com.nuvio.tv.data.local.UserSubtitleFont
 import com.nuvio.tv.data.local.UserSubtitleFontStore
 import com.nuvio.tv.ui.components.PanelEyebrow
+import com.nuvio.tv.ui.components.PanelEyebrowText
 import com.nuvio.tv.ui.components.PlayerPanelRow
 import com.nuvio.tv.ui.components.marquee.MarqueeGlassTextButton
 import com.nuvio.tv.ui.components.marquee.MarqueePanelActions
@@ -49,14 +53,18 @@ internal sealed interface SubtitleFontChoice {
 
     data class Chosen(val font: UserSubtitleFont) : SubtitleFontChoice
 
+    /** Spec 172 S1: one of the app's own fonts, on every TV. */
+    data class BuiltIn(val font: BuiltInSubtitleFont) : SubtitleFontChoice
+
     /** The chosen file is gone from this TV: subtitles draw Default and the row says why. */
     data object Missing : SubtitleFontChoice
 }
 
-internal fun subtitleFontChoice(fontId: String?, fonts: List<UserSubtitleFont>?): SubtitleFontChoice = when {
-    fontId == null -> SubtitleFontChoice.Default
-    fonts == null -> SubtitleFontChoice.Unknown
-    else -> fonts.firstOrNull { it.id == fontId }?.let(SubtitleFontChoice::Chosen) ?: SubtitleFontChoice.Missing
+internal fun subtitleFontChoice(fontId: String?, fonts: List<UserSubtitleFont>?): SubtitleFontChoice {
+    if (fontId == null) return SubtitleFontChoice.Default
+    BuiltInSubtitleFont.byId(fontId)?.let { return SubtitleFontChoice.BuiltIn(it) }
+    if (fonts == null) return SubtitleFontChoice.Unknown
+    return fonts.firstOrNull { it.id == fontId }?.let(SubtitleFontChoice::Chosen) ?: SubtitleFontChoice.Missing
 }
 
 /** Stage 4's size column: whole KB under 1 MB (at least 1), else MB to one decimal. */
@@ -68,19 +76,26 @@ internal fun subtitleFontSizeLabel(bytes: Long): String =
         stringResource(R.string.sub_font_size_mb, String.format(Locale.getDefault(), "%.1f", bytes / BYTES_PER_MB.toDouble()))
     }
 
+/** The name a Font row shows for [choice]: this Settings row and the player's Font stepper (Spec 172 S3). */
+@Composable
+internal fun subtitleFontLabel(choice: SubtitleFontChoice, style: SubtitleStyleSettings): String {
+    val default = stringResource(R.string.sub_font_default)
+    return when (choice) {
+        SubtitleFontChoice.Default, SubtitleFontChoice.Missing -> default
+        SubtitleFontChoice.Unknown -> style.fontName ?: default
+        is SubtitleFontChoice.Chosen -> choice.font.family
+        is SubtitleFontChoice.BuiltIn -> choice.font.label
+    }
+}
+
 /** Stage 1 (row after Bold), 5 (the chosen name) and 9 (the gone font, value Default); OK opens the panel. */
 @Composable
 internal fun SubtitleFontRow(style: SubtitleStyleSettings, fontsViewModel: SubtitleFontsViewModel) {
     val fonts by fontsViewModel.fonts.collectAsStateWithLifecycle()
-    val default = stringResource(R.string.sub_font_default)
     val choice = subtitleFontChoice(style.fontId, fonts)
     SettingsValueRow(
         title = stringResource(R.string.sub_font),
-        value = when (choice) {
-            SubtitleFontChoice.Default, SubtitleFontChoice.Missing -> default
-            SubtitleFontChoice.Unknown -> style.fontName ?: default
-            is SubtitleFontChoice.Chosen -> choice.font.family
-        },
+        value = subtitleFontLabel(choice, style),
         subtitle = if (choice == SubtitleFontChoice.Missing) {
             style.fontName?.let { stringResource(R.string.sub_font_missing, it) }
                 ?: stringResource(R.string.sub_font_missing_unnamed)
@@ -117,16 +132,18 @@ internal fun SubtitleFontPanels(fontsViewModel: SubtitleFontsViewModel, chosenId
         chosenId = chosenId,
         phoneUrl = phoneUrl,
         onPick = fontsViewModel::pick,
+        onPickBuiltIn = fontsViewModel::pickBuiltIn,
         onAskRemove = fontsViewModel::askRemove,
         onDismiss = fontsViewModel::closePanel
     )
 }
 
 /**
- * Stages 2, 4 and 7: Default, then one row per font (its name in its own face, the file name and
+ * Stages 2, 4 and 7: Default, then the built-in fonts (Spec 172 S1, stage fonts: each in its own face,
+ * "Built in" at the end, never removable), then one row per font (its name in its own face, the file name and
  * size; OK picks and closes, hold OK or MENU asks to remove), then the phone QR, or at five fonts
  * the limit line in its place. Focus starts on the ticked row; a missing choice ticks Default.
- * [fonts] null: not read yet (Default and nothing else). [phoneUrl] null: no QR.
+ * [fonts] null: not read yet (Default and the built-in fonts only). [phoneUrl] null: no QR.
  */
 @Composable
 private fun SubtitleFontSidePanel(
@@ -135,12 +152,15 @@ private fun SubtitleFontSidePanel(
     chosenId: String?,
     phoneUrl: String?,
     onPick: (UserSubtitleFont?) -> Unit,
+    onPickBuiltIn: (BuiltInSubtitleFont) -> Unit,
     onAskRemove: (UserSubtitleFont) -> Unit,
     onDismiss: () -> Unit
 ) {
     val marquee = NuvioTheme.marquee
     val tickedFocus = remember { FocusRequester() }
     val ticked = fonts?.firstOrNull { it.id == chosenId }
+    val tickedBuiltIn = BuiltInSubtitleFont.byId(chosenId)
+    val defaultTicked = ticked == null && tickedBuiltIn == null
     val belowCap = fonts != null && fonts.size < UserSubtitleFontStore.CAP
     MarqueeSidePanelDialog(
         onDismissRequest = onDismiss,
@@ -155,13 +175,33 @@ private fun SubtitleFontSidePanel(
         Column(modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
             PlayerPanelRow(
                 title = stringResource(R.string.sub_font_default),
-                selected = ticked == null,
+                selected = defaultTicked,
                 onClick = { onPick(null) },
                 subtitle = stringResource(R.string.sub_font_default_sub),
-                focusRequester = tickedFocus.takeIf { ticked == null },
+                focusRequester = tickedFocus.takeIf { defaultTicked },
                 trailingIconTint = marquee.readyText,
                 selectedFill = false
             )
+            BuiltInSubtitleFont.entries.forEach { font ->
+                val family = remember(font) { FontFamily(Font(font.res)) }
+                PlayerPanelRow(
+                    title = font.label,
+                    selected = font == tickedBuiltIn,
+                    onClick = { onPickBuiltIn(font) },
+                    subtitle = stringResource(builtInSubtitleFontNote(font)),
+                    titleEnd = stringResource(R.string.sub_font_built_in),
+                    focusRequester = tickedFocus.takeIf { font == tickedBuiltIn },
+                    trailingIconTint = marquee.readyText,
+                    titleFontFamily = family,
+                    selectedFill = false
+                )
+            }
+            if (!fonts.isNullOrEmpty()) {
+                PanelEyebrowText(
+                    text = stringResource(R.string.sub_font_yours),
+                    modifier = Modifier.padding(start = marquee.settings.panelTextInset, top = marquee.settings.messageIconGap)
+                )
+            }
             fonts?.forEach { font ->
                 SubtitleFontPanelRow(
                     font = font,
@@ -200,6 +240,14 @@ private fun SubtitleFontSidePanel(
             )
         }
     }
+}
+
+/** Stage fonts: each built-in font's line under its name. */
+@StringRes
+private fun builtInSubtitleFontNote(font: BuiltInSubtitleFont): Int = when (font) {
+    BuiltInSubtitleFont.INTER -> R.string.sub_font_note_inter
+    BuiltInSubtitleFont.DM_SANS -> R.string.sub_font_note_dm_sans
+    BuiltInSubtitleFont.OPEN_SANS -> R.string.sub_font_note_open_sans
 }
 
 /** One font: [typeface] draws its name (none: the app's font); OK picks, hold OK or MENU asks to remove. */

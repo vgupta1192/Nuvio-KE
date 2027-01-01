@@ -1,6 +1,7 @@
 package com.nuvio.tv.core.backup
 
 import com.nuvio.tv.core.server.PhotoUploadServer
+import com.nuvio.tv.data.local.MyPhotoGroup
 import com.nuvio.tv.data.local.MyPhotosStore
 import kotlin.io.encoding.Base64
 
@@ -49,6 +50,7 @@ object BackupLimits {
     const val MAX_KEY_CHARS = 4_096
     const val MAX_TEXT_FILE_CHARS = 1024 * 1024
     const val MAX_PHOTO_BYTES = PhotoUploadServer.MAX_PHOTO_BYTES
+    /** Of one [MyPhotoGroup]. */
     const val MAX_PHOTOS = MyPhotosStore.CAP
 }
 
@@ -72,7 +74,7 @@ object BackupChecks {
 
     /**
      * [header] has passed [checkHeader]. Sealed secrets are checked again once opened ([checkSecrets]).
-     * [writing] adds the exporter-only rule: no [BackupCatalog.excludedKeys]. A file read back may carry
+     * [writing] adds the exporter-only rule: only what [BackupCatalog.isExported] allows. A file read back may carry
      * one, from a build before the key joined the list (R2: older files restore); apply keeps the
      * target's own value for it (R4).
      */
@@ -112,7 +114,7 @@ object BackupChecks {
     private fun checkEntries(header: BackupHeader, entries: List<BackupEntry>, secret: Boolean, writing: Boolean) {
         val profileIds = header.profiles.mapTo(HashSet()) { it.id }
         val seen = HashSet<String>()
-        var photos = 0
+        val photos = HashMap<MyPhotoGroup, Int>()
         for (entry in entries) {
             val store = BackupCatalog.store(entry.store) ?: fail("store not in the catalog")
             ensure(store.group.secret == secret) { if (secret) "plain store among secrets" else "secret store outside the sealed part" }
@@ -135,9 +137,9 @@ object BackupChecks {
                     }
                 }
                 is BackupEntry.Photo -> {
-                    ensure(BackupCatalog.isPhotoName(entry.name)) { "photo name" }
+                    val group = BackupCatalog.photoKind(entry.name)?.group ?: fail("photo name")
                     ensure(seen.add("${entry.store}/${entry.name}")) { "duplicate photo" }
-                    ensure(++photos <= BackupLimits.MAX_PHOTOS) { "photo count" }
+                    ensure(photos.merge(group, 1, Int::plus)!! <= BackupLimits.MAX_PHOTOS) { "photo count" }
                     checkJpeg(entry.data)
                 }
             }
@@ -147,7 +149,7 @@ object BackupChecks {
     private fun checkPrefs(store: CatalogStore, values: Map<String, BackupValue>, writing: Boolean) {
         for ((key, value) in values) {
             ensure(key.isNotEmpty() && key.length <= BackupLimits.MAX_KEY_CHARS) { "key length" }
-            ensure(!writing || key !in BackupCatalog.excludedKeys) { "excluded key" }
+            ensure(!writing || BackupCatalog.isExported(key, (value as? BackupValue.Str)?.value)) { "excluded key" }
             // SharedPreferences has no double (R7: legal types for the target store).
             ensure(store.kind != StoreKind.SHARED_PREFS || value !is BackupValue.DoubleValue) { "double in shared preferences" }
         }
@@ -158,8 +160,12 @@ object BackupChecks {
         ensure(data.length <= (BackupLimits.MAX_PHOTO_BYTES + 2) / 3 * 4) { "photo size" }
         val bytes = decode(data) ?: fail("photo encoding")
         ensure(bytes.size in 3..BackupLimits.MAX_PHOTO_BYTES) { "photo size" }
-        ensure(bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()) { "photo is not a JPEG" }
+        ensure(isJpeg(bytes)) { "photo is not a JPEG" }
     }
+
+    /** By its first bytes. */
+    fun isJpeg(bytes: ByteArray): Boolean =
+        bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
 
     private fun decodedSize(text: String): Int? = decode(text)?.size
 

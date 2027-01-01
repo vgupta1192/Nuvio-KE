@@ -172,7 +172,10 @@ class HomeCatalogOrderingTest {
             Collection(id = "c2", title = "Duo", folders = listOf(folder("f1"), folder("f2")))
         )
 
-        val entries = HomeCatalogOrdering.buildCollectionEntries(collections)
+        val entries = HomeCatalogOrdering.buildCollectionEntries(
+            collections,
+            HomeCatalogOrdering.folderCountLabel(com.nuvio.tv.core.util.RealUiStrings)
+        )
 
         assertEquals(listOf("collection_c1", "collection_c2"), entries.map { it.key })
         assertEquals(listOf("1 folder", "2 folders"), entries.map { it.addonName })
@@ -247,6 +250,34 @@ class HomeCatalogOrderingTest {
     }
 
     @Test
+    fun `only WeTrakr's own key form is a WeTrakr key, and both trackers' keys are free rows`() {
+        assertTrue(HomeCatalogOrdering.isWeTrakrListKey("wetrakr_7"))
+        // An addon whose id is "wetrakr" makes addonId_type_catalogId keys.
+        listOf("wetrakr_movie_top", "wetrakr_", "wetrakr_0", "wetrakr_07", "mdblist_7").forEach {
+            assertFalse(it, HomeCatalogOrdering.isWeTrakrListKey(it))
+        }
+        listOf("wetrakr_7", "mdblist_7").forEach {
+            assertTrue(it, HomeCatalogOrdering.isTrackerListKey(it))
+            assertTrue(it, HomeCatalogOrdering.isFreeRowKey(it))
+        }
+        assertFalse(HomeCatalogOrdering.isFreeRowKey("wetrakr_movie_top"))
+    }
+
+    @Test
+    fun `WeTrakr keys are admitted and kept through a write like MDBList's`() {
+        val admitted = HomeCatalogOrdering.admitMdbListKeys(listOf("a"), emptySet(), listOf("wetrakr_1", "wetrakr_2"))!!
+        assertEquals(listOf("wetrakr_1", "wetrakr_2", "a"), admitted.orderKeys)
+        assertEquals(
+            listOf("wetrakr_1", "a", "mdblist_2", "b"),
+            HomeCatalogOrdering.keepLocalKeys(listOf("wetrakr_1", "a", "mdblist_2"), listOf("a", "b"), HomeCatalogOrdering::isTrackerListKey)
+        )
+        assertEquals(
+            setOf("a", "wetrakr_2"),
+            HomeCatalogOrdering.keepLocalDisabled(setOf("wetrakr_2", "b"), listOf("a", "b"), listOf("a"), HomeCatalogOrdering::isTrackerListKey)
+        )
+    }
+
+    @Test
     fun `follow mode moves jump over MDBList rows as over collections`() {
         val order = listOf("a1_m", "a1_s", "mdblist_7", "b1_m")
         val owner = mapOf("a1_m" to "A", "a1_s" to "A", "b1_m" to "B")::get
@@ -272,23 +303,23 @@ class HomeCatalogOrderingTest {
         assertEquals(
             // mdblist_3 followed b (the last key before it that the new order still has).
             listOf("mdblist_watchlist", "b", "mdblist_3", "a", "mdblist_1", "mdblist_2", "c"),
-            HomeCatalogOrdering.keepLocalMdbListKeys(local, listOf("b", "a", "c"))
+            HomeCatalogOrdering.keepLocalKeys(local, listOf("b", "a", "c"), HomeCatalogOrdering::isTrackerListKey)
         )
         // A key the incoming order names keeps the incoming place; the others follow it.
         assertEquals(
             listOf("mdblist_watchlist", "mdblist_1", "mdblist_2", "mdblist_3", "a"),
-            HomeCatalogOrdering.keepLocalMdbListKeys(local, listOf("mdblist_1", "a"))
+            HomeCatalogOrdering.keepLocalKeys(local, listOf("mdblist_1", "a"), HomeCatalogOrdering::isTrackerListKey)
         )
-        assertEquals(listOf("x"), HomeCatalogOrdering.keepLocalMdbListKeys(listOf("y"), listOf("x")))
+        assertEquals(listOf("x"), HomeCatalogOrdering.keepLocalKeys(listOf("y"), listOf("x"), HomeCatalogOrdering::isTrackerListKey))
     }
 
     @Test
     fun `hidden MDBList keys survive a write that does not name them`() {
         assertEquals(
             setOf("a", "mdblist_2"),
-            HomeCatalogOrdering.keepLocalMdbListDisabled(setOf("mdblist_2", "b"), listOf("a", "b"), listOf("a"))
+            HomeCatalogOrdering.keepLocalDisabled(setOf("mdblist_2", "b"), listOf("a", "b"), listOf("a"), HomeCatalogOrdering::isTrackerListKey)
         )
-        assertEquals(setOf("a"), HomeCatalogOrdering.keepLocalMdbListDisabled(setOf("mdblist_2"), listOf("mdblist_2"), listOf("a")))
+        assertEquals(setOf("a"), HomeCatalogOrdering.keepLocalDisabled(setOf("mdblist_2"), listOf("mdblist_2"), listOf("a"), HomeCatalogOrdering::isTrackerListKey))
     }
 
     private fun entry(key: String, addonName: String = "Addon"): HomeCatalogOrdering.CatalogEntry =

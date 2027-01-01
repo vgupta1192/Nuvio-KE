@@ -7,9 +7,16 @@ internal fun findCurrentStreamIndex(
     currentStreamInfoHash: String?,
     currentStreamFileIdx: Int?,
     currentStreamAddonName: String?,
-    currentStreamUrl: String?
+    currentStreamUrl: String?,
+    currentStreamUsenetHandle: String? = null
 ): Int {
     if (streams.isEmpty()) return -1
+
+    // Spec 163 U3c: a built-in Usenet row has no URL (the player plays a session URL); its release handle names it.
+    if (currentStreamUsenetHandle != null) {
+        val usenetMatch = streams.indexOfFirst { it.usenet?.handle == currentStreamUsenetHandle }
+        if (usenetMatch >= 0) return usenetMatch
+    }
 
     // Strategy 1: match by infoHash + fileIdx + addonName (most precise for debrid streams).
     // One file cached on two debrid services gives two rows with the same hash: the one whose

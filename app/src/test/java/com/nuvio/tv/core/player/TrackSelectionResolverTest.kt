@@ -30,8 +30,15 @@ class TrackSelectionResolverTest {
     private fun track(index: Int, language: String?, name: String = "Track $index", selected: Boolean = false) =
         TrackInfo(index = index, name = name, language = language, isSelected = selected)
 
-    private fun addon(id: String, lang: String, addonName: String = "OpenSubtitles") =
-        Subtitle(id = id, url = "https://subs.example/$id.srt", lang = lang, addonName = addonName, addonLogo = null)
+    private fun addon(id: String, lang: String, addonName: String = "OpenSubtitles", label: String? = null) =
+        Subtitle(
+            id = id,
+            url = "https://subs.example/$id.srt",
+            lang = lang,
+            addonName = addonName,
+            addonLogo = null,
+            label = label
+        )
 
     // --- source precedence ---
 
@@ -98,6 +105,7 @@ class TrackSelectionResolverTest {
         carrySourceEngine: InternalPlayerEngine? = null,
         usingMpv: Boolean = false,
         sparse: Boolean = false,
+        streamSubtitleUrls: Set<String> = emptySet(),
         match: Int = -1,
         seenEngine: MutableList<InternalPlayerEngine?> = mutableListOf()
     ): SubtitleStep = TrackSelectionResolver.subtitleStep(
@@ -108,6 +116,7 @@ class TrackSelectionResolverTest {
         carrySourceEngine = carrySourceEngine,
         usingMpv = usingMpv,
         sparseMpvSubtitleMetadata = sparse,
+        streamSubtitleUrls = streamSubtitleUrls,
         matchInternal = { _, engine -> seenEngine += engine; match }
     )
 
@@ -120,6 +129,9 @@ class TrackSelectionResolverTest {
         val off = subtitleStep(RememberedSubtitleSelection.Disabled, listOf(track(0, "eng")))
         assertEquals(SubtitleStep.Disable(reapply = false), off)
         assertFalse(off.keepsPending)
+
+        // No tracks listed yet: the engine may still turn one on.
+        assertTrue(subtitleStep(RememberedSubtitleSelection.Disabled, emptyList()).keepsPending)
     }
 
     @Test
@@ -193,18 +205,132 @@ class TrackSelectionResolverTest {
     }
 
     @Test
-    fun `addon subtitle - exact match only, await the list, else clear`() {
+    fun `addon subtitle - exact, same addon + language, any addon + language, variant flags, stream-provided, loading, no match`() {
         val wanted = RememberedSubtitleSelection.Addon(
             id = "os-7", url = "https://subs.example/os-7.srt", language = "en", addonName = "OpenSubtitles"
         )
-        val exact = addon("os-7", "en")
-        val sameLanguageOtherId = addon("os-8", "en")
-        val sameIdOtherAddon = addon("os-7", "en", addonName = "SubDL")
-
-        assertEquals(
-            SubtitleStep.AddonSelect(exact, keepUntilMpvConfirms = false),
-            subtitleStep(wanted, addonSubtitles = listOf(sameLanguageOtherId, sameIdOtherAddon, exact))
+        val wantedForced = RememberedSubtitleSelection.Addon(
+            id = "os-7-forced", url = "https://subs.example/os-7-forced.srt", language = "en", addonName = "OpenSubtitles"
         )
+        val exact = addon("os-7", "en")
+        val sameAddonSameLang = addon("os-8", "eng")
+        val sameAddonForced = addon("os-9", "en", label = "English Forced")
+        val otherAddonSameLang = addon("sd-1", "en", addonName = "SubDL")
+        val streamProvided = addon("st-1", "en", addonName = "Torrentio")
+        val french = addon("os-fr", "fr")
+
+        data class Case(
+            val name: String,
+            val selection: RememberedSubtitleSelection.Addon = wanted,
+            val pool: List<Subtitle>,
+            val loading: Boolean = false,
+            val streamUrls: Set<String> = emptySet(),
+            val expected: SubtitleStep
+        )
+
+        val cases = listOf(
+            Case(
+                name = "exact id wins over looser candidates",
+                pool = listOf(sameAddonSameLang, otherAddonSameLang, exact),
+                expected = SubtitleStep.AddonSelect(exact, keepUntilMpvConfirms = false)
+            ),
+            Case(
+                name = "same add-on + language beats another add-on",
+                pool = listOf(otherAddonSameLang, french, sameAddonSameLang),
+                expected = SubtitleStep.AddonSelect(sameAddonSameLang, keepUntilMpvConfirms = false)
+            ),
+            Case(
+                name = "any add-on in that language beats nothing",
+                pool = listOf(french, otherAddonSameLang),
+                expected = SubtitleStep.AddonSelect(otherAddonSameLang, keepUntilMpvConfirms = false)
+            ),
+            Case(
+                name = "forced pick prefers forced candidate in the same language",
+                selection = wantedForced,
+                pool = listOf(sameAddonSameLang, sameAddonForced),
+                expected = SubtitleStep.AddonSelect(sameAddonForced, keepUntilMpvConfirms = false)
+            ),
+            Case(
+                name = "non-forced pick prefers non-forced candidate over forced",
+                pool = listOf(sameAddonForced, sameAddonSameLang),
+                expected = SubtitleStep.AddonSelect(sameAddonSameLang, keepUntilMpvConfirms = false)
+            ),
+            Case(
+                name = "stream-provided subtitle loses to an add-on subtitle",
+                pool = listOf(streamProvided, otherAddonSameLang),
+                streamUrls = setOf(streamProvided.url),
+                expected = SubtitleStep.AddonSelect(otherAddonSameLang, keepUntilMpvConfirms = false)
+            ),
+            Case(
+                name = "stream-provided subtitle is used when no add-on has the language",
+                pool = listOf(streamProvided, french),
+                streamUrls = setOf(streamProvided.url),
+                expected = SubtitleStep.AddonSelect(streamProvided, keepUntilMpvConfirms = false)
+            ),
+            Case(
+                name = "exact match wins while list is still loading",
+                pool = listOf(exact),
+                loading = true,
+                expected = SubtitleStep.AddonSelect(exact, keepUntilMpvConfirms = false)
+            ),
+            Case(
+                name = "language tiers do not run while list is loading",
+                pool = listOf(sameAddonSameLang, otherAddonSameLang),
+                loading = true,
+                expected = SubtitleStep.AddonAwaitList
+            ),
+            Case(
+                name = "empty list awaits",
+                pool = emptyList(),
+                expected = SubtitleStep.AddonAwaitList
+            ),
+            Case(
+                name = "no match with list loaded gives AddonNoMatch",
+                pool = listOf(french),
+                expected = SubtitleStep.AddonNoMatch
+            ),
+            // A9 Y2-7 (round 2): some add-ons mark forced only in the label, and the remembered
+            // variant is read from the stored label. Without it a forced pick reads as full and the
+            // hard forced gate hands back a full track - the wrong-variant case this field closes.
+            Case(
+                name = "a forced pick tagged only in the label keeps its forced candidate",
+                selection = RememberedSubtitleSelection.Addon(
+                    id = "os-10",
+                    url = "https://subs.example/os-10.srt",
+                    language = "en",
+                    addonName = "OpenSubtitles",
+                    label = "English (Forced)"
+                ),
+                pool = listOf(sameAddonSameLang, sameAddonForced),
+                expected = SubtitleStep.AddonSelect(sameAddonForced, keepUntilMpvConfirms = false)
+            ),
+            Case(
+                name = "a forced pick tagged only in the label takes no full substitute",
+                selection = RememberedSubtitleSelection.Addon(
+                    id = "os-10",
+                    url = "https://subs.example/os-10.srt",
+                    language = "en",
+                    addonName = "OpenSubtitles",
+                    label = "English (Forced)"
+                ),
+                pool = listOf(sameAddonSameLang),
+                expected = SubtitleStep.AddonNoMatch
+            ),
+        )
+
+        for (case in cases) {
+            val actual = subtitleStep(
+                selection = case.selection,
+                addonSubtitles = case.pool,
+                addonSubtitlesLoading = case.loading,
+                streamSubtitleUrls = case.streamUrls
+            )
+            assertEquals(case.name, case.expected, actual)
+        }
+
+        assertTrue(SubtitleStep.AddonAwaitList.keepsPending)
+        assertFalse(SubtitleStep.AddonNoMatch.keepsPending)
+
         // Pending until MPV confirms: only a carry onto MPV.
         assertEquals(
             SubtitleStep.AddonSelect(exact, keepUntilMpvConfirms = true),
@@ -222,20 +348,6 @@ class TrackSelectionResolverTest {
             SubtitleStep.AddonSelect(exact, keepUntilMpvConfirms = false),
             subtitleStep(wanted, addonSubtitles = listOf(exact), carrySourceEngine = InternalPlayerEngine.MVP_PLAYER, usingMpv = false)
         )
-        // An exact match wins while the list is still loading.
-        assertEquals(
-            SubtitleStep.AddonSelect(exact, keepUntilMpvConfirms = false),
-            subtitleStep(wanted, addonSubtitles = listOf(exact), addonSubtitlesLoading = true)
-        )
-
-        val loading = subtitleStep(wanted, addonSubtitles = listOf(sameLanguageOtherId), addonSubtitlesLoading = true)
-        assertEquals(SubtitleStep.AddonAwaitList, loading)
-        assertTrue(loading.keepsPending)
-        assertEquals(SubtitleStep.AddonAwaitList, subtitleStep(wanted, addonSubtitles = emptyList()))
-
-        val noMatch = subtitleStep(wanted, addonSubtitles = listOf(sameLanguageOtherId, sameIdOtherAddon))
-        assertEquals(SubtitleStep.AddonNoMatch, noMatch)
-        assertFalse(noMatch.keepsPending)
     }
 
     @Test

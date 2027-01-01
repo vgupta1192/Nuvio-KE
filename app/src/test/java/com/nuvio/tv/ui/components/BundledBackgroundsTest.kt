@@ -1,5 +1,6 @@
 package com.nuvio.tv.ui.components
 
+import com.nuvio.tv.core.util.RealUiStrings
 import com.nuvio.tv.domain.model.LookAvatar
 import com.nuvio.tv.domain.model.ProfileBackgroundSelection
 import com.nuvio.tv.domain.model.ProfileLookEntry
@@ -30,6 +31,18 @@ class BundledBackgroundsTest {
         )
         assertEquals(BundledBackgrounds.all.size, BundledBackgrounds.bySlug.size)
         assertEquals(BundledBackgrounds.all.size, BundledBackgrounds.all.map { it.drawable }.toSet().size)
+    }
+
+    @Test
+    fun `names come from resources with today's English (Spec 192 T1b-2)`() {
+        assertEquals(
+            listOf("Ember", "Magenta", "Teal", "Gold", "Cobalt", "Violet", "Emerald", "Ruby"),
+            BundledBackgrounds.all.map { RealUiStrings.get(it.nameRes) }
+        )
+        assertEquals("Fox", RealUiStrings.get(BundledCreatures.bySlug.getValue("fox").nameRes))
+        assertEquals("Polar bear", RealUiStrings.get(BundledCreatures.bySlug.getValue("polar_bear").nameRes))
+        assertEquals("Space invader", RealUiStrings.get(BundledCreatures.bySlug.getValue("alien_monster").nameRes))
+        assertEquals(BundledCreatures.all.size, BundledCreatures.all.map { RealUiStrings.get(it.nameRes) }.toSet().size)
     }
 
     @Test

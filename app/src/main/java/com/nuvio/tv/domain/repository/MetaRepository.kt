@@ -11,10 +11,18 @@ interface MetaRepository {
         id: String
     ): Flow<NetworkResult<Meta>>
     
+    /**
+     * The first installed addon's meta for the title, asked in order. [sourceAddonBaseUrl]: the addon the
+     * caller's data came from; reaching it ends the lookup with [NetworkResult.SOURCE_SUFFICIENT_CODE],
+     * or as a retryable failure when an addon ahead of it failed.
+     * [alreadyAskedBaseUrl]: an addon whose [getMeta] for this title just failed; that answer is reused
+     * instead of asking it again.
+     */
     fun getMetaFromAllAddons(
         type: String,
         id: String,
-        sourceAddonBaseUrl: String? = null
+        sourceAddonBaseUrl: String? = null,
+        alreadyAskedBaseUrl: String? = null
     ): Flow<NetworkResult<Meta>>
 
     fun getMetaFromPrimaryAddon(

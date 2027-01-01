@@ -142,14 +142,27 @@ internal fun backupPreferences(values: Map<String, BackupValue>): Preferences =
 
 /**
  * [incoming] with the keys named in [keep] taken from [current] instead (R4: the target's excluded keys
- * survive the replace; a [keep] key [current] lacks is dropped, never taken from the backup).
+ * survive the replace; a [keep] key [current] lacks is dropped, never taken from the backup). [drop] keys, part of [keep],
+ * come from neither. A subtitle font every TV has wins over the target's, unless the target uses a phone-sent one
+ * ([BackupCatalog.fontTravels]).
  */
-internal fun withKeptKeys(incoming: Preferences, current: Preferences?, keep: Set<String>): Preferences {
+internal fun withKeptKeys(
+    incoming: Preferences,
+    current: Preferences?,
+    keep: Set<String>,
+    drop: Set<String> = emptySet()
+): Preferences {
     val out: MutablePreferences = incoming.toMutablePreferences()
-    for (key in incoming.asMap().keys) if (key.name in keep) out.remove(key)
+    // By name, not through a typed key: a backup may hold any type under it.
+    fun Preferences.fontId(): Any? = asMap().entries.firstOrNull { it.key.name == BackupCatalog.SUBTITLE_FONT_ID }?.value
+    val ownFont = current?.fontId()
+    val fontWins = BackupCatalog.fontTravels(incoming.fontId()) && (ownFont == null || BackupCatalog.fontTravels(ownFont))
+    for (key in incoming.asMap().keys) {
+        if (key.name in keep && !(fontWins && key.name == BackupCatalog.SUBTITLE_FONT_ID)) out.remove(key)
+    }
     current?.asMap()?.forEach { (key, value) ->
         @Suppress("UNCHECKED_CAST")
-        if (key.name in keep) out.putAll((key as Preferences.Key<Any>) to value)
+        if (key.name in keep && key.name !in drop && !(fontWins && key.name in BackupCatalog.subtitleFontKeys)) out.putAll((key as Preferences.Key<Any>) to value)
     }
     return out
 }
@@ -208,8 +221,8 @@ internal data class RestoreMarker(
 
 /** What the last restore did, for the screen after the restart (one-shot). */
 sealed interface RestoreNotice {
-    /** Applied. [skippedProfiles]: ticked backup profiles with no match by then; [photosSkipped]: over My photos' cap. */
-    data class Done(val skippedProfiles: List<String>, val photosSkipped: Int) : RestoreNotice
+    /** Applied. [skippedProfiles]: ticked backup profiles with no match by then; [photosSkipped], [posterPhotosSkipped]: over their cap in My photos. */
+    data class Done(val skippedProfiles: List<String>, val photosSkipped: Int, val posterPhotosSkipped: Int = 0) : RestoreNotice
 
     /** Stopped part-way (an error, or a second cut-off run): some parts may be restored; the safety copy undoes it. */
     data object StoppedPartWay : RestoreNotice
@@ -225,6 +238,7 @@ private val NOTICE_OUTCOME = stringPreferencesKey("outcome")
 private val NOTICE_SKIPPED_COUNT = intPreferencesKey("skipped_count")
 private fun noticeSkipped(i: Int) = stringPreferencesKey("skipped_$i")
 private val NOTICE_PHOTOS_SKIPPED = intPreferencesKey("photos_skipped")
+private val NOTICE_POSTER_PHOTOS_SKIPPED = intPreferencesKey("poster_photos_skipped")
 
 internal fun RestoreNotice.toPreferences(): Preferences = mutablePreferencesOf().apply {
     this[NOTICE_OUTCOME] = when (this@toPreferences) {
@@ -238,6 +252,7 @@ internal fun RestoreNotice.toPreferences(): Preferences = mutablePreferencesOf()
         this[NOTICE_SKIPPED_COUNT] = skippedProfiles.size
         skippedProfiles.forEachIndexed { i, name -> this[noticeSkipped(i)] = name }
         this[NOTICE_PHOTOS_SKIPPED] = photosSkipped
+        this[NOTICE_POSTER_PHOTOS_SKIPPED] = posterPhotosSkipped
     }
 }
 
@@ -263,6 +278,7 @@ internal fun restoreNoticeOf(prefs: Preferences): RestoreNotice? = when (prefs[N
     "done" -> RestoreNotice.Done(
         (0..<(prefs[NOTICE_SKIPPED_COUNT] ?: 0).coerceIn(0, BackupLimits.MAX_PROFILES)).mapNotNull { prefs[noticeSkipped(it)] },
         prefs[NOTICE_PHOTOS_SKIPPED] ?: 0,
+        prefs[NOTICE_POSTER_PHOTOS_SKIPPED] ?: 0,
     )
     "stopped" -> RestoreNotice.StoppedPartWay
     "discarded" -> RestoreNotice.Discarded

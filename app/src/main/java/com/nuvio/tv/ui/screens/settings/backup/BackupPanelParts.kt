@@ -1,5 +1,6 @@
 package com.nuvio.tv.ui.screens.settings.backup
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -35,9 +36,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.requireLayoutCoordinates
+import androidx.compose.ui.relocation.BringIntoViewModifierNode
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -52,6 +60,7 @@ import com.nuvio.tv.ui.components.marquee.MarqueePanelActions
 import com.nuvio.tv.ui.components.marquee.MarqueeSidePanelDialog
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import kotlin.math.roundToInt
 
 /**
  * Sizes of the backup panels' own parts (sandbox spec-101-backup-and-restore v12, `.b1*` classes, in
@@ -87,7 +96,9 @@ internal object BackupDims {
 
 /**
  * A backup side panel (`.l8p`): [eyebrow] and its rule, [content] scrolling under it, [actions] pinned
- * at the bottom. Back calls [onDismiss]; [initialFocus] takes focus when the window is up.
+ * at the bottom. Back calls [onDismiss]; [initialFocus] takes focus when the window is up. [scroll] is the
+ * content's, for [scrollsToTopOnFocus]. [lastRow] is where Up from the buttons goes: a row scrolled out below is level
+ * with them, so the search for the nearest one above would not find it.
  */
 @Composable
 internal fun BackupPanelFrame(
@@ -95,6 +106,8 @@ internal fun BackupPanelFrame(
     onDismiss: () -> Unit,
     initialFocus: FocusRequester?,
     actions: @Composable () -> Unit,
+    scroll: ScrollState = rememberScrollState(),
+    lastRow: FocusRequester? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val marquee = NuvioTheme.marquee
@@ -109,11 +122,37 @@ internal fun BackupPanelFrame(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(scroll),
             verticalArrangement = Arrangement.spacedBy(BackupDims.listGap),
             content = content,
         )
-        MarqueePanelActions { actions() }
+        Box(if (lastRow != null) Modifier.focusProperties { up = lastRow } else Modifier) {
+            MarqueePanelActions { actions() }
+        }
+    }
+}
+
+/**
+ * For the first row under a panel's plain lines, a direct child of the content [scroll] moves: its focus scrolls to
+ * the top, since the lines take no focus and nothing else would bring them back (Spec 212 D13). Only as far as the
+ * row stays whole on screen, when the lines are longer than the panel.
+ */
+internal fun Modifier.scrollsToTopOnFocus(scroll: ScrollState): Modifier = this then ScrollsToTopElement(scroll)
+
+private data class ScrollsToTopElement(val scroll: ScrollState) : ModifierNodeElement<ScrollsToTopNode>() {
+    override fun create() = ScrollsToTopNode(scroll)
+    override fun update(node: ScrollsToTopNode) {
+        node.scroll = scroll
+    }
+}
+
+/** Answers the row's own request instead of passing it on: the inherited spec would centre the row. */
+private class ScrollsToTopNode(var scroll: ScrollState) : Modifier.Node(), BringIntoViewModifierNode {
+    override suspend fun bringIntoView(childCoordinates: LayoutCoordinates, boundsProvider: () -> Rect?) {
+        if (!isAttached) return
+        val row = requireLayoutCoordinates()
+        val bottom = (row.positionInParent().y + row.size.height).roundToInt()
+        scroll.animateScrollTo((bottom - scroll.viewportSize).coerceAtLeast(0))
     }
 }
 

@@ -58,6 +58,7 @@ import com.nuvio.tv.ui.components.marquee.TMDB_MARK
 import com.nuvio.tv.ui.components.marquee.formatRatingScore
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.isoDisplayNames
 import com.nuvio.tv.ui.util.localizedGenreLabel
 import java.util.Locale
@@ -150,7 +151,7 @@ private fun AboutStory(meta: Meta, eyebrow: String, accent: () -> Color, modifie
         MarqueeEyebrow(text = stringResource(R.string.detail_about_eyebrow, eyebrow), accent = accent)
         Text(
             text = meta.name,
-            style = styles.blockTitle,
+            style = styles.blockTitle.forContent(),
             color = NuvioPrimitives.white,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
@@ -167,7 +168,7 @@ private fun AboutStory(meta: Meta, eyebrow: String, accent: () -> Color, modifie
         meta.description?.trim()?.takeIf { it.isNotBlank() }?.let {
             Text(
                 text = it,
-                style = styles.bodyLong,
+                style = styles.bodyLong.forContent(),
                 color = marquee.onImageBody,
                 modifier = Modifier.padding(top = gap)
             )
@@ -311,7 +312,7 @@ private fun AboutFacts(
                 group.forEach { person ->
                     AboutChip(
                         text = person.name,
-                        role = person.role,
+                        role = castRoleLabel(person.role),
                         onClick = if (person.tmdbId != null) ({ onPersonClick(person) }) else null,
                         modifier = focusFor(person)
                     )
@@ -538,7 +539,7 @@ private fun AboutCollectionRow(
                         .background(marquee.glassFill)
                 )
                 Column {
-                    Text(text = name, style = NuvioTheme.textStyles.meta, fontWeight = FontWeight.SemiBold, color = NuvioPrimitives.white)
+                    Text(text = name, style = NuvioTheme.textStyles.meta.forContent(), fontWeight = FontWeight.SemiBold, color = NuvioPrimitives.white)
                     Text(
                         text = if (onOpen != null) stringResource(R.string.detail_about_collection_detail, summary) else summary,
                         style = NuvioTheme.textStyles.meta,

@@ -5,6 +5,7 @@ import com.nuvio.tv.livetv.ui.Lineup
 import com.nuvio.tv.livetv.ui.LiveTvModel
 import com.nuvio.tv.livetv.ui.search.LiveChannelSearch.Tier
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Spec 111 D8: search looks through every listable channel of the lineup, by shown name and number. */
@@ -49,5 +50,22 @@ class LiveChannelSearchIndexTest {
         val byName = index.search("news").single()
         assertEquals("News", "Sky News".substring(LiveChannelSearchIndex.highlight(byName)))
         assertEquals(0..<2, LiveChannelSearchIndex.highlight(index.search("50").single()))
+    }
+
+    @Test
+    fun `a name in another script finds its channel, after shown names and with nothing marked (Spec 220 X3-07)`() {
+        val jazeera = ch("a", "Al Jazeera").copy(altNames = listOf("Aljazeera Channel", "\u0627\u0644\u062C\u0632\u064A\u0631\u0629"))
+        val mubasher = ch("b", "\u0627\u0644\u062C\u0632\u064A\u0631\u0629 \u0645\u0628\u0627\u0634\u0631")
+        val index = LiveChannelSearchIndex(Lineup(listOf(jazeera, mubasher), emptyMap(), emptyList(), emptyMap(), emptyMap()))
+        val hits = index.search("\u0627\u0644\u062C\u0632\u06CC\u0631")
+        assertEquals(listOf("b" to Tier.PREFIX, "a" to Tier.NATIVE_NAME), hits.map { it.item.key to it.tier })
+        assertTrue(LiveChannelSearchIndex.highlight(hits[1]).isEmpty())
+        // Other Latin names stay out: rows would match on words nobody sees.
+        assertEquals(emptyList<String>(), index.search("aljazeera").map { it.item.key })
+        // Nor does the Latin or digit part of a native name answer a Latin or digits query.
+        val mixed = ch("c", "Channel Nine").copy(altNames = listOf("\u0642\u0646\u0627\u0629 HD 9"))
+        val other = LiveChannelSearchIndex(Lineup(listOf(mixed), emptyMap(), emptyList(), emptyMap(), emptyMap()))
+        assertEquals(emptyList<String>(), (other.search("hd") + other.search("9")).map { it.item.key })
+        assertEquals(listOf("c"), other.search("\u0642\u0646\u0627\u0629 hd").map { it.item.key })
     }
 }

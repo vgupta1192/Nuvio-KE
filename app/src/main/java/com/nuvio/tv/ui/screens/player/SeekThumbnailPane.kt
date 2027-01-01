@@ -58,6 +58,7 @@ import com.nuvio.tv.ui.util.formatPlaybackClock
 import kotlin.math.max
 import kotlin.math.roundToInt
 import com.nuvio.tv.core.player.PlayerUiState
+import com.nuvio.tv.data.local.OsdControlsLayout
 
 /** How long the preview bubble lingers after the last preview input before dismissing. */
 private const val PREVIEW_THUMB_LINGER_MS = 3_000L
@@ -119,7 +120,14 @@ fun SeekPreviewBubbleHost(
         Column(
             modifier = Modifier
                 .align(Alignment.BottomStart)
-                .padding(bottom = if (osdVisible) osd.previewBottomControls else osd.previewBottomHidden)
+                .padding(
+                    bottom = when {
+                        !osdVisible -> osd.previewBottomHidden
+                        // Spec 173 D11: Minimal's bar sits lower; the bubble keeps its place over it.
+                        uiState.osdControlsLayout == OsdControlsLayout.MINIMAL -> osd.minimalPreviewBottomControls
+                        else -> osd.previewBottomControls
+                    }
+                )
                 // Full width, the bubble placed (absolute, as the LTR bar) centred on the playhead.
                 .layout { measurable, constraints ->
                     val bubble = measurable.measure(constraints.copy(minWidth = 0))

@@ -30,7 +30,7 @@ import com.nuvio.tv.domain.model.Stream
  * Selection logic lives in StreamAutoPlaySelector and StreamQualityRank. This
  * assembles arguments and applies the candidate filters every auto-play path
  * shares: the failure store's exclusions and demotions (Spec 65 P5), the
- * uncached-row demotion (Spec 86 R7), the stream limit's hidden set, the identity
+ * uncached-row demotion (Spec 86 R7), the P2P consent (Spec 165 S1), the stream limit's hidden set, the identity
  * guard (Spec 65 P3) and the software-decode skip (Spec 65 P8), so manual picks
  * (which never come through here) are untouched.
  *
@@ -63,6 +63,12 @@ object AutoPlaySelection {
          * it, so no path through [select] can skip the limit.
          */
         val hiddenKeys: Set<String>,
+        /**
+         * TorrentSettings.p2pEnabled as of this rank (Spec 165 S1): off, a torrent row (needs TorrServer) is never
+         * auto-selected, so auto-play falls back to the list instead of opening the P2P consent dialog. No
+         * default, as [hiddenKeys]: every caller reads it.
+         */
+        val p2pEnabled: Boolean,
         /**
          * What was asked for (Spec 65 P3): candidates [ContentIdentityGuard] rejects are never
          * auto-selected. Null = no identity check. Not part of a prefetch snapshot's match: the
@@ -102,6 +108,7 @@ object AutoPlaySelection {
                 preferredBingeGroup: String?,
                 failures: FailureSnapshot,
                 hiddenKeys: Set<String>,
+                p2pEnabled: Boolean,
                 identity: ContentIdentity? = null,
                 filmSizeFloors: Boolean = identity?.film == true,
                 continuation: ContinuationTarget? = null,
@@ -116,6 +123,7 @@ object AutoPlaySelection {
                 preferredBingeGroup = preferredBingeGroup,
                 failures = failures,
                 hiddenKeys = hiddenKeys,
+                p2pEnabled = p2pEnabled,
                 identity = identity,
                 filmSizeFloors = filmSizeFloors,
                 continuation = continuation,
@@ -176,12 +184,19 @@ object AutoPlaySelection {
         )
     }
 
-    /** [streams] less failure exclusions, hidden keys and identity rejections: what [select] ranks. */
+    /**
+     * [streams] less torrent rows while P2P is off, failure exclusions, hidden keys and identity
+     * rejections: what [select] ranks.
+     */
     internal fun candidates(streams: List<Stream>, inputs: Inputs): List<Stream> {
         val identity = inputs.identity
         val failures = inputs.failures
-        if (failures.excluded.isEmpty() && inputs.hiddenKeys.isEmpty() && identity == null) return streams
-        val allowed = streams.filterNot { it.limitKey() in inputs.hiddenKeys || failures.excludes(it) }
+        if (inputs.p2pEnabled && failures.excluded.isEmpty() && inputs.hiddenKeys.isEmpty() && identity == null) {
+            return streams
+        }
+        val allowed = streams.filterNot {
+            !isP2pPermitted(it, inputs.p2pEnabled) || it.limitKey() in inputs.hiddenKeys || failures.excludes(it)
+        }
         if (identity == null) return allowed
         val rejected = ContentIdentityGuard.rejections(allowed, identity)
         // Every rejection is logged so the guard's false-positive rate is measurable (Spec 65 P3);

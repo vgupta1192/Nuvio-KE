@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -80,6 +81,7 @@ import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -102,33 +104,40 @@ import androidx.tv.material3.IconButton
 import androidx.tv.material3.IconButtonDefaults
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
+import com.nuvio.tv.ui.components.marquee.MarqueeLogoImage
 import com.nuvio.tv.ui.components.marquee.MarqueeTechBadge
+import com.nuvio.tv.ui.components.marquee.MarqueeToastHost
+import com.nuvio.tv.ui.components.marquee.rememberMarqueeLongPress
+import com.nuvio.tv.ui.components.marquee.rememberMarqueeToastState
 import com.nuvio.tv.core.player.AspectMode
 import com.nuvio.tv.core.player.allowedSwitchTarget
 import com.nuvio.tv.core.player.manualEngineSwitchTarget
 import com.nuvio.tv.core.player.PlaybackChapter
 import com.nuvio.tv.data.local.InternalPlayerEngine
+import com.nuvio.tv.data.local.OsdControlsLayout
 import com.nuvio.tv.ui.components.marquee.SUFFIX_ALPHA
 import com.nuvio.tv.ui.components.marquee.drawFillGlow
 import com.nuvio.tv.ui.components.rememberRawSvgPainter
 import com.nuvio.tv.ui.theme.NuvioMarqueeOsdTokens
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.formatPlaybackClock
 import com.nuvio.tv.ui.util.localizeEpisodeTitle
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
 import java.util.Date
 import kotlinx.coroutines.delay
-import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import com.nuvio.tv.core.player.PlayerEvent
 import com.nuvio.tv.core.player.PlayerScrubRates
 import com.nuvio.tv.core.player.PlayerUiState
+import com.nuvio.tv.core.player.SleepTimerState
+import com.nuvio.tv.ui.components.SleepTimerIcon
 import com.nuvio.tv.core.player.PostPlayMode
 
 // OSD show/hide: fade 200 + transport row rise 16 dp (Marquee spec §Motion).
-private const val OSD_FADE_MS = 200
+internal const val OSD_FADE_MS = 200
 private val ROW_RISE = 16.dp
 private const val TOP_BAND_FADE_MS = 150
 
@@ -139,9 +148,13 @@ private const val TIMES_ALPHA = 0.90f
 
 /**
  * Player OSD in Marquee (wave U3b; sandbox `u3-player-osd-marquee` v5, Marquee spec §Player OSD).
- * Top band: title + episode line (start), tech badges centred, clock + "Ends at" (end). Bottom
- * block: More tray (when open), seek bar, elapsed/remaining, one centred transport row with
- * Previous / Next pinned to its ends (Spec 45). Focus: play/pause by default (PlayerScreen requests
+ * Minimal (Spec 173 D1/D3, `osdControlsLayout`): see OsdBottomBlock; [rowEntryFocusRequester] is
+ * its row's entry (Up from the bar; Down from the skip pill or post-play card). Centred below.
+ * Top band: title (logo or text, Spec 173) + episode line (start), tech badges centred, clock +
+ * "Ends at" (end). Bottom block: More tray (when open), seek bar, elapsed/remaining, the transport
+ * row with Play pinned on the screen centre and its groups either side (Spec 173 D1), Previous /
+ * Next pinned to the edges (Spec 45). [seekBarUpFocusRequester]: the skip pill or post-play card,
+ * reached by Up from the bar (Centred) or from the icon row (Minimal). Focus: play/pause by default (PlayerScreen requests
  * it); Left from the first centre button reaches Previous, Right from More reaches Next; Up from
  * the row goes to the seek bar; Down from it hides the controls; the bar's Up goes to the tray while it is open, else to
  * [seekBarUpFocusRequester] (skip pill, else post-play card), else stays; the tray takes focus on
@@ -160,12 +173,18 @@ internal fun PlayerOsd(
     moreFocusRequester: FocusRequester,
     episodesButtonFocusRequester: FocusRequester,
     sourcesButtonFocusRequester: FocusRequester,
+    previousFocusRequester: FocusRequester,
+    nextFocusRequester: FocusRequester,
+    rowEntryFocusRequester: FocusRequester,
     seekBarUpFocusRequester: FocusRequester?,
     trayOpenOn: TrayPill?,
     onPlayPause: () -> Unit,
     onSeekBack: () -> Unit,
     onSeekForward: () -> Unit,
     onShowSubtitles: () -> Unit,
+    onHoldSubtitles: () -> Unit,
+    onSubtitleHoldNoticeShown: () -> Unit,
+    hideSourceNames: Boolean,
     onShowAudio: () -> Unit,
     onShowEpisodes: () -> Unit,
     onShowSources: () -> Unit,
@@ -173,6 +192,7 @@ internal fun PlayerOsd(
     onCloseTray: () -> Unit,
     onStartOver: () -> Unit,
     onShowSpeed: () -> Unit,
+    onShowSleepTimer: () -> Unit,
     onShowChapters: () -> Unit,
     onToggleAspect: () -> Unit,
     onToggleStats: () -> Unit,
@@ -181,8 +201,16 @@ internal fun PlayerOsd(
     onPlayNextEpisode: () -> Unit,
     onPlayPreviousEpisode: () -> Unit,
     onInteraction: () -> Unit,
-    onHideControls: () -> Unit
+    onHideControls: () -> Unit,
+    /** The bottom of the title, badges and clock, in px from the top of the screen. */
+    onTopBandHeight: (Int) -> Unit,
+    /** The viewer's picked logo (Spec 224), drawn instead of the state's own, which follows if it fails. */
+    pickedLogo: String? = null
 ) {
+    // Spec 173: held out here, since the AnimatedVisibility below disposes the title on every hide;
+    // a logo that failed stays text for that URL instead of refetching on each show.
+    var logoFailed by remember(uiState.logo, pickedLogo) { mutableStateOf(false) }
+    val onLogoError = { logoFailed = true }
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(tween(OSD_FADE_MS)),
@@ -200,11 +228,19 @@ internal fun PlayerOsd(
             OsdTopBand(
                 uiState = uiState,
                 viewModel = viewModel,
-                modifier = Modifier.align(Alignment.TopStart)
+                pickedLogo = pickedLogo,
+                logoFailed = logoFailed,
+                onLogoError = onLogoError,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .onSizeChanged { onTopBandHeight(it.height) }
             )
-            // Seek bar, times and transport stay LTR in every locale (as built).
+            // Seek bar, times and transport stay LTR in every locale (as built); the More tray and
+            // Minimal's title + icon row take the app direction back (Spec 192 D19 MT2/MO2).
+            val appDirection = LocalLayoutDirection.current
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                 OsdBottomBlock(
+                    appDirection = appDirection,
                     uiState = uiState,
                     viewModel = viewModel,
                     accent = accent,
@@ -214,12 +250,17 @@ internal fun PlayerOsd(
                     moreFocusRequester = moreFocusRequester,
                     episodesButtonFocusRequester = episodesButtonFocusRequester,
                     sourcesButtonFocusRequester = sourcesButtonFocusRequester,
+                    previousFocusRequester = previousFocusRequester,
+                    nextFocusRequester = nextFocusRequester,
                     seekBarUpFocusRequester = seekBarUpFocusRequester,
                     trayOpenOn = trayOpenOn,
                     onPlayPause = onPlayPause,
                     onSeekBack = onSeekBack,
                     onSeekForward = onSeekForward,
                     onShowSubtitles = onShowSubtitles,
+                    onHoldSubtitles = onHoldSubtitles,
+                    onSubtitleHoldNoticeShown = onSubtitleHoldNoticeShown,
+                    hideSourceNames = hideSourceNames,
                     onShowAudio = onShowAudio,
                     onShowEpisodes = onShowEpisodes,
                     onShowSources = onShowSources,
@@ -227,6 +268,7 @@ internal fun PlayerOsd(
                     onCloseTray = onCloseTray,
                     onStartOver = onStartOver,
                     onShowSpeed = onShowSpeed,
+                    onShowSleepTimer = onShowSleepTimer,
                     onShowChapters = onShowChapters,
                     onToggleAspect = onToggleAspect,
                     onToggleStats = onToggleStats,
@@ -236,6 +278,10 @@ internal fun PlayerOsd(
                     onPlayPreviousEpisode = onPlayPreviousEpisode,
                     onInteraction = onInteraction,
                     onHideControls = onHideControls,
+                    rowEntryFocusRequester = rowEntryFocusRequester,
+                    pickedLogo = pickedLogo,
+                    logoFailed = logoFailed,
+                    onLogoError = onLogoError,
                     modifier = Modifier.align(Alignment.BottomCenter)
                 )
             }
@@ -275,16 +321,20 @@ private fun OsdScrims() {
  * Title block at the start, badges centred, clock at the end. The title ends `titleEndGap` before
  * the badges or the clock (how it fits: [OsdTitleBlock]). With the
  * stats panel open (top start) the title and badges hide (they would sit under it; it shows the
- * same facts); the clock stays.
+ * same facts); the clock stays. Minimal (Spec 173 D3) draws the title in the bottom block instead.
  */
 @Composable
 private fun OsdTopBand(
     uiState: PlayerUiState,
     viewModel: PlayerViewModel,
+    pickedLogo: String?,
+    logoFailed: Boolean,
+    onLogoError: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val osd = NuvioTheme.marquee.osd
     val statsOpen = uiState.showPlaybackStatsOverlay
+    val showTitle = !statsOpen && uiState.osdControlsLayout == OsdControlsLayout.CENTRED
     val showBadges = uiState.osdTechBadges.isNotEmpty() && !statsOpen
     val showClock = uiState.osdClockEnabled && !uiState.showDisplayModeInfo
     val safe = NuvioTheme.layout.tvSafeHorizontal
@@ -292,11 +342,11 @@ private fun OsdTopBand(
         contents = listOf(
             {
                 AnimatedVisibility(
-                    visible = !statsOpen,
+                    visible = showTitle,
                     enter = fadeIn(tween(TOP_BAND_FADE_MS)),
                     exit = fadeOut(tween(TOP_BAND_FADE_MS))
                 ) {
-                    OsdTitleBlock(uiState)
+                    OsdTitleBlock(uiState, pickedLogo, logoFailed, onLogoError)
                 }
             },
             {
@@ -345,9 +395,22 @@ private fun OsdTopBand(
     }
 }
 
-/** Text title (Q3): series name + "S1 E3 · Episode", or the movie title + its year. */
+/**
+ * Title (Q3): series name + "S1 E3 · Episode", or the movie title + its year. Spec 173: with Title
+ * on controls = Logo and a logo that loads, the logo (sized to the image, inside the
+ * `titleLogoMax*` box) replaces the name; else the name as text, also once the logo failed
+ * ([logoFailed], held by PlayerOsd). The logo has no size until it decodes: on a title's first
+ * load the episode line settles once (accepted, Spec 173 S1 review). [minimal] (D3): the line
+ * first, then the logo (in the `minimalLogoMax*` box) or the name under it.
+ */
 @Composable
-private fun OsdTitleBlock(uiState: PlayerUiState) {
+private fun OsdTitleBlock(
+    uiState: PlayerUiState,
+    pickedLogo: String?,
+    logoFailed: Boolean,
+    onLogoError: () -> Unit,
+    minimal: Boolean = false
+) {
     val marquee = NuvioTheme.marquee
     val season = uiState.currentSeason
     val episode = uiState.currentEpisode
@@ -371,23 +434,56 @@ private fun OsdTitleBlock(uiState: PlayerUiState) {
         TextAutoSize.StepBased(minFontSize = minFontSize, maxFontSize = titleStyle.fontSize, stepSize = 1.sp)
     }
     val fitStyle = remember(titleStyle) { titleStyle.withProportionalLineHeight() }
-    Column {
-        BasicText(
-            text = title,
-            style = fitStyle,
-            color = { NuvioPrimitives.white },
-            autoSize = autoSize,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
-        )
-        if (line != null) {
-            Text(
-                text = line,
-                style = NuvioTheme.textStyles.meta,
-                color = marquee.onImage2,
-                maxLines = 1,
+    val ownLogo = uiState.logo?.takeIf { it.isNotBlank() }
+    val logoUrl = (pickedLogo ?: ownLogo)?.takeIf { uiState.osdTitleLogo && !logoFailed }
+    val osd = marquee.osd
+    val name = @Composable {
+        if (logoUrl != null) {
+            MarqueeLogoImage(
+                logoUrl = logoUrl,
+                contentDescription = title,
+                logoHeight = if (minimal) osd.minimalLogoMaxHeight else osd.titleLogoMaxHeight,
+                logoMaxWidth = if (minimal) osd.minimalLogoMaxWidth else osd.titleLogoMaxWidth,
+                onError = onLogoError,
+                hug = true,
+                trimAlpha = true,
+                picked = pickedLogo != null,
+                fallbackUrl = ownLogo
+            )
+        } else {
+            BasicText(
+                text = title,
+                style = fitStyle.forContent(),
+                color = { NuvioPrimitives.white },
+                autoSize = autoSize,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+    val lineText = @Composable { text: String ->
+        Text(
+            text = text,
+            style = NuvioTheme.textStyles.meta,
+            color = marquee.onImage2,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+    Column {
+        if (minimal) {
+            if (line != null) {
+                lineText(line)
+                Spacer(modifier = Modifier.height(osd.titleLogoGap))
+            }
+            name()
+        } else {
+            // As built: the gap only under a logo; the text title sits right on its line.
+            name()
+            if (line != null) {
+                if (logoUrl != null) Spacer(modifier = Modifier.height(osd.titleLogoGap))
+                lineText(line)
+            }
         }
     }
 }
@@ -422,10 +518,7 @@ internal fun OsdClockHost(viewModel: PlayerViewModel, playbackSpeed: Float) {
         }
     }
 
-    val effectiveSpeed = playbackSpeed.takeIf { it > 0f } ?: 1f
-    val remainingMediaMs = (playbackTimeline.duration - playbackTimeline.currentPosition).coerceAtLeast(0L)
-    val remainingMs = ceil(remainingMediaMs.toDouble() / effectiveSpeed.toDouble()).toLong()
-    val endTimeText = if (playbackTimeline.duration > 0L) timeFormatter.format(Date(nowMs + remainingMs)) else "--:--"
+    val endTimeText = endsAtMs(playbackTimeline, playbackSpeed, nowMs)?.let { timeFormatter.format(Date(it)) } ?: "--:--"
 
     Column(horizontalAlignment = Alignment.End) {
         Text(
@@ -445,6 +538,7 @@ internal fun OsdClockHost(viewModel: PlayerViewModel, playbackSpeed: Float) {
 
 @Composable
 private fun OsdBottomBlock(
+    appDirection: LayoutDirection,
     uiState: PlayerUiState,
     viewModel: PlayerViewModel,
     accent: () -> Color,
@@ -454,12 +548,17 @@ private fun OsdBottomBlock(
     moreFocusRequester: FocusRequester,
     episodesButtonFocusRequester: FocusRequester,
     sourcesButtonFocusRequester: FocusRequester,
+    previousFocusRequester: FocusRequester,
+    nextFocusRequester: FocusRequester,
     seekBarUpFocusRequester: FocusRequester?,
     trayOpenOn: TrayPill?,
     onPlayPause: () -> Unit,
     onSeekBack: () -> Unit,
     onSeekForward: () -> Unit,
     onShowSubtitles: () -> Unit,
+    onHoldSubtitles: () -> Unit,
+    onSubtitleHoldNoticeShown: () -> Unit,
+    hideSourceNames: Boolean,
     onShowAudio: () -> Unit,
     onShowEpisodes: () -> Unit,
     onShowSources: () -> Unit,
@@ -467,6 +566,7 @@ private fun OsdBottomBlock(
     onCloseTray: () -> Unit,
     onStartOver: () -> Unit,
     onShowSpeed: () -> Unit,
+    onShowSleepTimer: () -> Unit,
     onShowChapters: () -> Unit,
     onToggleAspect: () -> Unit,
     onToggleStats: () -> Unit,
@@ -476,16 +576,24 @@ private fun OsdBottomBlock(
     onPlayPreviousEpisode: () -> Unit,
     onInteraction: () -> Unit,
     onHideControls: () -> Unit,
+    rowEntryFocusRequester: FocusRequester,
+    pickedLogo: String?,
+    logoFailed: Boolean,
+    onLogoError: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val osd = NuvioTheme.marquee.osd
     val safe = NuvioTheme.layout.tvSafeHorizontal
+    val minimal = uiState.osdControlsLayout == OsdControlsLayout.MINIMAL
     val trayOpen = uiState.showMoreDialog
     val trayFirstFocusRequester = remember { FocusRequester() }
+    // What sits above the OSD's focus path: the tray while it is open, else the skip pill or the
+    // post-play card (Up from Centred's bar, from Minimal's row).
+    val aboveFocusRequester = if (trayOpen) trayFirstFocusRequester else seekBarUpFocusRequester
     val traySpeedFocusRequester = remember { FocusRequester() }
+    val traySleepFocusRequester = remember { FocusRequester() }
     val hasChaptersPill = uiState.chapters.isNotEmpty()
     val trayChaptersFocusRequester = remember { FocusRequester() }
-    val hasSubtitleControl = uiState.subtitleTracks.isNotEmpty() || uiState.addonSubtitles.isNotEmpty()
     val subtitleOn = uiState.selectedSubtitleTrackIndex >= 0 || uiState.selectedAddonSubtitle != null
     val hasAudioControl = uiState.audioTracks.isNotEmpty()
     val hasEpisodeContext = uiState.currentSeason != null && uiState.currentEpisode != null
@@ -500,18 +608,16 @@ private fun OsdBottomBlock(
     val showPreviousEpisode = uiState.previousEpisode?.hasAired == true &&
         !uiState.playbackEnded &&
         uiState.postPlayMode?.blocksNaturalCompletion() != true
-    val previousFocusRequester = remember { FocusRequester() }
-    val nextFocusRequester = remember { FocusRequester() }
     // An edge button that leaves while focused (S1 E1 reached, a Next search starting, natural end)
-    // hands focus to play/pause. Decided here, before the node detaches, since detaching may
-    // report the focus loss first.
+    // hands focus to play/pause (Minimal: the seek bar). Decided here, before the node detaches,
+    // since detaching may report the focus loss first.
     var previousFocused by remember { mutableStateOf(false) }
     var nextFocused by remember { mutableStateOf(false) }
     if ((previousFocused && !showPreviousEpisode) || (nextFocused && !showNextEpisode)) {
         SideEffect {
             previousFocused = false
             nextFocused = false
-            runCatching { playPauseFocusRequester.requestFocus() }
+            runCatching { (if (minimal) seekBarFocusRequester else playPauseFocusRequester).requestFocus() }
         }
     }
     // Keyed on the open state, not on the tray entering composition: reopening during the exit
@@ -520,20 +626,22 @@ private fun OsdBottomBlock(
         if (trayOpen) {
             when (trayOpenOn) {
                 TrayPill.SPEED -> traySpeedFocusRequester
+                TrayPill.SLEEP -> traySleepFocusRequester
                 TrayPill.CHAPTERS -> if (hasChaptersPill) trayChaptersFocusRequester else trayFirstFocusRequester
                 null -> trayFirstFocusRequester
             }.requestFocusAfterFrames()
         }
     }
 
-    // Row and edge buttons: Up to the seek bar, Down hides the controls.
+    // Centred: row and edge buttons go Up to the seek bar; Down hides the controls.
     val rowFocus = Modifier
         .focusProperties { up = seekBarFocusRequester }
         .onPreviewKeyEvent { event ->
             if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
                 event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN
             ) {
-                onHideControls()
+                // Once per press: a Down still held from the seek bar or the hidden controls stays here.
+                if (event.nativeKeyEvent.repeatCount == 0) onHideControls()
                 true
             } else {
                 false
@@ -541,43 +649,220 @@ private fun OsdBottomBlock(
         }
         .onFocusChanged { if (it.isFocused) onInteraction() }
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(bottom = osd.bottomInset)
-    ) {
+    // The buttons both layouts share; each takes its layout's focus modifier.
+    val subtitlesButton = @Composable { focus: Modifier ->
+        OsdIconButton(
+            painter = rememberVectorPainter(Icons.Filled.ClosedCaption),
+            contentDescription = stringResource(R.string.cd_subtitles),
+            onClick = onShowSubtitles,
+            onHold = onHoldSubtitles,
+            modifier = focus,
+            dot = if (subtitleOn) accent else null
+        )
+    }
+    val audioButton = @Composable { focus: Modifier ->
+        OsdIconButton(
+            painter = rememberVectorPainter(Icons.AutoMirrored.Filled.VolumeUp),
+            contentDescription = stringResource(R.string.cd_audio_tracks),
+            onClick = onShowAudio,
+            modifier = focus
+        )
+    }
+    val episodesButton = @Composable { focus: Modifier ->
+        OsdIconButton(
+            painter = rememberRawSvgPainter(R.raw.ic_player_episodes, osd.iconSize),
+            contentDescription = stringResource(R.string.player_pill_episodes),
+            onClick = onShowEpisodes,
+            modifier = Modifier.focusRequester(episodesButtonFocusRequester).then(focus)
+        )
+    }
+    val sourcesButton = @Composable { focus: Modifier ->
+        OsdIconButton(
+            painter = rememberVectorPainter(Icons.Filled.Cloud),
+            contentDescription = stringResource(R.string.cd_sources),
+            onClick = onShowSources,
+            modifier = Modifier.focusRequester(sourcesButtonFocusRequester).then(focus)
+        )
+    }
+    val moreButton = @Composable { focus: Modifier ->
+        OsdIconButton(
+            painter = rememberVectorPainter(Icons.Filled.MoreHoriz),
+            contentDescription = stringResource(R.string.cd_more_actions),
+            onClick = onToggleTray,
+            modifier = Modifier.focusRequester(moreFocusRequester).then(focus),
+            containerColor = if (trayOpen) osd.moreOpenFill else Color.Transparent
+        )
+    }
+    val previousButton = @Composable { focus: Modifier ->
+        OsdIconButton(
+            painter = rememberVectorPainter(Icons.Filled.SkipPrevious),
+            contentDescription = stringResource(R.string.player_previous_episode),
+            onClick = onPlayPreviousEpisode,
+            modifier = focus
+                .focusRequester(previousFocusRequester)
+                .onFocusChanged { previousFocused = it.isFocused }
+        )
+    }
+    val nextButton = @Composable { focus: Modifier ->
+        OsdIconButton(
+            painter = rememberVectorPainter(Icons.Filled.SkipNext),
+            contentDescription = stringResource(R.string.player_next_episode),
+            onClick = onPlayNextEpisode,
+            modifier = focus
+                .focusRequester(nextFocusRequester)
+                .onFocusChanged { nextFocused = it.isFocused }
+        )
+    }
+    val tray = @Composable {
         AnimatedVisibility(
             visible = trayOpen,
             enter = fadeIn(tween(NuvioTheme.motion.durations.fast)),
             exit = fadeOut(tween(NuvioTheme.motion.durations.fast))
         ) {
             Column {
-                OsdTray(
-                    uiState = uiState,
-                    viewModel = viewModel,
-                    hasChaptersPill = hasChaptersPill,
-                    accent = accent,
-                    firstFocusRequester = trayFirstFocusRequester,
-                    speedFocusRequester = traySpeedFocusRequester,
-                    chaptersFocusRequester = trayChaptersFocusRequester,
-                    onStartOver = onStartOver,
-                    onShowSpeed = onShowSpeed,
-                    onShowChapters = onShowChapters,
-                    onToggleAspect = onToggleAspect,
-                    onToggleStats = onToggleStats,
-                    onOpenExternalPlayer = onOpenExternalPlayer,
-                    onSwitchEngine = onSwitchEngine,
-                    onCloseTray = onCloseTray
-                )
+                CompositionLocalProvider(LocalLayoutDirection provides appDirection) {
+                    OsdTray(
+                        uiState = uiState,
+                        viewModel = viewModel,
+                        hasChaptersPill = hasChaptersPill,
+                        accent = accent,
+                        firstFocusRequester = trayFirstFocusRequester,
+                        speedFocusRequester = traySpeedFocusRequester,
+                        sleepFocusRequester = traySleepFocusRequester,
+                        chaptersFocusRequester = trayChaptersFocusRequester,
+                        onStartOver = onStartOver,
+                        onShowSpeed = onShowSpeed,
+                        onShowSleepTimer = onShowSleepTimer,
+                        onShowChapters = onShowChapters,
+                        onToggleAspect = onToggleAspect,
+                        onToggleStats = onToggleStats,
+                        onOpenExternalPlayer = onOpenExternalPlayer,
+                        onSwitchEngine = onSwitchEngine,
+                        onCloseTray = onCloseTray
+                    )
+                }
                 Spacer(modifier = Modifier.height(osd.trayToBar))
             }
         }
+    }
+
+    // Spec 222 X3-08: the message after a hold of the Subtitles button, where the tray opens (never both: the tray
+    // holds focus while it is open).
+    val holdToast = rememberMarqueeToastState()
+    uiState.subtitleHoldNotice?.let { notice ->
+        val title = subtitleHoldTitle(notice)
+        val detail = subtitleHoldDetail(notice, hideSourceNames)
+        LaunchedEffect(notice) {
+            holdToast.show(title, detail = detail)
+            onSubtitleHoldNoticeShown()
+        }
+    }
+    val holdMessage = @Composable { place: Modifier ->
+        CompositionLocalProvider(LocalLayoutDirection provides appDirection) {
+            MarqueeToastHost(state = holdToast, modifier = place, bottom = osd.trayToBar)
+        }
+    }
+
+    if (minimal) {
+        // Spec 173 D1/D3 (Minimal): no Play or ±10 s. Episode line + logo or title bottom start, the
+        // icons on its line at the end; focus opens on the bar (OK = play/pause, Down hides), Up
+        // from the bar lands on the row's first icon after the divider ([rowEntryFocusRequester]),
+        // Down from the row returns to the bar, Up from the row goes to the tray while it is open,
+        // else to [seekBarUpFocusRequester] (skip pill, else post-play card; D9/D10), else stays.
+        val minimalRowFocus = Modifier
+            .focusProperties { down = seekBarFocusRequester }
+            .onPreviewKeyEvent { event ->
+                if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
+                    event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_UP
+                ) {
+                    aboveFocusRequester?.let { runCatching { it.requestFocus() } }
+                    true
+                } else {
+                    false
+                }
+            }
+            .onFocusChanged { if (it.isFocused) onInteraction() }
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(bottom = osd.minimalBottomInset)
+        ) {
+            tray()
+            holdMessage(Modifier.align(Alignment.CenterHorizontally))
+            CompositionLocalProvider(LocalLayoutDirection provides appDirection) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = safe)
+                        .then(rowModifier),
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    // The title ends titleEndGap before the first icon (as the top band's). The stats
+                    // panel (top start, 560 dp, ends statsBottomInset up) would cover it: hidden then,
+                    // as the top band's title.
+                    Box(modifier = Modifier.weight(1f)) {
+                        // The top-level one: the Row's scope would pick RowScope.AnimatedVisibility.
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = !uiState.showPlaybackStatsOverlay,
+                            enter = fadeIn(tween(TOP_BAND_FADE_MS)),
+                            exit = fadeOut(tween(TOP_BAND_FADE_MS))
+                        ) {
+                            OsdTitleBlock(uiState, pickedLogo, logoFailed, onLogoError, minimal = true)
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(osd.titleEndGap))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(osd.rowGap),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (showPreviousEpisode) previousButton(minimalRowFocus)
+                        if (showNextEpisode) nextButton(minimalRowFocus)
+                        if (showPreviousEpisode || showNextEpisode) {
+                            Box(
+                                modifier = Modifier
+                                    .width(1.dp)
+                                    .height(osd.minimalDividerHeight)
+                                    .background(osd.minimalDivider)
+                            )
+                        }
+                        subtitlesButton(Modifier.focusRequester(rowEntryFocusRequester).then(minimalRowFocus))
+                        if (hasAudioControl) audioButton(minimalRowFocus)
+                        if (hasEpisodeContext) episodesButton(minimalRowFocus)
+                        sourcesButton(minimalRowFocus)
+                        moreButton(minimalRowFocus)
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(osd.minimalRowToBar))
+            OsdSeekBarHost(
+                viewModel = viewModel,
+                chapters = uiState.chapters,
+                previewOrigin = uiState.pendingPreviewSeekPosition?.let { uiState.previewSeekOriginMs },
+                focusRequester = seekBarFocusRequester,
+                upFocusRequester = rowEntryFocusRequester,
+                downFocusRequester = null,
+                onFocused = onInteraction,
+                glow = accent,
+                modifier = Modifier.padding(horizontal = safe),
+                onSelect = onPlayPause,
+                onDownKey = onHideControls
+            )
+            Spacer(modifier = Modifier.height(osd.barToTimes))
+            OsdTimesHost(viewModel = viewModel, modifier = Modifier.padding(horizontal = safe))
+        }
+    } else Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(bottom = osd.bottomInset)
+    ) {
+        tray()
+        holdMessage(Modifier.align(Alignment.CenterHorizontally))
         OsdSeekBarHost(
             viewModel = viewModel,
             chapters = uiState.chapters,
             previewOrigin = uiState.pendingPreviewSeekPosition?.let { uiState.previewSeekOriginMs },
             focusRequester = seekBarFocusRequester,
-            upFocusRequester = if (trayOpen) trayFirstFocusRequester else seekBarUpFocusRequester,
+            upFocusRequester = aboveFocusRequester,
             downFocusRequester = playPauseFocusRequester,
             onFocused = onInteraction,
             glow = accent,
@@ -586,7 +871,7 @@ private fun OsdBottomBlock(
         Spacer(modifier = Modifier.height(osd.barToTimes))
         OsdTimesHost(viewModel = viewModel, modifier = Modifier.padding(horizontal = safe))
         Spacer(modifier = Modifier.height(osd.timesToRow))
-        // Left from the first centre button (Subtitles, else Audio, else -10 s) reaches Previous;
+        // Left from the first centre button (Subtitles) reaches Previous;
         // Right from More reaches Next.
         val toPrevious = if (showPreviousEpisode) {
             Modifier.focusProperties { left = previousFocusRequester }
@@ -594,13 +879,6 @@ private fun OsdBottomBlock(
             Modifier
         }
         val toNext = if (showNextEpisode) Modifier.focusProperties { right = nextFocusRequester } else Modifier
-        // 0 Subtitles, 1 Audio, 2 -10 s: whichever leads the row.
-        val firstCentre = when {
-            hasSubtitleControl -> 0
-            hasAudioControl -> 1
-            else -> 2
-        }
-        val centreFocus = { index: Int -> if (index == firstCentre) rowFocus.then(toPrevious) else rowFocus }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -608,99 +886,54 @@ private fun OsdBottomBlock(
                 .then(rowModifier)
         ) {
             if (showPreviousEpisode) {
-                OsdIconButton(
-                    painter = rememberVectorPainter(Icons.Filled.SkipPrevious),
-                    contentDescription = stringResource(R.string.player_previous_episode),
-                    onClick = onPlayPreviousEpisode,
-                    modifier = Modifier
+                previousButton(
+                    Modifier
                         .align(Alignment.CenterStart)
                         .padding(start = safe)
-                        .focusRequester(previousFocusRequester)
-                        .onFocusChanged { previousFocused = it.isFocused }
                         .then(rowFocus)
                 )
             }
-            Row(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalArrangement = Arrangement.spacedBy(osd.rowGap),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (hasSubtitleControl) {
+            // Spec 173 D1 (Centred): Play on the screen centre, the groups rowGap either side.
+            CentredTransportRow(
+                gap = osd.rowGap,
+                modifier = Modifier.matchParentSize(),
+                left = {
+                    subtitlesButton(rowFocus.then(toPrevious))
+                    if (hasAudioControl) audioButton(rowFocus)
                     OsdIconButton(
-                        painter = rememberVectorPainter(Icons.Filled.ClosedCaption),
-                        contentDescription = stringResource(R.string.cd_subtitles),
-                        onClick = onShowSubtitles,
-                        modifier = centreFocus(0),
-                        dot = if (subtitleOn) accent else null
+                        painter = rememberVectorPainter(Icons.Filled.Replay10),
+                        contentDescription = stringResource(R.string.cd_seek_back_10),
+                        onClick = onSeekBack,
+                        modifier = rowFocus
                     )
-                }
-                if (hasAudioControl) {
-                    OsdIconButton(
-                        painter = rememberVectorPainter(Icons.AutoMirrored.Filled.VolumeUp),
-                        contentDescription = stringResource(R.string.cd_audio_tracks),
-                        onClick = onShowAudio,
-                        modifier = centreFocus(1)
-                    )
-                }
-                OsdIconButton(
-                    painter = rememberVectorPainter(Icons.Filled.Replay10),
-                    contentDescription = stringResource(R.string.cd_seek_back_10),
-                    onClick = onSeekBack,
-                    modifier = centreFocus(2)
-                )
-                OsdPlayPauseButton(
-                    isPlaying = uiState.isPlaying,
-                    onClick = onPlayPause,
-                    glow = accent,
-                    modifier = Modifier
-                        .focusRequester(playPauseFocusRequester)
-                        .then(rowFocus)
-                )
-                OsdIconButton(
-                    painter = rememberVectorPainter(Icons.Filled.Forward10),
-                    contentDescription = stringResource(R.string.cd_seek_forward_10),
-                    onClick = onSeekForward,
-                    modifier = rowFocus
-                )
-                if (hasEpisodeContext) {
-                    OsdIconButton(
-                        painter = rememberRawSvgPainter(R.raw.ic_player_episodes, osd.iconSize),
-                        contentDescription = stringResource(R.string.player_pill_episodes),
-                        onClick = onShowEpisodes,
+                },
+                play = {
+                    OsdPlayPauseButton(
+                        isPlaying = uiState.isPlaying,
+                        onClick = onPlayPause,
+                        glow = accent,
                         modifier = Modifier
-                            .focusRequester(episodesButtonFocusRequester)
+                            .focusRequester(playPauseFocusRequester)
                             .then(rowFocus)
                     )
+                },
+                right = {
+                    OsdIconButton(
+                        painter = rememberVectorPainter(Icons.Filled.Forward10),
+                        contentDescription = stringResource(R.string.cd_seek_forward_10),
+                        onClick = onSeekForward,
+                        modifier = rowFocus
+                    )
+                    if (hasEpisodeContext) episodesButton(rowFocus)
+                    sourcesButton(rowFocus)
+                    moreButton(rowFocus.then(toNext))
                 }
-                OsdIconButton(
-                    painter = rememberVectorPainter(Icons.Filled.Cloud),
-                    contentDescription = stringResource(R.string.cd_sources),
-                    onClick = onShowSources,
-                    modifier = Modifier
-                        .focusRequester(sourcesButtonFocusRequester)
-                        .then(rowFocus)
-                )
-                OsdIconButton(
-                    painter = rememberVectorPainter(Icons.Filled.MoreHoriz),
-                    contentDescription = stringResource(R.string.cd_more_actions),
-                    onClick = onToggleTray,
-                    modifier = Modifier
-                        .focusRequester(moreFocusRequester)
-                        .then(rowFocus)
-                        .then(toNext),
-                    containerColor = if (trayOpen) osd.moreOpenFill else Color.Transparent
-                )
-            }
+            )
             if (showNextEpisode) {
-                OsdIconButton(
-                    painter = rememberVectorPainter(Icons.Filled.SkipNext),
-                    contentDescription = stringResource(R.string.player_next_episode),
-                    onClick = onPlayNextEpisode,
-                    modifier = Modifier
+                nextButton(
+                    Modifier
                         .align(Alignment.CenterEnd)
                         .padding(end = safe)
-                        .focusRequester(nextFocusRequester)
-                        .onFocusChanged { nextFocused = it.isFocused }
                         .then(rowFocus)
                 )
             }
@@ -711,8 +944,8 @@ private fun OsdBottomBlock(
 /**
  * More tray (F3 stages 3-4): icon-only pills centred above the seek bar (Chapters second, only when
  * the source has chapters); the focused one shows its label (and Chapters' / Speed's / Aspect's
- * value), and a collapsed Speed / Aspect off its default carries the accent dot. OsdBottomBlock
- * requests the first, Speed or Chapters pill when it opens. Down closes it back to More; Up stays.
+ * value), and a collapsed Speed / Aspect off its default or a set sleep timer carries the accent dot. OsdBottomBlock
+ * requests the first, Speed, Sleep timer or Chapters pill when it opens. Down closes it back to More; Up stays.
  * Spec 97 D31 (stage 16): when Switch engine would go to mpv on a stream mpv may not play, the pill
  * focuses dimmed, OK does nothing, and its reason line shows above the tray while it is focused.
  */
@@ -724,9 +957,11 @@ private fun OsdTray(
     accent: () -> Color,
     firstFocusRequester: FocusRequester,
     speedFocusRequester: FocusRequester,
+    sleepFocusRequester: FocusRequester,
     chaptersFocusRequester: FocusRequester,
     onStartOver: () -> Unit,
     onShowSpeed: () -> Unit,
+    onShowSleepTimer: () -> Unit,
     onShowChapters: () -> Unit,
     onToggleAspect: () -> Unit,
     onToggleStats: () -> Unit,
@@ -803,6 +1038,13 @@ private fun OsdTray(
                 value = stringResource(uiState.aspectMode.labelResId),
                 dot = accent.takeIf { aspectValueMarked(uiState.aspectMode) }
             )
+            OsdSleepTrayPill(
+                viewModel = viewModel,
+                playbackSpeed = uiState.playbackSpeed,
+                accent = accent,
+                onClick = onShowSleepTimer,
+                modifier = Modifier.focusRequester(sleepFocusRequester)
+            )
             OsdTrayPill(
                 label = stringResource(R.string.player_tray_stats),
                 painter = rememberVectorPainter(Icons.Filled.Info),
@@ -831,7 +1073,54 @@ private fun OsdTray(
 }
 
 /** The More tray pill a panel's Back returns to (Spec 25 Q4). */
-internal enum class TrayPill { SPEED, CHAPTERS }
+internal enum class TrayPill { SPEED, SLEEP, CHAPTERS }
+
+/**
+ * The Centred transport row (Spec 173 D1): [play] on the centre of the incoming width, the [left]
+ * and [right] groups (Rows, [gap] apart inside) [gap] either side, all centred vertically. Placed
+ * with [place], not placeRelative: the OSD row runs LTR in every locale.
+ */
+@Composable
+private fun CentredTransportRow(
+    gap: Dp,
+    left: @Composable RowScope.() -> Unit,
+    play: @Composable () -> Unit,
+    right: @Composable RowScope.() -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Layout(
+        contents = listOf(
+            { Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically, content = left) },
+            play,
+            { Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically, content = right) }
+        ),
+        modifier = modifier
+    ) { (leftSlot, playSlot, rightSlot), constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val leftPlaceable = leftSlot.first().measure(loose)
+        val playPlaceable = playSlot.first().measure(loose)
+        val rightPlaceable = rightSlot.first().measure(loose)
+        val x = centredTransportX(constraints.maxWidth, leftPlaceable.width, playPlaceable.width, gap.roundToPx())
+        val height = constraints.maxHeight
+        layout(constraints.maxWidth, height) {
+            leftPlaceable.place(x.left, (height - leftPlaceable.height) / 2)
+            playPlaceable.place(x.play, (height - playPlaceable.height) / 2)
+            rightPlaceable.place(x.right, (height - rightPlaceable.height) / 2)
+        }
+    }
+}
+
+/** Start x (px) of the Centred row's left group, Play and right group (Spec 173 D1). */
+internal data class CentredTransportX(val left: Int, val play: Int, val right: Int)
+
+/**
+ * Play centred in [width]; the left group ends [gap] before it and the right group starts [gap]
+ * after it, so Play stays put whatever buttons the title has.
+ */
+internal fun centredTransportX(width: Int, leftWidth: Int, playWidth: Int, gap: Int): CentredTransportX {
+    val play = (width - playWidth) / 2
+    return CentredTransportX(left = play - gap - leftWidth, play = play, right = play + playWidth + gap)
+}
 
 /**
  * The Chapters pill, its value "7 / 11" = the chapter playing now. Reads the playback timeline
@@ -857,6 +1146,35 @@ private fun OsdChaptersTrayPill(
         } else {
             null
         },
+        modifier = modifier
+    )
+}
+
+/** The sleep timer's moon (Spec 222 X3-01): its value is when it stops, else Off; a set timer carries the dot. */
+@Composable
+private fun OsdSleepTrayPill(
+    viewModel: PlayerViewModel,
+    playbackSpeed: Float,
+    accent: () -> Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val timer = viewModel.sleepTimer
+    val state by timer.state.collectAsState()
+    val timeline by viewModel.playbackTimeline.collectAsState()
+    val context = LocalContext.current
+    val times = remember(context) { DateFormat.getTimeFormat(context) }
+    val stopsAt = when (state) {
+        SleepTimerState.Off -> null
+        is SleepTimerState.At -> timer.stopsAtMs(System.currentTimeMillis())
+        is SleepTimerState.EndOfTitle -> endsAtMs(timeline, playbackSpeed, System.currentTimeMillis())
+    }
+    OsdTrayPill(
+        label = stringResource(R.string.sleep_timer),
+        painter = rememberVectorPainter(SleepTimerIcon),
+        onClick = onClick,
+        value = if (state == SleepTimerState.Off) stringResource(R.string.sleep_timer_off) else stopsAt?.let { times.format(Date(it)) },
+        dot = accent.takeIf { state != SleepTimerState.Off },
         modifier = modifier
     )
 }
@@ -915,7 +1233,13 @@ private fun OsdTrayPill(
         if (focused) {
             Icon(painter = painter, contentDescription = null, modifier = Modifier.size(osd.trayIconSize))
             Spacer(modifier = Modifier.width(osd.pillIconGap))
-            Text(text = label, style = NuvioTheme.textStyles.cardLabel, maxLines = 1)
+            Text(
+                text = label,
+                style = NuvioTheme.textStyles.cardLabel,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
             if (value != null) {
                 Spacer(modifier = Modifier.width(osd.pillIconGap))
                 Text(
@@ -941,10 +1265,12 @@ private fun OsdSeekBarHost(
     previewOrigin: Long?,
     focusRequester: FocusRequester,
     upFocusRequester: FocusRequester?,
-    downFocusRequester: FocusRequester,
+    downFocusRequester: FocusRequester?,
     onFocused: () -> Unit,
     glow: () -> Color,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onSelect: (() -> Unit)? = null,
+    onDownKey: (() -> Unit)? = null
 ) {
     val playbackTimeline by viewModel.playbackTimeline.collectAsState()
     ProgressBar(
@@ -960,7 +1286,9 @@ private fun OsdSeekBarHost(
         downFocusRequester = downFocusRequester,
         onFocused = onFocused,
         bufferedPosition = playbackTimeline.bufferedPosition,
-        glow = glow
+        glow = glow,
+        onSelect = onSelect,
+        onDownKey = onDownKey
     )
 }
 
@@ -1056,7 +1384,8 @@ internal fun OsdMiniSeek(
  * pending. [previewOrigin] (the playing position when that preview began) stops the played fill
  * and starts the `seekGhost` span to the playhead. Left/Right accumulate a preview
  * (`PlayerScrubRates` ramp) committed on release; Up goes to [upFocusRequester] or stays; Down
- * goes to [downFocusRequester]. Everything is drawn: a position tick recomposes only this small
+ * goes to [downFocusRequester], else calls [onDownKey]; OK calls [onSelect] (Minimal's play/pause,
+ * Spec 173 D1) once per press. Everything is drawn: a position tick recomposes only this small
  * scope (no relayout), the focus height animates in draw only. Also the mini seek's bar.
  * [chapters] (F3): a `chapterGap` gap at each start inside the timeline, cut through track,
  * buffered, ghost and played fills; the glow and playhead stay whole. No marks draws no clip.
@@ -1076,7 +1405,9 @@ private fun ProgressBar(
     onFocused: (() -> Unit)? = null,
     /** Position (ms) up to which content is buffered. Pass 0 to skip the overlay. */
     bufferedPosition: Long = 0L,
-    glow: (() -> Color)? = null
+    glow: (() -> Color)? = null,
+    onSelect: (() -> Unit)? = null,
+    onDownKey: (() -> Unit)? = null
 ) {
     val osd = NuvioTheme.marquee.osd
     val progress = if (duration > 0) (currentPosition.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
@@ -1129,8 +1460,20 @@ private fun ProgressBar(
                         if (downFocusRequester != null) {
                             runCatching { downFocusRequester.requestFocus() }
                             true
+                        } else if (onDownKey != null) {
+                            if (native.repeatCount == 0) onDownKey()
+                            true
                         } else {
                             false
+                        }
+                    }
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        if (onSelect == null) {
+                            false
+                        } else {
+                            // A held OK repeats ACTION_DOWN: toggle once per press.
+                            if (native.repeatCount == 0) onSelect()
+                            true
                         }
                     }
                     KeyEvent.KEYCODE_DPAD_UP -> {
@@ -1228,7 +1571,8 @@ private class ChapterGaps(private val fractions: List<Float>) {
 }
 
 /** OSD icon button (spec §Components): a transparent circle with a white icon; focused = white circle,
- *  black icon. [dot]: the accent dot under the icon (Subtitles while one is on). */
+ *  black icon. [dot]: the accent dot under the icon (Subtitles while one is on). [onHold]: a held OK, whose
+ *  release does not click. */
 @Composable
 private fun OsdIconButton(
     painter: Painter,
@@ -1236,14 +1580,16 @@ private fun OsdIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     containerColor: Color = Color.Transparent,
-    dot: (() -> Color)? = null
+    dot: (() -> Color)? = null,
+    onHold: (() -> Unit)? = null
 ) {
     val osd = NuvioTheme.marquee.osd
     val white = NuvioPrimitives.white
     val black = NuvioPrimitives.black
+    val longPress = rememberMarqueeLongPress()
     IconButton(
-        onClick = onClick,
-        modifier = modifier.size(osd.iconButtonSize),
+        onClick = { longPress.click(onClick) },
+        modifier = modifier.then(longPress.modifier(onHold)).size(osd.iconButtonSize),
         scale = IconButtonDefaults.scale(focusedScale = 1f),
         shape = IconButtonDefaults.shape(shape = CircleShape),
         colors = IconButtonDefaults.colors(
@@ -1345,7 +1691,16 @@ internal fun OsdPill(
             icon()
             Spacer(modifier = Modifier.width(osd.pillIconGap))
         }
-        Text(text = label, style = NuvioTheme.textStyles.cardLabel, maxLines = 1)
+        // Ellipsizes when the OSD row runs out of room (Spec 192 D16); the weight keeps a trailing icon.
+        // Needs a bounded width (as is the tray pill's label): under a LazyRow or horizontalScroll
+        // parent a weighted label measures 0 wide.
+        Text(
+            text = label,
+            style = NuvioTheme.textStyles.cardLabel,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
         if (trailingIcon) {
             Spacer(modifier = Modifier.width(osd.pillIconGap))
             icon()

@@ -211,6 +211,7 @@ class StreamContinuationTest {
         selectedAddons = emptySet(),
         preferredBingeGroup = playing.behaviorHints?.bingeGroup,
         hiddenKeys = emptySet(),
+        p2pEnabled = true,
         continuation = continuation
     )
 

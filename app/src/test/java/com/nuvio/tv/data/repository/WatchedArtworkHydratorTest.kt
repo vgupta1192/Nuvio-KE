@@ -280,7 +280,7 @@ class WatchedArtworkHydratorTest {
         every { metaRepository.getMetaFromPrimaryAddon("movie", "ttAgain") } returns
             flowOf(NetworkResult.Success(meta("ttAgain", poster = "again", backdrop = null)))
         hydrator.hydrate(PROFILE)
-        preferences.unmarkAsWatched("ttAgain", profileId = PROFILE)
+        preferences.unmarkAsWatched("ttAgain", recordDeletes = false, profileId = PROFILE)
         preferences.markAsWatched(item("ttAgain"), profileId = PROFILE)
         assertNull(preferences.getAllItems(PROFILE).single().poster)
 
@@ -328,7 +328,7 @@ class WatchedArtworkHydratorTest {
             listOf(item("tt3", season = 1, episode = 1).copy(poster = "own"), item("tt4")),
             profileId = PROFILE
         )
-        preferences.unmarkAsWatched("tt4", profileId = PROFILE)
+        preferences.unmarkAsWatched("tt4", recordDeletes = false, profileId = PROFILE)
 
         preferences.mergeArtwork(mapOf("tt3" to WatchedArt("new", "new-b"), "tt4" to WatchedArt("new", null)), PROFILE)
 
@@ -347,7 +347,7 @@ class WatchedArtworkHydratorTest {
         // Snapshot: the remote copy of the same episode carries no art.
         preferences.replaceWithRemoteItems(listOf(item("tt5", season = 1, episode = 1)), profileId = PROFILE)
         // Delta: a new episode from another device, then a local mark of a third.
-        preferences.applyRemoteChanges(listOf(item("tt5", season = 1, episode = 2)), emptyList(), PROFILE)
+        preferences.applyRemoteChanges(listOf(item("tt5", season = 1, episode = 2)), emptyList(), profileId = PROFILE)
         preferences.markAsWatched(item("tt5", season = 1, episode = 3), profileId = PROFILE)
         preferences.markAsWatchedBatch(listOf(item("tt5", season = 1, episode = 4)), profileId = PROFILE)
 

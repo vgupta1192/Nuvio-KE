@@ -262,8 +262,15 @@ object NuvioExoPlayerPerformanceHelper {
         RamTier(Double.POSITIVE_INFINITY, "16 GB", safeMb = 2000, warnMb = 2500)
     )
 
-    /** [getFriendlyRamLabel] when physical RAM is unreadable (the welcome card leaves it out). */
+    /**
+     * [getFriendlyRamLabel] when physical RAM is unreadable (the welcome card leaves it out). Data: it is part
+     * of the device fingerprint, so it stays English; shown text goes through [shownRamLabel].
+     */
     const val UNKNOWN_RAM_LABEL = "Unknown"
+
+    /** [ramLabel] as shown: [unknownText] (R.string.device_ram_unknown) for [UNKNOWN_RAM_LABEL] (Spec 192 T1b.3). */
+    fun shownRamLabel(ramLabel: String, unknownText: String): String =
+        if (ramLabel == UNKNOWN_RAM_LABEL) unknownText else ramLabel
 
     /** Physical RAM unreadable: the label says so and the limits use safe defaults. */
     private val UNKNOWN_RAM_TIER = RamTier(0.0, UNKNOWN_RAM_LABEL, safeMb = 250, warnMb = 325)

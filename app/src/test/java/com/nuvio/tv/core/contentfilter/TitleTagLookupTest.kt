@@ -62,14 +62,15 @@ class TitleTagLookupTest {
         workers: Int = 1,
         queueCap: Int = 5_000,
         source: FakeSource = FakeSource().apply { onTags = { _, _ -> Fetch.Ok(tags) } },
-        settle: Boolean = true
+        settle: Boolean = true,
+        callSpacingMs: Long = 0
     ): Harness {
         val keyState = MutableStateFlow(key)
         val clock = { testScheduler.currentTime }
         val cache = TitleTagCache(
             File(folder.root, "tags.json"), clock, backgroundScope, StandardTestDispatcher(testScheduler), writeDelayMs = 10
         )
-        val lookup = TitleTagLookup(source, keyState, cache, backgroundScope, clock, workers, queueCap)
+        val lookup = TitleTagLookup(source, keyState, cache, backgroundScope, clock, workers, queueCap, callSpacingMs)
         val ticks = mutableListOf<Long>()
         backgroundScope.launch { lookup.changes.collect { ticks += testScheduler.currentTime } }
         if (settle) runCurrent()
@@ -269,6 +270,163 @@ class TitleTagLookupTest {
         assertEquals(3, h.source.calls.size)
         assertTrue(h.lookup.state(movie(1)) is TagState.Tagged)
         assertTrue(h.lookup.state(movie(2)) is TagState.Tagged)
+    }
+
+    @Test
+    fun `calls start at least the spacing apart across workers, finds included`() = runTest {
+        val callTimes = mutableListOf<Long>()
+        val source = FakeSource().apply {
+            onTags = { _, _ -> callTimes += testScheduler.currentTime; Fetch.Ok(tags) }
+            onFind = { _, _ -> callTimes += testScheduler.currentTime; Fetch.Ok(77) }
+        }
+        val h = harness(workers = 4, source = source, callSpacingMs = 100)
+        val start = testScheduler.currentTime
+        (1..3).forEach { h.lookup.request(movie(it), TagPriority.PAGE) }
+        h.lookup.request(TitleRef(TitleKind.MOVIE, "tt0000001"), TagPriority.PAGE)
+        runCurrent()
+        assertEquals(1, callTimes.size) // the rest wait for their slots
+        advanceTimeBy(1_000)
+        assertEquals(5, callTimes.size) // 3 tags + 1 find + its tags
+        assertEquals((0 until 5).map { start + it * 100L }, callTimes)
+    }
+
+    @Test
+    fun `a call waiting for its slot also waits out a 429 that starts meanwhile`() = runTest {
+        val callTimes = mutableListOf<Pair<Int, Long>>()
+        var limited = true
+        val source = FakeSource().apply {
+            onTags = { _, id ->
+                callTimes += id to testScheduler.currentTime
+                if (id == 1 && limited) { limited = false; Fetch.RateLimited(5_000) } else Fetch.Ok(tags)
+            }
+        }
+        val h = harness(workers = 2, source = source, callSpacingMs = 100)
+        val start = testScheduler.currentTime
+        h.lookup.request(movie(1), TagPriority.PAGE)
+        h.lookup.request(movie(2), TagPriority.PAGE)
+        advanceTimeBy(10_000)
+        // 2 met 1's 5 s pause at its 100 ms slot, went back to the queue, and was called after it.
+        assertEquals(1 to start, callTimes[0])
+        assertTrue(callTimes.drop(1).all { it.second >= start + 5_000 })
+        assertTrue(h.lookup.state(movie(1)) is TagState.Tagged)
+        assertTrue(h.lookup.state(movie(2)) is TagState.Tagged)
+    }
+
+    @Test
+    fun `a call waiting for its slot does not go out when the breaker opens meanwhile`() = runTest {
+        val callTimes = mutableListOf<Pair<Int, Long>>()
+        val source = FakeSource().apply {
+            onTags = { _, id ->
+                callTimes += id to testScheduler.currentTime
+                if (id <= 5) Fetch.Failed(io = true) else Fetch.Ok(tags)
+            }
+        }
+        val h = harness(workers = 2, source = source, callSpacingMs = 100)
+        val start = testScheduler.currentTime
+        (1..6).forEach { h.lookup.request(movie(it), TagPriority.PAGE) }
+        advanceTimeBy(1_000)
+        // Five IO failures (0..400 ms) open the 60 s breaker; 6, parked for its 500 ms slot, is not sent.
+        assertEquals((1..5).map { it to start + (it - 1) * 100L }, callTimes)
+        assertEquals(TagSourceStatus.PAUSED, h.lookup.status())
+        advanceTimeBy(60_000)
+        assertEquals(6, callTimes.last().first)
+        assertTrue(callTimes.last().second >= start + 400 + 60_000)
+        assertTrue(h.lookup.state(movie(6)) is TagState.Tagged)
+    }
+
+    @Test
+    fun `a call waiting for its slot goes out with the new key after a key change`() = runTest {
+        val h = harness(workers = 2, callSpacingMs = 100)
+        h.lookup.request(movie(1), TagPriority.PAGE)
+        h.lookup.request(movie(2), TagPriority.PAGE)
+        runCurrent()
+        assertEquals(listOf("k"), h.source.keys) // 2 waits for its 100 ms slot
+        h.key.value = TmdbKeyState(userKey = "", effectiveKey = "k2")
+        advanceTimeBy(1_000)
+        assertEquals(listOf("k", "k2"), h.source.keys)
+        assertTrue(h.lookup.state(movie(2)) is TagState.Tagged)
+    }
+
+    @Test
+    fun `after a pause a request queued meanwhile at a higher level runs before a handed-back title`() = runTest {
+        var limited = true
+        val source = FakeSource().apply {
+            onTags = { _, id -> if (id == 1 && limited) { limited = false; Fetch.RateLimited(5_000) } else Fetch.Ok(tags) }
+        }
+        val h = harness(workers = 2, source = source, callSpacingMs = 100)
+        h.lookup.request(movie(1), TagPriority.PAGE)
+        h.lookup.request(movie(2), TagPriority.BACKGROUND)
+        runCurrent() // 1 meets the 429; 2 waits for its 100 ms slot
+        advanceTimeBy(1_000) // 2 met the pause at its slot and went back to the queue
+        h.lookup.request(movie(3), TagPriority.NOW)
+        advanceTimeBy(10_000)
+        assertEquals(listOf("tags:movie:1", "tags:movie:3"), h.source.calls.take(2))
+        assertEquals(setOf("tags:movie:1", "tags:movie:2"), h.source.calls.drop(2).toSet())
+    }
+
+    private val matrix = TitleRef(TitleKind.MOVIE, "tt0133093")
+
+    @Test
+    fun `a row's TMDB id that TMDB confirms skips find and stores the alias`() = runTest {
+        val h = harness(source = FakeSource().apply { onTags = { _, _ -> Fetch.Ok(tags.copy(imdbId = "tt0133093")) } })
+        h.lookup.request(matrix, TagPriority.PAGE, tmdbIdHint = 603)
+        runCurrent()
+        assertEquals(listOf("tags:movie:603"), h.source.calls)
+        assertTrue(h.lookup.state(matrix) is TagState.Tagged)
+        assertEquals("movie:603", h.lookup.tmdbKey(matrix))
+    }
+
+    @Test
+    fun `a row's TMDB id TMDB gives another IMDb id is dropped and find decides`() = runTest {
+        val source = FakeSource().apply {
+            onTags = { _, id -> Fetch.Ok(tags.copy(imdbId = if (id == 999) "tt7777777" else "tt0133093")) }
+            onFind = { _, _ -> Fetch.Ok(603) }
+        }
+        val h = harness(source = source)
+        h.lookup.request(matrix, TagPriority.PAGE, tmdbIdHint = 999)
+        runCurrent()
+        assertEquals(listOf("tags:movie:999", "find:tt0133093", "tags:movie:603"), h.source.calls)
+        assertEquals("movie:603", h.lookup.tmdbKey(matrix))
+        // The wrong id's tags were never stored under the title.
+        assertEquals(TagState.Undecided, h.lookup.state(TitleRef(TitleKind.MOVIE, "tmdb:999")))
+    }
+
+    @Test
+    fun `a row's TMDB id with no IMDb id from TMDB, or not on TMDB, falls back to find`() = runTest {
+        val source = FakeSource().apply {
+            onTags = { _, id -> if (id == 404) Fetch.NotFound else Fetch.Ok(tags) } // tags carry no imdbId
+            onFind = { _, _ -> Fetch.Ok(603) }
+        }
+        val h = harness(source = source)
+        h.lookup.request(matrix, TagPriority.PAGE, tmdbIdHint = 404)
+        runCurrent()
+        assertEquals(listOf("tags:movie:404", "find:tt0133093", "tags:movie:603"), h.source.calls)
+        val other = TitleRef(TitleKind.MOVIE, "tt0000002")
+        h.source.calls.clear()
+        h.source.onFind = { _, _ -> Fetch.Ok(605) }
+        h.lookup.request(other, TagPriority.PAGE, tmdbIdHint = 605)
+        runCurrent()
+        assertEquals(listOf("tags:movie:605", "find:tt0000002", "tags:movie:605"), h.source.calls)
+        assertTrue(h.lookup.state(other) is TagState.Tagged)
+    }
+
+    @Test
+    fun `a row's TMDB id survives a 429 re-queue and is ignored for a tmdb id title`() = runTest {
+        var limited = true
+        val source = FakeSource().apply {
+            onTags = { _, _ ->
+                if (limited) { limited = false; Fetch.RateLimited(5_000) } else Fetch.Ok(tags.copy(imdbId = "tt0133093"))
+            }
+        }
+        val h = harness(source = source)
+        h.lookup.request(matrix, TagPriority.PAGE, tmdbIdHint = 603)
+        advanceTimeBy(6_000)
+        assertEquals(listOf("tags:movie:603", "tags:movie:603"), h.source.calls)
+        assertTrue(h.lookup.state(matrix) is TagState.Tagged)
+        h.source.calls.clear()
+        h.lookup.request(movie(10), TagPriority.PAGE, tmdbIdHint = 11)
+        runCurrent()
+        assertEquals(listOf("tags:movie:10"), h.source.calls)
     }
 
     @Test

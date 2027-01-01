@@ -19,6 +19,7 @@ import com.nuvio.tv.core.player.autosync.replaceAutoSyncSidecarSubtitle
 import com.nuvio.tv.core.player.autosync.searchAfterSelectedFailed
 import com.nuvio.tv.domain.model.Subtitle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -65,6 +66,20 @@ private suspend fun PlayerRuntimeController.awaitFirstFrameForAutoSync() {
     awaitAutoSyncFirstFrame(firstFrameRendered = { hasRenderedFirstFrame })
 }
 
+/**
+ * A fitted subtitle is on screen: the delay in use no longer applies, the saved one stays saved (216/G3). A [reused]
+ * fit was applied before on this stream: a delay the viewer has set since then is on top of it and stays.
+ */
+private fun PlayerRuntimeController.resetSubtitleDelayForFit(reused: Boolean) {
+    val videoId = currentVideoId.orEmpty()
+    if (!reused) {
+        trackPreferenceDataStore.subtitleFitted(videoId)
+    } else if (_uiState.value.subtitleDelayMs == 0 || trackPreferenceDataStore.isSubtitleDelaySetSinceFit(videoId)) {
+        return
+    }
+    setSubtitleDelayMs(targetMs = 0, showOverlay = false, remember = false)
+}
+
 /** The user (or a restore of the user's own pick) chose [subtitle]: check only it, never swap it. */
 internal fun PlayerRuntimeController.runSelectedAutomaticSubtitleSync(subtitle: Subtitle) =
     maybeRunAutomaticSubtitleSync(subtitle, AutoSyncCandidateScope.SELECTED_ONLY)
@@ -101,12 +116,14 @@ internal fun PlayerRuntimeController.maybeRunAutomaticSubtitleSync(
     requestedScope: AutoSyncCandidateScope = AutoSyncCandidateScope.STARTUP_SEARCH,
 ) {
     if (!autoSyncEnabled()) return
-    if (selectedSubtitle.lang.isBlank()) return
+    // A phone's file names no language; it is only ever checked itself, never swapped for another.
+    val fromPhone = selectedSubtitle.isFromPhone
+    if (selectedSubtitle.lang.isBlank() && !fromPhone) return
     val sourceUrlAtStart = currentStreamUrl
     if (!sourceUrlAtStart.isHttpUrl()) return
     val mpv = isUsingMpvEngine()
     if (!mpv && _exoPlayer == null) return
-    val libassAss = !mpv && selectedSubtitle.isAss() && (requestedUseLibassByUser || activePlayerUsesLibass)
+    val libassAss = !mpv && !fromPhone && selectedSubtitle.isAss() && (requestedUseLibassByUser || activePlayerUsesLibass)
     if (!mpv && !libassAss && !canAttachAddonSubtitleViaSidecar(selectedSubtitle)) return
     val selectedKey = addonSubtitleKey(selectedSubtitle)
     // Already retimed and on screen (a repeat hook for the same pick): nothing to do, and retiming
@@ -120,7 +137,7 @@ internal fun PlayerRuntimeController.maybeRunAutomaticSubtitleSync(
         }
         if (retimedOnScreen) return
     }
-    var candidateScope = requestedScope
+    var candidateScope = if (fromPhone) AutoSyncCandidateScope.SELECTED_ONLY else requestedScope
     if (candidateScope == AutoSyncCandidateScope.STARTUP_SEARCH) {
         val claim = autoSyncStartupClaim
         when {
@@ -260,10 +277,9 @@ internal fun PlayerRuntimeController.maybeRunAutomaticSubtitleSync(
             if (chosenKey != selectedKey) {
                 _uiState.update { it.copy(selectedAddonSubtitle = chosenSubtitle, selectedSubtitleTrackIndex = -1) }
                 // Also clears the restore latches, so the addon fetch's restore leaves the switch alone.
-                rememberAddonSubtitleSelection(chosenSubtitle)
+                rememberAutoSyncSwap(chosenSubtitle)
             }
-            // A reused result keeps the viewer's own delay since it was first applied.
-            if (!resolved.reused) setSubtitleDelayMs(targetMs = 0, showOverlay = false)
+            resetSubtitleDelayForFit(resolved.reused)
             _uiState.update { it.copy(autoSyncedSubtitleKey = chosenKey) }
             Log.d(
                 PlayerRuntimeController.TAG,
@@ -441,8 +457,8 @@ private fun PlayerRuntimeController.runLibassAutomaticSubtitleSync(
                 return@launch
             }
 
-            rememberAddonSubtitleSelection(chosenSubtitle)
-            if (!resolved.reused) setSubtitleDelayMs(targetMs = 0, showOverlay = false)
+            rememberAutoSyncSwap(chosenSubtitle)
+            resetSubtitleDelayForFit(resolved.reused)
             _uiState.update { it.copy(autoSyncedSubtitleKey = chosenKey) }
             Log.d(
                 PlayerRuntimeController.TAG,
@@ -502,12 +518,19 @@ private fun PlayerRuntimeController.runMpvAutomaticSubtitleSync(
                     "candidates=${candidatesAtStart.size}",
             )
             var analysisOutcome: AutoSyncAnalysisOutcome? = null
+            // A phone's file has no address the search could load.
+            val phoneBody = if (selectedSubtitle.isFromPhone) {
+                CompletableDeferred<String?>(subtitleBody(selectedSubtitle))
+            } else {
+                null
+            }
             suspend fun search(withAlternatives: Boolean) = withContext(Dispatchers.Default) {
                 AutomaticSubtitleSync.findTimelineRetime(
                     sourceKey = sourceUrlAtStart,
                     sourceHeaders = sourceHeadersAtStart,
                     selectedSubtitleUrl = selectedSubtitle.url,
                     selectedSubtitleHeaders = selectedSubtitle.headers.orEmpty(),
+                    selectedSubtitleBodyDeferred = phoneBody,
                     preferredLanguage = selectedSubtitle.lang,
                     alternativeSubtitles = if (withAlternatives) {
                         candidatesAtStart.map { it.toAutoSyncCandidate() }
@@ -570,14 +593,13 @@ private fun PlayerRuntimeController.runMpvAutomaticSubtitleSync(
             if (chosenKey != selectedKey) {
                 _uiState.update { it.copy(selectedAddonSubtitle = chosenSubtitle, selectedSubtitleTrackIndex = -1) }
                 // Also clears the restore latches, so the addon fetch's restore leaves the switch alone.
-                rememberAddonSubtitleSelection(chosenSubtitle)
+                rememberAutoSyncSwap(chosenSubtitle)
             }
             // Before the track refresh: it can run inline (Main.immediate) and re-enter the auto-pick,
             // whose AutoSync hook must see this copy as retimed already.
             _uiState.update { it.copy(autoSyncedSubtitleKey = chosenKey) }
             updateMpvAvailableTracks()
-            // A reused result keeps the viewer's own delay since it was first applied.
-            if (!resolved.reused) setSubtitleDelayMs(targetMs = 0, showOverlay = false)
+            resetSubtitleDelayForFit(resolved.reused)
             Log.d(
                 PlayerRuntimeController.TAG,
                 "AUTO_SYNC mpv applied switched=${chosenKey != selectedKey} reused=${resolved.reused} " +
@@ -604,7 +626,7 @@ private suspend fun PlayerRuntimeController.writeMpvAutoSyncedSubtitle(
     resolved: AutoSyncResolvedTimeline,
 ): String? {
     val body = resolved.subtitleBody
-        ?: downloadSubtitleBody(subtitle.url, subtitle.lang, subtitle.headers)
+        ?: subtitleBody(subtitle)
     val retimed = withContext(Dispatchers.Default) {
         AutoSyncSubtitleTextRetimer.retime(
             body = SubtitleMojibakeSanitizer.sanitize(body).toString(),

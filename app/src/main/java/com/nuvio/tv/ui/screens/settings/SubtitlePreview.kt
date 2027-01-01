@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.focusProperties
@@ -22,13 +23,16 @@ import androidx.media3.common.text.Cue
 import androidx.media3.ui.SubtitleView
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
+import com.nuvio.tv.core.player.SubtitleBox
 import com.nuvio.tv.core.player.applySubtitleLook
+import com.nuvio.tv.core.player.exoCueStyle
+import com.nuvio.tv.core.player.withExoCueStyle
 import com.nuvio.tv.data.local.SubtitleStyleSettings
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 /**
  * `.l11pv` (stage 21): a Tears of Steel still with one cue drawn by the player's own SubtitleView
- * and look ([applySubtitleLook]: colours, edge, weight, offset), the size scaled to the strip.
+ * and look ([applySubtitleLook]: colours, edge, weight, offset; the cue spans [withExoCueStyle]), the size scaled to the strip.
  * Still: (CC) Blender Foundation, mango.blender.org, CC BY 3.0 (credited in docs/design.md).
  * [hdr]: draw [style]'s HDR look ([SubtitleStyleSettings.forOutput], as the player does) and tag it
  * "Preview · HDR" (Spec 62 D12).
@@ -38,6 +42,7 @@ internal fun SubtitlePreview(style: SubtitleStyleSettings, modifier: Modifier = 
     val tokens = NuvioTheme.marquee.settings
     val line = stringResource(R.string.sub_preview_line)
     val textScale = tokens.previewTextScale
+    val box = remember { SubtitleBox() }
     Box(
         modifier = modifier
             .padding(bottom = tokens.previewBottom)
@@ -54,8 +59,9 @@ internal fun SubtitlePreview(style: SubtitleStyleSettings, modifier: Modifier = 
         AndroidView(
             factory = { context -> SubtitleView(context) },
             update = { view ->
-                view.applySubtitleLook(style.forOutput(hdrOutput = hdr), ownSsaStyle = false, textScale = textScale)
-                view.setCues(listOf(Cue.Builder().setText(line).build()))
+                view.applySubtitleLook(style.forOutput(hdrOutput = hdr), ownSsaStyle = false, box = box, textScale = textScale)
+                // The outline width and the box as the player draws them (the spans scale with the strip's text size).
+                view.setCues(listOf(Cue.Builder().setText(line).build().withExoCueStyle(style.exoCueStyle(box))))
             },
             // A picture only: D-pad moves between the chips and the rows straight past it.
             modifier = Modifier.fillMaxSize().focusProperties { canFocus = false }

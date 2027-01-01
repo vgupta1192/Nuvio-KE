@@ -36,6 +36,21 @@ class CatalogDuplicateRatingMergeTest {
     }
 
     @Test
+    fun `an overruling map survives a duplicate merge, even beside a stricter US code (Spec 167 A)`() {
+        val southParkLike = mapOf("GB" to "18", "DE" to "16", "KR" to "19")
+        val withPlain = copy("TV-Y", southParkLike).withRatingsMerged(copy("TV-Y"))
+        assertEquals(ContentRatingCap.ADULTS_ONLY, withPlain.tier())
+        // TV-MA sits one tier under these boards, short of the overrule gap: alone it would loosen the title.
+        assertEquals(ContentRatingCap.MATURE, ContentRatingCap.effectiveTierOf("TV-MA", southParkLike))
+        val withStricter = copy("TV-Y", southParkLike).withRatingsMerged(copy("TV-MA"))
+        assertEquals(ContentRatingCap.ADULTS_ONLY, withStricter.tier())
+        // A map that changes nothing is dropped.
+        val honest = copy("TV-14").withRatingsMerged(copy(nonUs = mapOf("GB" to "12", "DE" to "12", "KR" to "15")))
+        assertEquals("TV-14", honest.ageRating)
+        assertEquals(emptyMap<String, String>(), honest.nonUsRatings)
+    }
+
+    @Test
     fun `without a US code both copies' boards count together`() {
         val merged = copy(nonUs = olderKidsBoards).withRatingsMerged(copy(nonUs = mapOf("FR" to "16")))
         assertEquals(ContentRatingCap.MATURE, merged.tier())

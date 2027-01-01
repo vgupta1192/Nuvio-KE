@@ -41,6 +41,52 @@ class ShadowCopyWriteTest {
     }
 
     @Test
+    fun `identical backup is left untouched`() {
+        val source = File(tmpFolder.root, "p.preferences_pb").apply { writeBytes(ByteArray(20_000) { it.toByte() }) }
+        val backup = File(tmpFolder.root, "p.preferences_pb.bak").apply {
+            writeBytes(source.readBytes())
+            setLastModified(1_000_000L)
+        }
+
+        writeShadowCopyAtomically(source, backup)
+
+        assertEquals(1_000_000L, backup.lastModified())
+        assertArrayEquals(source.readBytes(), backup.readBytes())
+    }
+
+    @Test
+    fun `same-length backup with different bytes is rewritten`() {
+        val bytes = ByteArray(20_000) { it.toByte() }
+        val source = File(tmpFolder.root, "p.preferences_pb").apply { writeBytes(bytes) }
+        val stale = bytes.copyOf().also { it[19_999] = 7 }
+        val backup = File(tmpFolder.root, "p.preferences_pb.bak").apply { writeBytes(stale) }
+
+        writeShadowCopyAtomically(source, backup)
+
+        assertArrayEquals(bytes, backup.readBytes())
+    }
+
+    @Test
+    fun `missing backup is created`() {
+        val source = File(tmpFolder.root, "p.preferences_pb").apply { writeBytes(byteArrayOf(4, 5)) }
+        val backup = File(tmpFolder.root, "p.preferences_pb.bak")
+
+        writeShadowCopyAtomically(source, backup)
+
+        assertArrayEquals(byteArrayOf(4, 5), backup.readBytes())
+    }
+
+    @Test
+    fun `sameBytes compares content, not only length`() {
+        val a = File(tmpFolder.root, "a").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val b = File(tmpFolder.root, "b").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val c = File(tmpFolder.root, "c").apply { writeBytes(byteArrayOf(1, 2, 4)) }
+        assertTrue(sameBytes(a, b))
+        assertFalse(sameBytes(a, c))
+        assertFalse(sameBytes(a, File(tmpFolder.root, "missing")))
+    }
+
+    @Test
     fun `runs never overlap`() {
         val active = AtomicInteger(0)
         val maxActive = AtomicInteger(0)

@@ -1,6 +1,7 @@
 package com.nuvio.tv.core.player
 
 import com.nuvio.tv.core.player.autosync.AutoSyncCandidateScope
+import com.nuvio.tv.core.util.contextUiStrings
 import com.nuvio.tv.core.util.safeHost
 import android.util.Log
 import androidx.media3.common.C
@@ -14,6 +15,7 @@ import com.nuvio.tv.R
 import com.nuvio.tv.data.local.AVAILABLE_SUBTITLE_LANGUAGES
 import com.nuvio.tv.data.local.InternalPlayerEngine
 import com.nuvio.tv.domain.model.Subtitle
+import com.nuvio.tv.ui.screens.player.subtitleMatchesFile
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -96,9 +98,11 @@ internal fun PlayerRuntimeController.updateAvailableTracks(tracks: Tracks) {
                         format.channelCount
                     )
                     val langDisplay = format.language?.takeIf { it != "und" }?.let {
-                        com.nuvio.tv.core.util.languageCodeToName(it)
+                        com.nuvio.tv.core.util.languageCodeToName(
+                            it, textContext.getString(R.string.subtitle_language_unknown)
+                        )
                     }
-                    val baseName = format.label ?: langDisplay ?: context.getString(R.string.player_track_audio_fallback, audioTracks.size + 1)
+                    val baseName = format.label ?: langDisplay ?: textContext.getString(R.string.player_track_audio_fallback, audioTracks.size + 1)
                     val suffix = listOfNotNull(codecName, channelLayout).joinToString(" ")
                     val displayName = if (suffix.isNotEmpty()) "$baseName ($suffix)" else baseName
 
@@ -139,7 +143,7 @@ internal fun PlayerRuntimeController.updateAvailableTracks(tracks: Tracks) {
                     subtitleTracks.add(
                         TrackInfo(
                             index = subtitleTracks.size,
-                            name = format.label ?: format.language ?: context.getString(R.string.player_track_subtitle_fallback, subtitleTracks.size + 1),
+                            name = format.label ?: format.language ?: textContext.getString(R.string.player_track_subtitle_fallback, subtitleTracks.size + 1),
                             language = format.language,
                             trackId = format.id,
                             codec = TrackFormatNames.formatName(format.sampleMimeType, format.codecs),
@@ -332,11 +336,12 @@ private fun formatSupportRank(@C.FormatSupport formatSupport: Int): Int {
     }
 }
 
-private fun PlayerRuntimeController.rememberEffectiveExoSubtitleSelectionForEngineSwitch(
+internal fun PlayerRuntimeController.rememberEffectiveExoSubtitleSelectionForEngineSwitch(
     subtitleTracks: List<TrackInfo>,
     selectedSubtitleIndex: Int
 ) {
     if (isUsingMpvEngine()) return
+    if (trackSelection.rewindSubtitles.showing) return // Spec 222: not a choice
 
     val selection = when {
         selectedSubtitleIndex >= 0 -> {
@@ -354,12 +359,7 @@ private fun PlayerRuntimeController.rememberEffectiveExoSubtitleSelectionForEngi
         }
         _uiState.value.selectedAddonSubtitle != null -> {
             val addon = _uiState.value.selectedAddonSubtitle ?: return
-            PlayerRuntimeController.RememberedSubtitleSelection.Addon(
-                id = addon.id,
-                url = addon.url,
-                language = addon.lang,
-                addonName = addon.addonName
-            )
+            addon.toRememberedSelection()
         }
         else -> null
     }
@@ -433,14 +433,7 @@ internal fun buildEffectiveTrackPreferenceSnapshot(
         )
     }
     val subtitle = when {
-        state.selectedAddonSubtitle != null -> state.selectedAddonSubtitle.let { selected ->
-            PlayerRuntimeController.RememberedSubtitleSelection.Addon(
-                id = selected.id,
-                url = selected.url,
-                language = selected.lang,
-                addonName = selected.addonName
-            )
-        }
+        state.selectedAddonSubtitle != null -> state.selectedAddonSubtitle.toRememberedSelection()
         state.selectedSubtitleTrackIndex >= 0 ->
             state.subtitleTracks.getOrNull(state.selectedSubtitleTrackIndex)?.let { track ->
                 PlayerRuntimeController.RememberedSubtitleSelection.Internal(
@@ -466,7 +459,7 @@ internal fun buildEffectiveTrackPreferenceSnapshot(
  * Seeds the engine-switch carry channel with the effective selections before a
  * same-engine player rebuild. Called by rebuildCurrentStream for every same-engine
  * rebuild (Spec 21 P7: libass, deferred rungs, error-recovery rebuilds, passthrough
- * return, tunneled audio switch where its own carry already occupies the channel),
+ * return, tunneled audio switch where its own carry already holds the picked audio),
  * and directly by the two rebuilds outside it: the P5 bitstream retry and the
  * background-crash release that resumeForLifecycle rebuilds. The restore path consumes the channel
  * with top priority on the rebuilt player's first TRACKS update, exactly like
@@ -474,8 +467,9 @@ internal fun buildEffectiveTrackPreferenceSnapshot(
  * from re-running over a carried user pick. An ADDON subtitle carry resolves
  * only after the rebuilt player's own addon re-fetch repopulates the list
  * (initial TRACKS defer, then direct attach — no pause-parking); if that fetch
- * fails, behavior equals pre-fix and the occupied channel simply expires with
- * the stream. Every recovery rebuild carries the full snapshot: none of them
+ * fails, the subtitle stops waiting and the automatic pick runs. A carry the last
+ * rebuild has not finished applying is completed, never replaced
+ * ([TrackSelectionState.carrySeeded]). Every recovery rebuild carries the full snapshot: none of them
  * deliberately changes a track selection — the PCM and denied-audio retries
  * re-map the audio DECODER (forced-PCM sink, FFmpeg renderer priority), and the
  * same selected track is expected to play through the new pipeline (review
@@ -483,29 +477,25 @@ internal fun buildEffectiveTrackPreferenceSnapshot(
  * premise the rebuild code disproves).
  */
 internal fun PlayerRuntimeController.seedTrackPreferenceCarryForPlayerRebuild() {
+    endRewindSubtitles()
+    // The player is going: its fetch must not end in a restore that uses up the carry on it. The next start fetches.
+    addonSubtitleFetchJob?.cancel()
+    addonSubtitleFetchJob = null
     val seed = buildRebuildCarrySeed(
         state = _uiState.value,
         subtitlesDeliberatelyDisabled = trackSelection.subtitleDisabledByPersistedPreference ||
             (trackSelection.rememberedTrackPreference?.subtitle == PlayerRuntimeController.RememberedSubtitleSelection.Disabled),
-        channelOccupied = trackSelection.pendingEngineSwitchTrackPreference != null,
         streamUrl = currentStreamUrl
     ) ?: return
-    trackSelection.pendingEngineSwitchTrackPreference = seed
+    trackSelection.carrySeeded(seed)
 }
 
-/**
- * Pure seeding decision: null when the channel is occupied by a genuine
- * engine-switch carry (first-wins — never clobber) or when nothing is worth
- * carrying. Extracted so the guard and the seeded fields are pin-able in unit
- * tests; deleting the call or inverting the guard must fail them.
- */
+/** What a rebuild carries: null when nothing is worth carrying. Pure, so the seeded fields are pinned in unit tests. */
 internal fun buildRebuildCarrySeed(
     state: PlayerUiState,
     subtitlesDeliberatelyDisabled: Boolean,
-    channelOccupied: Boolean,
     streamUrl: String
 ): PlayerRuntimeController.PendingEngineSwitchTrackPreference? {
-    if (channelOccupied) return null
     val preference = buildEffectiveTrackPreferenceSnapshot(
         state = state,
         subtitlesDeliberatelyDisabled = subtitlesDeliberatelyDisabled
@@ -574,6 +564,13 @@ internal fun PlayerRuntimeController.maybeRestorePendingAudioSelectionAfterSubti
     val targetLang = normalizeTrackMatchValue(pending.language)
     val targetName = normalizeTrackMatchValue(pending.name)
 
+    // The same file reloaded: of two tracks with one name, the one at the same place was playing.
+    val samePlaceIndex = pending.index?.takeIf { index ->
+        audioTracks.getOrNull(index)?.let { track ->
+            normalizeTrackMatchValue(track.name) == targetName && normalizeTrackMatchValue(track.language) == targetLang
+        } == true
+    } ?: -1
+
     fun languageMatches(trackLanguage: String?): Boolean {
         val trackLang = normalizeTrackMatchValue(trackLanguage)
         return !targetLang.isNullOrBlank() &&
@@ -606,6 +603,7 @@ internal fun PlayerRuntimeController.maybeRestorePendingAudioSelectionAfterSubti
     }
 
     val index = when {
+        samePlaceIndex >= 0 -> samePlaceIndex
         exactNameIndex >= 0 -> exactNameIndex
         nameContainsIndex >= 0 -> nameContainsIndex
         else -> languageIndex
@@ -676,6 +674,15 @@ internal fun PlayerRuntimeController.findMatchingTrackIndexForEngineSwitchToMpv(
     )
 }
 
+/**
+ * ExoPlayer names a language "ja" where mpv says "jpn": a choice saved on one engine matches on the other. Only for the
+ * exact-name and language steps: the engines number tracks differently, so the literal comparison in the id and
+ * name-contains steps is what keeps an id from matching another engine's unrelated track.
+ */
+private fun PlayerRuntimeController.trackLanguageMatchesSaved(trackLanguage: String?, savedLanguage: String): Boolean =
+    normalizeTrackMatchValue(trackLanguage) == savedLanguage ||
+        PlayerSubtitleUtils.matchesLanguageCode(trackLanguage, savedLanguage)
+
 private fun PlayerRuntimeController.findStrictMatchingTrackIndex(
     tracks: List<TrackInfo>,
     target: PlayerRuntimeController.RememberedTrackSelection
@@ -699,7 +706,7 @@ private fun PlayerRuntimeController.findStrictMatchingTrackIndex(
     val exactNameIndex = if (!targetName.isNullOrBlank()) {
         tracks.indexOfFirst { track ->
             normalizeTrackMatchValue(track.name) == targetName &&
-                    (targetLang.isNullOrBlank() || normalizeTrackMatchValue(track.language) == targetLang)
+                    (targetLang.isNullOrBlank() || trackLanguageMatchesSaved(track.language, targetLang))
         }
     } else {
         -1
@@ -734,7 +741,7 @@ private fun PlayerRuntimeController.findLanguageFallbackTrackIndex(
         val langCandidates = tracks.indices.filter { index ->
             val trackLang = normalizeTrackMatchValue(tracks[index].language)
             !trackLang.isNullOrBlank() &&
-                    (trackLang == targetLang ||
+                    (trackLanguageMatchesSaved(trackLang, targetLang) ||
                             trackLang.startsWith("$targetLang-") ||
                             trackLang.startsWith("${targetLang}_"))
         }
@@ -861,7 +868,19 @@ internal fun PlayerRuntimeController.applyPersistedTrackPreference(
     audioTracks: List<TrackInfo>,
     subtitleTracks: List<TrackInfo>
 ) {
+    if (audioTracks.isNotEmpty() || subtitleTracks.isNotEmpty()) trackSelection.awaitingTracks = false
+    if (trackSelection.rewindSubtitles.showing) return // Spec 222: a saved Off would turn it off
     val source = trackSelection.beginRestore(currentStreamUrl) ?: return
+    val subtitleSource = trackSelection.subtitleBehindCarry(source)
+    restoreTrackPreference(source, audioTracks, subtitleTracks)
+    subtitleSource?.let { restoreTrackPreference(it, audioTracks, subtitleTracks) }
+}
+
+private fun PlayerRuntimeController.restoreTrackPreference(
+    source: TrackSelectionResolver.Source,
+    audioTracks: List<TrackInfo>,
+    subtitleTracks: List<TrackInfo>
+) {
     val pending = source.preference
     var updatedSubtitleIndex: Int? = null
     var updatedAddonSubtitle: com.nuvio.tv.domain.model.Subtitle? = null
@@ -892,6 +911,11 @@ internal fun PlayerRuntimeController.applyPersistedTrackPreference(
 
     val subtitleStep = pending.subtitle?.let { subtitleSelection ->
         val state = _uiState.value
+        val streamSubtitleUrls = if (currentStreamSubtitles.isEmpty()) {
+            emptySet()
+        } else {
+            currentStreamSubtitles.mapTo(HashSet()) { it.url }
+        }
         TrackSelectionResolver.subtitleStep(
             selection = subtitleSelection,
             subtitleTracks = subtitleTracks,
@@ -900,6 +924,9 @@ internal fun PlayerRuntimeController.applyPersistedTrackPreference(
             carrySourceEngine = source.carrySourceEngine,
             usingMpv = isUsingMpvEngine(),
             sparseMpvSubtitleMetadata = hasSparseMpvSubtitleMetadataForEngineSwitch(subtitleTracks),
+            streamSubtitleUrls = streamSubtitleUrls,
+            phoneSubtitle = state.phoneSubtitle,
+            tracksListed = !trackSelection.awaitingTracks || hasRenderedFirstFrame, // a silent film lists none
             matchInternal = { target, carryEngine ->
                 if (carryEngine != null) {
                     findMatchingTrackIndexForEngineSwitchToMpv(
@@ -914,6 +941,21 @@ internal fun PlayerRuntimeController.applyPersistedTrackPreference(
         )
     }
     var keepSubtitle = subtitleStep?.keepsPending ?: false
+    if (subtitleStep != null) {
+        val isChoice = trackSelection.isChosenSubtitle(pending.subtitle)
+        trackSelection.subtitleChoiceRestored = isChoice && when (subtitleStep) {
+            is TrackSelectionResolver.SubtitleStep.Disable,
+            is TrackSelectionResolver.SubtitleStep.InternalSelect,
+            is TrackSelectionResolver.SubtitleStep.InternalAlreadySelected,
+            is TrackSelectionResolver.SubtitleStep.InternalAddonFallback,
+            is TrackSelectionResolver.SubtitleStep.AddonSelect,
+            TrackSelectionResolver.SubtitleStep.AddonAwaitList -> true
+            TrackSelectionResolver.SubtitleStep.InternalDeferred,
+            TrackSelectionResolver.SubtitleStep.InternalSparseMpvDefer,
+            is TrackSelectionResolver.SubtitleStep.InternalNoMatch,
+            TrackSelectionResolver.SubtitleStep.AddonNoMatch -> false
+        }
+    }
     when (subtitleStep) {
         null -> Unit
         is TrackSelectionResolver.SubtitleStep.Disable -> {
@@ -972,21 +1014,28 @@ internal fun PlayerRuntimeController.applyPersistedTrackPreference(
             )
             trackSelection.autoSubtitleSelected = true
             trackSelection.subtitleAddonRestoredByPersistedPreference = true
-            trackSelection.pendingRestoredAddonSubtitle = addonMatch
+            // The phone's file is in no addon list: the fetch's end would put one in its (blank) language in its place.
+            if (!addonMatch.isFromPhone) trackSelection.pendingRestoredAddonSubtitle = addonMatch
             selectAddonSubtitle(addonMatch)
             // Spec 108: the user's own pick for this series: kept if it fits; only when it does not,
-            // another same-language subtitle that does. A rebuild's carried pick is checked only.
+            // another same-language subtitle that does. A rebuild's carried pick, or one made by hand on this
+            // stream before the player listed its tracks, is checked only.
             maybeRunAutomaticSubtitleSync(
                 addonMatch,
-                if (source.channel == TrackSelectionResolver.Channel.ENGINE_SWITCH_CARRY) {
+                if (source.channel == TrackSelectionResolver.Channel.ENGINE_SWITCH_CARRY ||
+                    trackSelection.isUserExplicitSubtitleSelection
+                ) {
                     AutoSyncCandidateScope.SELECTED_ONLY
                 } else {
                     AutoSyncCandidateScope.SELECTED_THEN_SEARCH
                 }
             )
             updatedAddonSubtitle = addonMatch
-            // Checked after the selection: MPV must report the addon track selected.
-            keepSubtitle = subtitleStep.keepsPendingAfterSelect { isMpvAddonSubtitleTrackActive(addonMatch) }
+            // Checked after the selection: MPV must report the addon track selected, which it never does for a file
+            // over the size cap. Without a view yet, nothing took it.
+            keepSubtitle = mpvTooLargeAddonSubtitleKey != addonSubtitleKey(addonMatch) &&
+                (subtitleStep.keepsPendingAfterSelect { isMpvAddonSubtitleTrackActive(addonMatch) } ||
+                    (isUsingMpvEngine() && mpvView == null))
         }
         TrackSelectionResolver.SubtitleStep.AddonAwaitList -> {
             // Addon subtitles haven't loaded yet — keep the preference so it can be
@@ -998,8 +1047,9 @@ internal fun PlayerRuntimeController.applyPersistedTrackPreference(
         TrackSelectionResolver.SubtitleStep.AddonNoMatch -> {
             // The cleared preference lets tryAutoSelectPreferredSubtitleFromAvailableTracks
             // run its normal logic (prefer embedded over addon); reset the flags a defer
-            // phase may have set.
+            // phase may have set, and the hand-pick latch an mpv start keeps (not while mpv still loads the pick).
             trackSelection.autoSubtitleSelected = false
+            if (mpvAddonSubtitleKeyInFlight() == null) trackSelection.isUserExplicitSubtitleSelection = false
             trackSelection.subtitleAddonRestoredByPersistedPreference = false
         }
     }
@@ -1178,7 +1228,7 @@ private fun audioTrackMatchesLanguage(track: TrackInfo, target: String): Boolean
     )
 }
 
-private fun trackMatchesLanguage(
+internal fun trackMatchesLanguage(
     name: String?,
     language: String?,
     trackId: String?,
@@ -1186,12 +1236,38 @@ private fun trackMatchesLanguage(
 ): Boolean {
     if (PlayerSubtitleUtils.matchesLanguageCode(language, target)) return true
     val normalizedTarget = PlayerSubtitleUtils.normalizeLanguageCode(target)
-    val targetName = languageCodeToName(target).lowercase(Locale.ROOT)
     val haystack = listOfNotNull(name, language, trackId)
         .joinToString(" ")
         .lowercase(Locale.ROOT)
     return languageCodeAppearsInHaystack(haystack, normalizedTarget) ||
-        (targetName.isNotBlank() && haystack.contains(targetName))
+        languageNameAppearsInHaystack(haystack, target)
+}
+
+/**
+ * Whether the lowercased [haystack] holds [code]'s name, inflected or not ("Englische", "Malaysian"). Of the English
+ * names of the languages on offer, regional variants aside, only Malay is part of another one, Malayalam (216/L4-07).
+ */
+private fun languageNameAppearsInHaystack(haystack: String, code: String): Boolean {
+    val label = if (PlayerSubtitleUtils.normalizeLanguageCode(code) == "ms") {
+        languageMatchNames("ml").fold(haystack) { rest, malayalam -> rest.replace(malayalam, " ") }
+    } else {
+        haystack
+    }
+    return languageMatchNames(code).any { label.contains(it) }
+}
+
+/**
+ * [code]'s language name in English and in the app language, lowercased, for matching track labels: a label is most
+ * often English ("English") whatever the app language, and may be in the app's own ("Englisch").
+ */
+private fun languageMatchNames(code: String): List<String> {
+    val appLocale = Locale.getDefault()
+    // An English app language needs one lookup (the old behaviour); these run per track and per subtitle language.
+    val locales = if (appLocale.language == Locale.ENGLISH.language) listOf(appLocale) else listOf(Locale.ENGLISH, appLocale)
+    return locales
+        .map { languageCodeToName(code, displayLocale = it).lowercase(Locale.ROOT) }
+        .filter { it.isNotBlank() }
+        .distinct()
 }
 
 internal fun PlayerRuntimeController.selectedAudioMatchesResolvedPreferredAudio(track: TrackInfo): Boolean {
@@ -1199,7 +1275,8 @@ internal fun PlayerRuntimeController.selectedAudioMatchesResolvedPreferredAudio(
 }
 
 private fun languageCodeAppearsInHaystack(haystack: String, normalizedTarget: String): Boolean {
-    if (normalizedTarget.isBlank()) return false
+    // In a label "HI" is hearing impaired, not Hindi (216/L4-07).
+    if (normalizedTarget.isBlank() || normalizedTarget == "hi") return false
     var searchFrom = 0
     while (searchFrom <= haystack.length - normalizedTarget.length) {
         val matchIndex = haystack.indexOf(normalizedTarget, startIndex = searchFrom)
@@ -1224,15 +1301,15 @@ private fun subtitleTrackMatchesSelectedAudioLanguage(
         if (subtitleTrackMatchesLanguage(subtitleTrack, audioLanguage)) return true
     }
 
-    val subtitleLanguageName = subtitleTrack.language
+    val subtitleLanguage = subtitleTrack.language
         ?.takeIf { it.isNotBlank() && !it.equals("und", ignoreCase = true) }
-        ?.let { languageCodeToName(it).lowercase(Locale.ROOT) }
+        ?: return false
     val audioHaystack = listOfNotNull(
         selectedAudioTrack.name,
         selectedAudioTrack.language,
         selectedAudioTrack.trackId
     ).joinToString(" ").lowercase(Locale.ROOT)
-    return !subtitleLanguageName.isNullOrBlank() && audioHaystack.contains(subtitleLanguageName)
+    return languageNameAppearsInHaystack(audioHaystack, subtitleLanguage)
 }
 
 internal fun selectedAudioTrackForSubtitleMatching(state: PlayerUiState): TrackInfo? {
@@ -1250,12 +1327,26 @@ internal fun selectedAudioLanguageTarget(track: TrackInfo): String? {
         .lowercase(Locale.ROOT)
     return AVAILABLE_SUBTITLE_LANGUAGES.firstOrNull { language ->
         val code = language.code.lowercase(Locale.ROOT)
-        val name = languageCodeToName(language.code).lowercase(Locale.ROOT)
-        languageCodeAppearsInHaystack(haystack, code) || (name.isNotBlank() && haystack.contains(name))
+        languageCodeAppearsInHaystack(haystack, code) || languageNameAppearsInHaystack(haystack, language.code)
     }?.code
 }
 
-private fun addonSubtitleIsForced(subtitle: Subtitle): Boolean {
+/**
+ * The addon subtitle auto-pick takes for [target]: among [subtitles] in that language that pass [allowed], the
+ * first whose release matches the playing file ([subtitleMatchesFile], Spec 161 S1), else the first in list order.
+ */
+internal fun pickAddonSubtitleForLanguage(
+    subtitles: List<Subtitle>,
+    target: String,
+    playingFileName: String?,
+    allowed: (Subtitle) -> Boolean
+): Subtitle? {
+    val candidates = subtitles.filter { allowed(it) && PlayerSubtitleUtils.matchesLanguageCode(it.lang, target) }
+    return candidates.firstOrNull { subtitleMatchesFile(it.releaseName, it.releaseGroup, playingFileName) }
+        ?: candidates.firstOrNull()
+}
+
+internal fun addonSubtitleIsForced(subtitle: Subtitle): Boolean {
     return listOf(subtitle.id, subtitle.url, subtitle.addonName).any {
         it.contains("forced", ignoreCase = true)
     }
@@ -1264,12 +1355,11 @@ private fun addonSubtitleIsForced(subtitle: Subtitle): Boolean {
 private fun addonSubtitleMatchesLanguage(subtitle: Subtitle, target: String): Boolean {
     if (PlayerSubtitleUtils.matchesLanguageCode(subtitle.lang, target)) return true
     val normalizedTarget = PlayerSubtitleUtils.normalizeLanguageCode(target)
-    val targetName = languageCodeToName(target).lowercase(Locale.ROOT)
     val haystack = listOf(subtitle.lang, subtitle.id, subtitle.url, subtitle.addonName)
         .joinToString(" ")
         .lowercase(Locale.ROOT)
     return languageCodeAppearsInHaystack(haystack, normalizedTarget) ||
-        (targetName.isNotBlank() && haystack.contains(targetName))
+        languageNameAppearsInHaystack(haystack, target)
 }
 
 private fun addonSubtitleMatchesSelectedAudioLanguage(
@@ -1280,15 +1370,15 @@ private fun addonSubtitleMatchesSelectedAudioLanguage(
         if (addonSubtitleMatchesLanguage(subtitle, audioLanguage)) return true
     }
 
-    val subtitleLanguageName = subtitle.lang
+    val subtitleLanguage = subtitle.lang
         .takeIf { it.isNotBlank() && !it.equals("und", ignoreCase = true) }
-        ?.let { languageCodeToName(it).lowercase(Locale.ROOT) }
+        ?: return false
     val audioHaystack = listOfNotNull(
         selectedAudioTrack.name,
         selectedAudioTrack.language,
         selectedAudioTrack.trackId
     ).joinToString(" ").lowercase(Locale.ROOT)
-    return !subtitleLanguageName.isNullOrBlank() && audioHaystack.contains(subtitleLanguageName)
+    return languageNameAppearsInHaystack(audioHaystack, subtitleLanguage)
 }
 
 internal fun PlayerRuntimeController.findBrazilianPortugueseInGenericPtTracks(
@@ -1426,15 +1516,20 @@ private fun audioMatchesSubtitleTargetForForced(audioTrack: TrackInfo, target: S
 }
 
 internal fun PlayerRuntimeController.tryAutoSelectPreferredSubtitleFromAvailableTracks() {
+    if (trackSelection.rewindSubtitles.showing) return // Spec 222: runs once it has gone
     if (trackSelection.isUserExplicitSubtitleSelection) {
         Log.d(PlayerRuntimeController.TAG, "AUTO_SUB stop: user explicitly selected current subtitle")
         return
     }
     val state = _uiState.value
+    // The panel's "Matches your file" name (PlayerScreen): the file name, else the stream's (Spec 161 S1).
+    val playingFileName = currentFilename?.takeIf { it.isNotBlank() } ?: state.currentStreamName
     val preferredTargets = subtitleLanguageTargets()
     val primaryTarget = preferredTargets.firstOrNull()
 
     if (trackSelection.autoSubtitleSelected) {
+        // 216/L4-01: only an automatic pick is upgraded, never the title's restored choice.
+        if (trackSelection.subtitleChoiceRestored) return
         val currentSelectedLang = when {
             state.selectedAddonSubtitle != null -> state.selectedAddonSubtitle.lang
             state.selectedSubtitleTrackIndex >= 0 -> state.subtitleTracks.getOrNull(state.selectedSubtitleTrackIndex)?.language
@@ -1518,9 +1613,8 @@ internal fun PlayerRuntimeController.tryAutoSelectPreferredSubtitleFromAvailable
         // If internal match is secondary and a primary addon match exists, prefer the addon.
         if (matchedTargetPosition > 0 && addonSubtitlesLoaded) {
             val primaryTarget = targets.first()
-            val primaryAddonMatch = state.addonSubtitles.firstOrNull { subtitle ->
-                PlayerSubtitleUtils.matchesLanguageCode(subtitle.lang, primaryTarget)
-            }
+            // No forced filter here, as before Spec 161 S1; a file match still ranks first.
+            val primaryAddonMatch = pickAddonSubtitleForLanguage(state.addonSubtitles, primaryTarget, playingFileName) { true }
             if (primaryAddonMatch != null) {
                 trackSelection.autoSubtitleSelected = true
                 Log.d(
@@ -1619,9 +1713,8 @@ internal fun PlayerRuntimeController.tryAutoSelectPreferredSubtitleFromAvailable
     val addonMatch = run {
         // Try each target in priority order so primary language is preferred over secondary.
         for (target in targets) {
-            val match = state.addonSubtitles.firstOrNull { subtitle ->
-                (!useForcedSubtitles || !addonSubtitleIsForced(subtitle)) &&
-                    PlayerSubtitleUtils.matchesLanguageCode(subtitle.lang, target)
+            val match = pickAddonSubtitleForLanguage(state.addonSubtitles, target, playingFileName) { subtitle ->
+                !useForcedSubtitles || !addonSubtitleIsForced(subtitle)
             }
             if (match != null) {
                 Log.d(
@@ -1759,6 +1852,7 @@ internal fun PlayerRuntimeController.refreshOsdTechBadges() {
         }
     }
     val badges = osdTechBadges(
+        s = contextUiStrings(textContext),
         width = currentVideoTrackWidth,
         height = currentVideoTrackHeight,
         hdrType = osdVideoHdrType,
@@ -1795,13 +1889,13 @@ private fun PlayerRuntimeController.degradedNoticeText(
     frameRate: Float?,
     refreshHz: Float?
 ): String = when (degradation) {
-    PlaybackDegradation.AUDIO_OFF -> context.getString(R.string.player_degraded_audio_off)
-    PlaybackDegradation.AUDIO_PCM -> context.getString(R.string.player_degraded_audio_pcm)
-    PlaybackDegradation.AUDIO_SAFE -> context.getString(R.string.player_degraded_audio_safe)
+    PlaybackDegradation.AUDIO_OFF -> textContext.getString(R.string.player_degraded_audio_off)
+    PlaybackDegradation.AUDIO_PCM -> textContext.getString(R.string.player_degraded_audio_pcm)
+    PlaybackDegradation.AUDIO_SAFE -> textContext.getString(R.string.player_degraded_audio_safe)
     PlaybackDegradation.DOLBY_VISION ->
-        context.getString(R.string.player_degraded_dolby_vision, osdVideoHdrType.orEmpty())
-    PlaybackDegradation.VC1_SOFTWARE -> context.getString(R.string.player_degraded_vc1)
-    PlaybackDegradation.FRAME_RATE -> context.getString(
+        textContext.getString(R.string.player_degraded_dolby_vision, osdVideoHdrType.orEmpty())
+    PlaybackDegradation.VC1_SOFTWARE -> textContext.getString(R.string.player_degraded_vc1)
+    PlaybackDegradation.FRAME_RATE -> textContext.getString(
         R.string.player_degraded_frame_rate,
         frameRate?.let(::frameRateLabel).orEmpty(),
         refreshHz?.let(::frameRateLabel).orEmpty()

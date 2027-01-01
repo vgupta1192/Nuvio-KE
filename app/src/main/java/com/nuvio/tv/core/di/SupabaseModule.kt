@@ -1,8 +1,7 @@
 package com.nuvio.tv.core.di
 
 import com.nuvio.tv.BuildConfig
-import com.nuvio.tv.core.auth.TransientAuthRefreshException
-import com.nuvio.tv.core.auth.shouldRetryAuthRefreshResponse
+import com.nuvio.tv.core.auth.installAuthRefreshRetryValidator
 import com.nuvio.tv.core.network.BackendRateLimitCoordinator
 import com.nuvio.tv.core.network.BackendRateLimitPlugin
 import com.nuvio.tv.core.network.backendRetryDelayMillis
@@ -10,6 +9,7 @@ import com.nuvio.tv.core.network.isRetryableBackendResponse
 import com.nuvio.tv.core.network.isSafeBackendRetryRequest
 import com.nuvio.tv.core.network.access.AccessHeaderInterceptor
 import com.nuvio.tv.core.network.dns.AppDns
+import com.nuvio.tv.core.util.StartupLatencyTrace
 import com.nuvio.tv.data.local.ServerConfigurationStore
 import com.nuvio.tv.domain.model.ServerConfiguration
 import dagger.Module
@@ -26,10 +26,8 @@ import io.github.jan.supabase.postgrest.postgrest
 import io.github.jan.supabase.storage.Storage
 import io.github.jan.supabase.storage.storage
 import io.ktor.client.engine.okhttp.OkHttp
-import io.ktor.client.plugins.HttpResponseValidator
 import io.ktor.client.plugins.HttpRequestRetry
 import io.ktor.client.plugins.defaultRequest
-import io.ktor.client.statement.request
 import io.ktor.http.HttpHeaders
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -51,9 +49,13 @@ object SupabaseModule {
     fun provideSupabaseClient(
         serverConfiguration: ServerConfiguration
     ): SupabaseClient = runBlocking(Dispatchers.IO) {
+        // Spec 177 S1: this provider blocks the calling thread (main, when AuthManager is built in
+        // Application.onCreate) until the client is ready, so it is a candidate for the cold-start
+        // cost between `app_create_start` and `app_injected`.
+        StartupLatencyTrace.mark("supabase_client_start")
         val userAgent = "NuvioTV/${BuildConfig.VERSION_NAME.ifBlank { "dev" }}"
         val rateLimitCoordinator = BackendRateLimitCoordinator()
-        createSupabaseClient(
+        val client = createSupabaseClient(
             supabaseUrl = serverConfiguration.backendUrl,
             supabaseKey = serverConfiguration.publishableKey
         ) {
@@ -90,32 +92,20 @@ object SupabaseModule {
                 defaultRequest {
                     headers.append(HttpHeaders.UserAgent, userAgent)
                 }
-                HttpResponseValidator {
-                    validateResponse { response ->
-                        val requestUrl = response.request.url
-                        if (
-                            shouldRetryAuthRefreshResponse(
-                                statusCode = response.status.value,
-                                path = requestUrl.encodedPath,
-                                grantType = requestUrl.parameters.get("grant_type"),
-                                server = response.headers[HttpHeaders.Server],
-                                cloudflareRay = response.headers["CF-Ray"]
-                            )
-                        ) {
-                            throw TransientAuthRefreshException(response.status.value)
-                        }
-                    }
-                }
+                installAuthRefreshRetryValidator()
             }
             install(Auth) {
                 alwaysAutoRefresh = true
-                autoLoadFromStorage = true
+                // AuthManager runs the restore in a job it can cancel at sign-out (Spec 162 S6 F3).
+                autoLoadFromStorage = false
                 autoSaveToStorage = true
                 enableLifecycleCallbacks = false
             }
             install(Postgrest)
             install(Storage)
         }
+        StartupLatencyTrace.mark("supabase_client_ready")
+        client
     }
 
 

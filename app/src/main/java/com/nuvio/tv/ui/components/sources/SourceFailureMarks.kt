@@ -5,8 +5,8 @@ import com.nuvio.tv.core.stream.FailureCause
 import com.nuvio.tv.core.stream.FailureMark
 import com.nuvio.tv.core.stream.RecentFailure
 import com.nuvio.tv.core.stream.RecentFailures
+import com.nuvio.tv.core.util.UiStrings
 import com.nuvio.tv.domain.model.Stream
-import com.nuvio.tv.ui.screens.player.FailureStrings
 import com.nuvio.tv.ui.screens.player.PlaybackFailureCopy
 
 /**
@@ -24,22 +24,22 @@ internal object SourceFailureMarks {
      * [stream]'s mark: the store's entry aged to [recent]'s read time, else, for a source that failed
      * in this player session ([deadUrls]) that the store has no entry for, "Failed · just now".
      */
-    fun forRow(stream: Stream, recent: RecentFailures, deadUrls: Set<String>, s: FailureStrings): SourceFailureMark? {
+    fun forRow(stream: Stream, recent: RecentFailures, deadUrls: Set<String>, s: UiStrings): SourceFailureMark? {
         recent.markFor(stream)?.let { return of(it, recent.readAtEpochMs, s) }
         val url = stream.getStreamUrl() ?: return null
         return if (url in deadUrls) justNow(s) else null
     }
 
     /** A stored failure [recent] as of [nowEpochMs]. */
-    fun of(recent: RecentFailure, nowEpochMs: Long, s: FailureStrings): SourceFailureMark =
+    fun of(recent: RecentFailure, nowEpochMs: Long, s: UiStrings): SourceFailureMark =
         SourceFailureMark(reason(recent.mark, s), age((nowEpochMs - recent.atEpochMs).coerceAtLeast(0L), s))
 
     /** A source dead in this player session that the store has no entry for: "Failed · just now". */
-    fun justNow(s: FailureStrings): SourceFailureMark =
+    fun justNow(s: UiStrings): SourceFailureMark =
         SourceFailureMark(reason(null, s), s.get(R.string.failure_ago_just_now))
 
     /** The D4 row mark; "Too slow: 18 of 70 Mbit/s" when both speeds are known. */
-    fun reason(mark: FailureMark?, s: FailureStrings): String {
+    fun reason(mark: FailureMark?, s: UiStrings): String {
         val measured = mark?.measuredMbps
         val needed = mark?.neededMbps
         if (mark?.cause == FailureCause.TOO_SLOW && measured != null && needed != null) {
@@ -77,7 +77,7 @@ internal object SourceFailureMarks {
     }
 
     /** "just now" under a minute, "N min ago" under an hour, else "N h ago" (the window is a day). */
-    fun age(elapsedMs: Long, s: FailureStrings): String = when {
+    fun age(elapsedMs: Long, s: UiStrings): String = when {
         elapsedMs < MINUTE_MS -> s.get(R.string.failure_ago_just_now)
         elapsedMs < HOUR_MS -> s.get(R.string.failure_ago_minutes, (elapsedMs / MINUTE_MS).toInt())
         else -> s.get(R.string.failure_ago_hours, (elapsedMs / HOUR_MS).toInt())

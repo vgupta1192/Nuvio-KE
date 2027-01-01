@@ -1,7 +1,9 @@
 package com.nuvio.tv.core.update
 
 import android.content.Context
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import androidx.core.content.pm.PackageInfoCompat
 import com.nuvio.tv.core.di.Validated
@@ -16,6 +18,7 @@ import okio.HashingSink
 import okio.sink
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -32,8 +35,8 @@ sealed interface DownloadResult {
     data class Verified(val apk: File) : DownloadResult
 
     /**
-     * The whole file arrived but it is not what the release promised (digest) or not this app's
-     * next build (archive): downloading it again cannot help.
+     * The whole file arrived but it is not what the release promised (digest), not this app's
+     * next build (archive) or not signed like the installed app (signer): downloading it again cannot help.
      */
     data object Rejected : DownloadResult
 
@@ -41,8 +44,22 @@ sealed interface DownloadResult {
     data object Failed : DownloadResult
 }
 
-/** What an APK file declares about itself; null from the reader when it does not parse. */
-data class ApkIdentity(val packageName: String, val versionCode: Long)
+/**
+ * What an APK file declares about itself; null from the reader when it does not parse. [signers]: the
+ * SHA-256 (lowercase hex) of each certificate that signed its contents, empty when none could be read.
+ */
+data class ApkIdentity(val packageName: String, val versionCode: Long, val signers: Set<String>)
+
+/** SHA-256 (lowercase hex) of one signing certificate's encoded bytes, the digest `apksigner` prints. */
+internal fun certDigest(encoded: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(encoded).joinToString("") { "%02x".format(it) }
+
+/**
+ * Spec 159 U4: the downloaded APK must carry exactly the installed app's signers. An empty set on
+ * either side (unreadable) never matches, so an unknown signer is rejected rather than handed on.
+ */
+internal fun signersMatch(installed: Set<String>, archive: Set<String>): Boolean =
+    installed.isNotEmpty() && installed == archive
 
 /**
  * The validated client (TMDB's TLS rules) for an APK download (Spec 52 P8), never the @Download client
@@ -58,8 +75,8 @@ internal fun apkDownloadClient(validated: OkHttpClient): OkHttpClient = validate
 
 /**
  * Downloads a release's APK (Spec 52 P8): streams to a fixed name with SHA-256 on the fly, stops
- * past the size GitHub reported, then size, digest and the archive's own package name and
- * versionCode must match before the file is handed out. Any other end deletes what was written; a cancel
+ * past the size GitHub reported, then size, digest, the archive's own package name and versionCode,
+ * and its signers (the installed app's, Spec 159 U4) must match before the file is handed out. Any other end deletes what was written; a cancel
  * landing during the rename or the archive check (neither stops for it) can leave the verified file, which
  * the caller deletes (UpdateController's cancel path).
  * The URL is the fresh offer's, https by [releaseOffer]'s rule.
@@ -69,12 +86,14 @@ class ApkDownloader internal constructor(
     private val client: OkHttpClient,
     private val dir: File,
     private val packageName: String,
+    private val installedSigners: () -> Set<String>,
     private val readArchive: (File) -> ApkIdentity?
 ) {
     @Inject constructor(@Validated validated: OkHttpClient, @ApplicationContext context: Context) : this(
         apkDownloadClient(validated),
         File(context.cacheDir, UPDATES_DIR),
         context.packageName,
+        { readInstalledSigners(context.packageManager, context.packageName) },
         { apk -> readApkIdentity(context.packageManager, apk) }
     )
 
@@ -103,6 +122,7 @@ class ApkDownloader internal constructor(
                 ) {
                     return@withContext rejected("archive")
                 }
+                if (!signersMatch(installedSigners(), identity.signers)) return@withContext rejected("signer")
                 verified = true
                 DownloadResult.Verified(apk)
             } catch (e: IOException) {
@@ -157,8 +177,35 @@ class ApkDownloader internal constructor(
     }
 }
 
-@Suppress("DEPRECATION") // the PackageInfoFlags overload is API 33+; flags 0 reads the same either way
+/**
+ * Both flags on every API: an archive's `signingInfo` is null on some releases unless GET_SIGNATURES is
+ * also set (issuetracker 159537841, 243324820), and
+ * GET_SIGNATURES alone fills `signatures` on API 24-27.
+ */
+@Suppress("DEPRECATION")
+private val SIGNER_FLAGS = PackageManager.GET_SIGNATURES or
+    (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) PackageManager.GET_SIGNING_CERTIFICATES else 0)
+
+/**
+ * The current signers: `apkContentsSigners` (API 28+, no past certificates of a rotated key) when
+ * `signingInfo` is there, else the legacy `signatures`. Neither read: empty, which [signersMatch] rejects.
+ */
+@Suppress("DEPRECATION")
+private fun PackageInfo.signerDigests(): Set<String> {
+    val certs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) signingInfo?.apkContentsSigners else null
+    return (certs ?: signatures).orEmpty().map { certDigest(it.toByteArray()) }.toSet()
+}
+
+@Suppress("DEPRECATION") // the PackageInfoFlags overload is API 33+; the int flags read the same
 private fun readApkIdentity(packageManager: PackageManager, apk: File): ApkIdentity? =
-    packageManager.getPackageArchiveInfo(apk.path, 0)?.let { info ->
-        ApkIdentity(info.packageName, PackageInfoCompat.getLongVersionCode(info))
+    packageManager.getPackageArchiveInfo(apk.path, SIGNER_FLAGS)?.let { info ->
+        ApkIdentity(info.packageName, PackageInfoCompat.getLongVersionCode(info), info.signerDigests())
+    }
+
+@Suppress("DEPRECATION") // as above
+private fun readInstalledSigners(packageManager: PackageManager, packageName: String): Set<String> =
+    try {
+        packageManager.getPackageInfo(packageName, SIGNER_FLAGS).signerDigests()
+    } catch (_: PackageManager.NameNotFoundException) {
+        emptySet()
     }

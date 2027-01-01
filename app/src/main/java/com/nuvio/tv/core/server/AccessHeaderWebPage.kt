@@ -3,6 +3,7 @@ package com.nuvio.tv.core.server
 import android.content.Context
 import com.nuvio.tv.R
 import com.nuvio.tv.core.network.access.AccessSiteRules
+import com.nuvio.tv.core.util.withAppLocale
 
 /**
  * The phone page of [AccessHeaderServer] (Spec 97 A5, sandbox `s097-x4-x5-network` stage 3; the
@@ -31,13 +32,14 @@ object AccessHeaderWebPage {
         }
         return """
 <!DOCTYPE html>
-<html>
+<html ${context.htmlLangDir()}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title></title>
 <style>
+${RTL_INPUT_CSS}
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
   [hidden] { display: none !important; }
   html, body { background: #000; color: #fff; min-height: 100%; }
@@ -90,7 +92,7 @@ object AccessHeaderWebPage {
       <p class="sub c" data-t="httpsBody"></p>
     </div>
     <div class="lbl" id="siteLabel" data-t="site"></div>
-    <input id="site" class="fld" type="url" inputmode="url" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://">
+    <input id="site" dir="ltr" data-ph="ltr" class="fld" type="url" inputmode="url" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://">
     <p id="siteErr" class="fe" hidden></p>
     <div id="form">
       <button id="cf" type="button" class="chip" data-t="cloudflare"></button>
@@ -105,7 +107,7 @@ object AccessHeaderWebPage {
   <section id="saved" hidden>
     <div class="res ok"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></div>
     <h1 class="c" data-t="savedTitle"></h1>
-    <p class="sub c"><span id="savedBefore"></span><span id="savedHost"></span><span id="savedAfter"></span></p>
+    <p class="sub c"><span id="savedBefore"></span><bdi id="savedHost"></bdi><span id="savedAfter"></span></p>
     <div class="actions"><button id="another" type="button" class="btn gh" data-t="another"></button></div>
   </section>
   <p id="err" class="err" role="alert"></p>
@@ -163,6 +165,7 @@ document.querySelectorAll('[data-t]').forEach((el) => { el.textContent = T[el.da
 function field(type, placeholder) {
   const input = document.createElement('input');
   input.className = 'fld';
+  input.dir = 'ltr';
   input.type = type;
   input.placeholder = placeholder;
   input.autocomplete = 'off';

@@ -34,8 +34,8 @@ import com.nuvio.tv.ui.util.asStable
 /** The grid's row key; card keys hold across filter changes, so a settled title still shown stays. */
 internal const val LIBRARY_GRID_KEY = "library_grid"
 
-/** The list index of grid row 0: the tab row and the band lead come first. */
-internal const val LIBRARY_FIRST_GRID_ITEM = 2
+/** The list index of the first shelf or grid row: the tab row and the band lead come first. */
+internal const val LIBRARY_FIRST_BAND_ITEM = 2
 
 /** The grid's cards (no action tile) and their titles by card key (the hero's Added date, the click hand-off). */
 @Immutable
@@ -57,7 +57,7 @@ internal fun libraryGridContent(entries: List<LibraryEntry>, landscapeSetting: B
 /**
  * The grid's state: the active row (rows above it hide), the focused card, the hero's settled
  * card, focus moves and the card callbacks (stable: the cards capture them once). [listState] is
- * the Library list's; the grid's rows start at [LIBRARY_FIRST_GRID_ITEM].
+ * the Library list's; the grid's rows start at [LIBRARY_FIRST_BAND_ITEM].
  */
 @Stable
 internal class LibraryGridState(
@@ -83,8 +83,7 @@ internal class LibraryGridState(
     // A See all tile opened the grid: its first card takes focus once shown.
     private var focusFirstOnShow = false
     // Back from Details on a grid card: it seeds the hero until a card settles.
-    private var heroSeed: Int? =
-        if (viewModel.hasSavedFocus && viewModel.savedFocusRowKey == LIBRARY_GRID_KEY) viewModel.savedFocusItemIndex else null
+    private var heroSeed: Int? = savedCell()
 
     private val settled: State<ModernCarouselItem?> = derivedStateOf {
         val items = grid.items.list
@@ -146,9 +145,13 @@ internal class LibraryGridState(
         return true
     }
 
+    /** Back from Details on a grid card: its cell now ([LibrarySavedCard.indexIn]); null without one, or in an empty grid. */
+    fun savedCell(): Int? =
+        viewModel.savedCard?.takeIf { it.rowKey == LIBRARY_GRID_KEY && grid.items.isNotEmpty() }?.indexIn(grid.items.list)
+
     /** Focuses [cell], scrolling its row into the list first when it is not laid out. */
     suspend fun focusCell(cell: Int) {
-        focusGridCell(listState, LIBRARY_FIRST_GRID_ITEM, grid, requesters, cell)
+        focusGridCell(listState, LIBRARY_FIRST_BAND_ITEM, grid, requesters, cell)
     }
 
     /** Back from the grid (stage 6): the rows show from the top again; the caller focuses the pill. */
@@ -168,11 +171,14 @@ internal class LibraryGridState(
         item.metaPreview?.let { viewModel.prefetchMetaOnFocus(it.id, it.rawType) }
     }
 
+    /** Before Details opens from the focused card or its options: Back restores that card. */
+    fun onLeavingForDetail() =
+        viewModel.saveFocus(LibrarySavedCard(LIBRARY_GRID_KEY, focusedCell, focusedKey), rowScrollPositions = emptyMap())
+
     val onItemClick: (ModernCarouselItem) -> Unit = { item ->
         val payload = item.payload as? ModernPayload.Catalog
         if (payload != null) {
-            // Back from Details restores this card.
-            viewModel.saveFocus(LIBRARY_GRID_KEY, focusedCell, rowScrollPositions = emptyMap())
+            onLeavingForDetail()
             viewModel.openDetail(
                 payload.itemId,
                 payload.itemType,

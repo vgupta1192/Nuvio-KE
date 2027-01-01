@@ -30,6 +30,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
@@ -85,7 +87,8 @@ private val ADD_ICON_SIZE = 22.dp
  * bundled backgrounds, the My photos backgrounds (hold OK or MENU: [onPhotoLongPress]), the
  * profile's custom URL, then the supporter catalog (as built). [selected] marks exactly one tile.
  * [onPickFocused] gets the focused tile's pick, and null once focus leaves the tiles (or the picker
- * leaves composition) or rests on Add from phone.
+ * leaves composition) or rests on Add from phone. [returnFocus] is attached to the tile of photo
+ * [returnPhotoId], or to Add from phone when that is null (Spec 144 F20, as in [AvatarPickerGrid]).
  */
 @Composable
 fun ProfileBackgroundPicker(
@@ -103,8 +106,11 @@ fun ProfileBackgroundPicker(
     modifier: Modifier = Modifier,
     onPickFocused: (ProfileBackgroundPick?) -> Unit = {},
     onPhotoLongPress: (MyPhoto) -> Unit = {},
-    onAddFromPhone: (() -> Unit)? = null
+    onAddFromPhone: (() -> Unit)? = null,
+    returnFocus: FocusRequester? = null,
+    returnPhotoId: String? = null
 ) {
+    val returnTo = { match: Boolean -> if (match && returnFocus != null) Modifier.focusRequester(returnFocus) else Modifier }
     val latestOnPickFocused by rememberUpdatedState(onPickFocused)
     DisposableEffect(Unit) {
         onDispose { latestOnPickFocused(null) }
@@ -145,7 +151,8 @@ fun ProfileBackgroundPicker(
                 pick = null,
                 selected = selected,
                 onFocused = latestOnPickFocused,
-                onClick = onAddFromPhone
+                onClick = onAddFromPhone,
+                modifier = returnTo(returnPhotoId == null)
             ) {
                 // `.u44bt i.add`: the phone-plus glyph on a faint fill.
                 Box(
@@ -162,8 +169,9 @@ fun ProfileBackgroundPicker(
             }
         }
         bundledBackgrounds.forEach { background ->
+            val name = stringResource(background.nameRes)
             ProfileBackgroundItem(
-                label = background.displayName,
+                label = name,
                 pick = ProfileBackgroundPick.Local(ProfileLookPick.Bundled(background.slug)),
                 selected = selected,
                 onFocused = latestOnPickFocused,
@@ -171,7 +179,7 @@ fun ProfileBackgroundPicker(
             ) {
                 BundledBackgroundImage(
                     background = background,
-                    contentDescription = background.displayName,
+                    contentDescription = name,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -185,7 +193,8 @@ fun ProfileBackgroundPicker(
                     selected = selected,
                     onFocused = latestOnPickFocused,
                     onClick = { onPhotoBackgroundSelected(photo) },
-                    onLongPress = { onPhotoLongPress(photo) }
+                    onLongPress = { onPhotoLongPress(photo) },
+                    modifier = returnTo(photo.id == returnPhotoId)
                 ) {
                     PhotoBackgroundImage(
                         photo = photo,
@@ -237,6 +246,7 @@ private fun ProfileBackgroundItem(
     onFocused: (ProfileBackgroundPick?) -> Unit,
     onClick: () -> Unit,
     onLongPress: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
     val isSelected = pick != null && selected == pick
@@ -261,7 +271,7 @@ private fun ProfileBackgroundItem(
     val shape = RoundedCornerShape(10.dp)
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .width(TILE_WIDTH)
             .graphicsLayer {
                 scaleX = scale
@@ -317,14 +327,18 @@ fun ProfileBackgroundImage(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    AsyncImage(
-        model = ImageRequest.Builder(context)
+    // Remembered (Spec 181 P113): a new request per recomposition was built for nothing.
+    val request = remember(context, background.imageFile, background.id, background.assetVersion) {
+        ImageRequest.Builder(context)
             .data(background.imageFile)
             .memoryCacheKey("profile-background-${background.id}-v${background.assetVersion}")
             .diskCachePolicy(CachePolicy.DISABLED)
             .allowRgb565(false)
             .crossfade(true)
-            .build(),
+            .build()
+    }
+    AsyncImage(
+        model = request,
         contentDescription = contentDescription,
         modifier = modifier,
         contentScale = ContentScale.Crop
@@ -354,12 +368,15 @@ fun PhotoBackgroundImage(
 @Composable
 private fun LocalBackgroundImage(data: Any, contentDescription: String?, modifier: Modifier) {
     val context = LocalContext.current
-    AsyncImage(
-        model = ImageRequest.Builder(context)
+    val request = remember(context, data) {
+        ImageRequest.Builder(context)
             .data(data)
             .allowRgb565(false)
             .crossfade(true)
-            .build(),
+            .build()
+    }
+    AsyncImage(
+        model = request,
         contentDescription = contentDescription,
         modifier = modifier,
         contentScale = ContentScale.Crop
@@ -373,15 +390,18 @@ fun CustomProfileBackgroundImage(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    AsyncImage(
-        model = ImageRequest.Builder(context)
+    val request = remember(context, imageUrl) {
+        ImageRequest.Builder(context)
             .data(imageUrl)
             .memoryCacheKey("custom-profile-background-$imageUrl")
             .diskCacheKey("custom-profile-background-$imageUrl")
             .diskCachePolicy(CachePolicy.ENABLED)
             .allowRgb565(false)
             .crossfade(true)
-            .build(),
+            .build()
+    }
+    AsyncImage(
+        model = request,
         contentDescription = contentDescription,
         modifier = modifier,
         contentScale = ContentScale.Crop

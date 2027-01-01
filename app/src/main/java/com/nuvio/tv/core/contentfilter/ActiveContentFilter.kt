@@ -53,7 +53,8 @@ data class ActiveFilter(
  * Fails closed as the cap does (64/D1): an unreadable active id or unreadable settings turn every
  * built-in pack on. Preview (Spec 122 D3): only while the primary profile is active and its settings
  * name a profile that exists does the primary get that profile's filter with `preview = true`; any
- * other active profile gets its own filter, never a preview. Compiled filters are cached per settings
+ * other active profile gets its own filter, never a preview. Hidden titles (Spec 167 C) compile as one
+ * pack like My words. Compiled filters are cached per settings
  * value in two slots (active + previewed); `preview` is worked out on every call, never cached (N1). The built-in packs come from the APK's pack file,
  * read once; it is covered by PackFileTest, so a parse failure is a build defect and throws.
  */
@@ -200,6 +201,9 @@ class ActiveContentFilter internal constructor(
             is ContentFilterRead.Stored -> read.settings
         }
         val packs = buildList {
+            // Spec 167 C: first, so a card's mark and Detail's block name it before any pack that also hits.
+            val hiddenKeys = settings.hiddenTitles.flatMapTo(HashSet()) { it.keys }
+            if (hiddenKeys.isNotEmpty()) add(FilterPack(ContentFilterSettings.HIDDEN_TITLES_ID, titleKeys = hiddenKeys))
             if (settings.enabledPacks.isNotEmpty()) {
                 val builtIn = builtInPacks()
                 addAll(builtIn.filter { it.id in settings.enabledPacks })

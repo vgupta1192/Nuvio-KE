@@ -13,6 +13,7 @@ import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.upstream.Loader
 
 private const val POSITION_STALL_THRESHOLD_MS = 5_000L
 private const val POSITION_PROGRESS_EPSILON_MS = 250L
@@ -447,7 +448,8 @@ internal class PlayerPlaybackAnalyticsDiagnostics {
                 "message" to error.message,
                 "httpStatus" to error.findCause<HttpDataSource.InvalidResponseCodeException>()
                     ?.responseCode?.toString(),
-                "wasCanceled" to wasCanceled.toString()
+                "wasCanceled" to wasCanceled.toString(),
+                "thrownAt" to unexpectedLoaderFrames(error)
             )
         )
     }
@@ -514,8 +516,10 @@ internal class PlayerPlaybackAnalyticsDiagnostics {
 }
 
 private const val EXO_EVENT_LOG_TAG = "NuvioExoEvent"
+/** Matches `String.compactTraceValue()` in `PlayerLoadingDiagnostics.kt` so `thrownAt` is never cut mid-frame. */
+private const val THROWN_AT_MAX_CHARS = 160
 
-private fun Map<String, String>.toTraceDetails(): String =
+internal fun Map<String, String>.toTraceDetails(): String =
     if (isEmpty()) {
         "n/a"
     } else {
@@ -586,3 +590,29 @@ private fun details(vararg pairs: Pair<String, String?>): Map<String, String> =
     pairs.mapNotNull { (key, value) ->
         value?.takeIf { it.isNotBlank() }?.let { key to it }
     }.toMap()
+
+/**
+ * Where a crash inside a load was thrown, for the build's mapping file. Written as class#method(line) with # for
+ * the dots, so the report's host and key rules leave it alone. Caps at [maxChars] (matching `compactTraceValue`)
+ * on a whole-frame boundary so `toTraceDetails()` never severs a frame mid-name.
+ */
+internal fun unexpectedLoaderFrames(
+    error: Throwable,
+    maxFrames: Int = 4,
+    maxChars: Int = THROWN_AT_MAX_CHARS
+): String? {
+    if (error !is Loader.UnexpectedLoaderException) return null
+    val frames = error.cause?.stackTrace ?: return null
+    val out = StringBuilder()
+    var count = 0
+    for (frame in frames) {
+        if (count >= maxFrames) break
+        val formatted = "${frame.className.replace('.', '#')}#${frame.methodName}(${frame.lineNumber})"
+        val needed = if (out.isEmpty()) formatted.length else out.length + 3 + formatted.length
+        if (out.isNotEmpty() && needed > maxChars) break
+        if (out.isNotEmpty()) out.append(" < ")
+        out.append(formatted)
+        count += 1
+    }
+    return out.toString().takeIf { it.isNotEmpty() }
+}

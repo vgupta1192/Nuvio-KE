@@ -37,6 +37,8 @@ internal fun sanitizePendingAddonChange(
         } else {
             currentState.addons.map { it.url }
         },
+        // The current addons and catalogs stand in for the proposal, so nothing counts as removed against them.
+        served = if (mode.allowAddonManagement) proposedChange.served else currentState,
         proposedCatalogOrderKeys = if (mode.allowCatalogManagement) {
             proposedChange.proposedCatalogOrderKeys
         } else {
@@ -54,7 +56,8 @@ internal fun sanitizePendingAddonChange(
         } else {
             null
         },
-        proposedDisabledCollectionKeys = if (mode.allowCollectionManagement) {
+        // Which collections Home hides is stored with the catalogs, not with the collections.
+        proposedDisabledCollectionKeys = if (mode.allowCatalogManagement) {
             proposedChange.proposedDisabledCollectionKeys
         } else {
             currentState.disabledCollectionKeys

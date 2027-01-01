@@ -52,6 +52,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -481,12 +482,15 @@ private fun ChangelogVideoTile(video: ReleaseVideo, title: String, onClick: () -
     }
 }
 
+@Composable
+private fun ChangelogNotes(text: String, modifier: Modifier) = ReadingNotes(AnnotatedString(text), modifier)
+
 /**
  * `.s80notes`: the notes filling the space they are given; Up / Down scroll them while they can
- * (then focus moves on), a white ring while focused.
+ * (then focus moves on), a white ring while focused. Also a licence's notice and texts (Spec 163 U1b).
  */
 @Composable
-private fun ChangelogNotes(text: String, modifier: Modifier) {
+internal fun ReadingNotes(text: AnnotatedString, modifier: Modifier) {
     val scrollState = rememberScrollState()
     val scope = rememberCoroutineScope()
     var focused by remember { mutableStateOf(false) }

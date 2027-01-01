@@ -41,7 +41,7 @@ class PhotoUploadControllerTest {
 
     private val acceptingCodec = object : PhotoCodec {
         override fun bounds(bytes: ByteArray): PhotoBounds = PhotoBounds("image/jpeg", 512, 512)
-        override fun reencodeJpeg(bytes: ByteArray, width: Int, height: Int): ByteArray = bytes
+        override fun reencodeJpeg(bytes: ByteArray, kind: MyPhotoKind): ByteArray = bytes
     }
 
     @After
@@ -59,7 +59,7 @@ class PhotoUploadControllerTest {
     ): PhotoUploadController = PhotoUploadController(
         scope = backgroundScope,
         start = { isFull, onPending ->
-            startResult?.invoke() ?: PhotoUploadServer(newSessionToken(), { "" }, isFull, acceptingCodec, onPending, "127.0.0.1", 0)
+            startResult?.invoke() ?: PhotoUploadServer(newSessionToken(), MyPhotoKind.entries.toSet(), { "" }, isFull, acceptingCodec, onPending, "127.0.0.1", 0)
                 .also { it.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true) }
                 .let { server ->
                     started += server

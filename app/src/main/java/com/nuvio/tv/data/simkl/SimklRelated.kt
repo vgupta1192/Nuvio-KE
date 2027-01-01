@@ -23,16 +23,17 @@ internal const val SIMKL_RELATED_MAX_ITEMS = 12
 private const val CACHE_TITLES = 64
 
 /**
- * Where the detail page's More like this comes from (Spec 106 D3, E1/E6). Per profile, synced with the Nuvio account.
- * [storageId] is the persisted value: never rename it.
+ * Where the detail page's More like this comes from (Spec 106 D3, E1/E6; Spec 166 A6 adds WeTrakr). Per profile, synced
+ * with the Nuvio account. [storageId] is the persisted value: never rename it. [providerId] is the tracker it needs.
  */
-enum class RelatedTitlesSource(val storageId: String) {
-    TMDB("tmdb"),
-    SIMKL("simkl");
+enum class RelatedTitlesSource(val storageId: String, val providerId: TrackingProviderId?) {
+    TMDB("tmdb", null),
+    SIMKL("simkl", TrackingProviderId.SIMKL),
+    WETRAKR("wetrakr", TrackingProviderId.WETRAKR);
 
-    /** The source actually used: Simkl only while it is connected, else TMDB. The choice itself is kept (C3's rule). */
+    /** The source actually used: a tracker only while it is connected, else TMDB. The choice itself is kept (C3's rule). */
     fun effective(connectedProviderIds: Set<TrackingProviderId>): RelatedTitlesSource =
-        if (this == SIMKL && TrackingProviderId.SIMKL !in connectedProviderIds) TMDB else this
+        if (providerId != null && providerId !in connectedProviderIds) TMDB else this
 
     companion object {
         val DEFAULT: RelatedTitlesSource = TMDB

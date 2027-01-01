@@ -285,6 +285,44 @@ class ScoutPicksBuilderTest {
         assertEquals(listOf(501), picks.map { it.tmdbId })
     }
 
+    @Test
+    fun `a title on the tracker's Dropped list is never picked`() = runTest {
+        coEvery { service.ensureTmdbId("tt1", "movie") } returns "1"
+        coEvery { api.getMovieRecommendations(1, KEY, "en", 1) } returns page(rec(500, "Spring"), rec(501, "Coffee Run"))
+        coEvery { api.getMovieRecommendations(500, KEY, "en", 1) } returns page()
+        val builder = ScoutPicksBuilder(api, service, TmdbApiKeySource { KEY })
+
+        val picks = builder.build(
+            listOf(film("tt1", "Sintel")), emptyList(), emptyList(), "en", now,
+            dropped = listOf(ScoutDropped("tt500", false, "Spring", 1, imdbId = "tt500", tmdbId = 500))
+        )
+
+        assertEquals(listOf(501), picks.map { it.tmdbId })
+        // Its stored TMDB id is the negative seed's: no lookup for it.
+        coVerify(exactly = 0) { service.ensureTmdbId("tt500", any()) }
+    }
+
+    @Test
+    fun `a Dropped title Simkl gave no TMDB id is kept out by its name`() = runTest {
+        coEvery { service.ensureTmdbId("tt1", "movie") } returns "1"
+        coEvery { service.ensureTmdbId(match { it.startsWith("kitsu:") }, "movie") } returns null
+        coEvery { api.getMovieRecommendations(1, KEY, "en", 1) } returns page(rec(500, "Spring"), rec(501, "Coffee Run"))
+        val builder = ScoutPicksBuilder(api, service, TmdbApiKeySource { KEY })
+
+        val picks = builder.build(
+            listOf(film("tt1", "Sintel")), emptyList(), emptyList(), "en", now,
+            dropped = listOf(ScoutDropped("kitsu:5", false, "Spring", 1))
+        )
+        // A Simkl rating with no TMDB id (only tracker ratings can lack one), untitled-safe: kept out the same way.
+        val rated = builder.build(
+            listOf(film("tt1", "Sintel")), emptyList(),
+            listOf(ScoutRatingEntry("kitsu:6", false, "Coffee Run", ScoutRating.LIKE, 1)), "en", now
+        )
+
+        assertEquals(listOf(501), picks.map { it.tmdbId })
+        assertEquals(listOf(500), rated.map { it.tmdbId })
+    }
+
     private fun film(id: String, title: String) =
         WatchedItem(contentId = id, contentType = "movie", title = title, watchedAt = now - 1000)
 

@@ -12,5 +12,7 @@ data class PosterOptionsState(
     val isInLibrary: Boolean = false,
     val isWatched: Boolean = false,
     val isLibraryPending: Boolean = false,
-    val isWatchedPending: Boolean = false
+    val isWatchedPending: Boolean = false,
+    /** The title's IMDb id is being looked up: its library and watched states are not known yet. */
+    val isResolving: Boolean = false
 )

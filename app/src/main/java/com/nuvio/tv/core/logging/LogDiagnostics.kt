@@ -5,7 +5,7 @@ fun Throwable.diagnosticSummary(): String {
     var current: Throwable? = this
     while (current != null && parts.size < 6) {
         val name = current.javaClass.simpleName.ifBlank { current.javaClass.name }
-        parts.add("$name: ${current.message ?: "(null)"}")
+        parts.add("$name: ${current.message?.withoutRequestSecrets() ?: "(null)"}")
         current = current.cause
     }
     return parts.joinToString(" <- ")

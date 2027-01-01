@@ -4,6 +4,7 @@ package com.nuvio.tv.ui.components.marquee
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -48,6 +49,7 @@ import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 
 // Marquee card (spec §Components "Landscape card"): the focusable shell every Marquee screen's
 // cards share, plus the overlay pieces drawn inside it. Content (art, markers) is the caller's.
@@ -190,7 +192,7 @@ internal fun BoxScope.MarqueeCardTitle(
     val title: @Composable (Modifier) -> Unit = { modifier ->
         Text(
             text = text,
-            style = NuvioTheme.textStyles.cardLabel,
+            style = NuvioTheme.textStyles.cardLabel.forContent(),
             color = NuvioTheme.colors.TextPrimary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -232,7 +234,7 @@ internal fun BoxScope.MarqueeCardBandFoot(
 internal fun MarqueeCardCaption(title: String, detail: String?, gap: Dp) {
     Text(
         text = title,
-        style = NuvioTheme.textStyles.cardLabel,
+        style = NuvioTheme.textStyles.cardLabel.forContent(),
         color = NuvioTheme.colors.TextPrimary,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
@@ -292,18 +294,39 @@ internal fun BoxScope.MarqueeCardChip(
     color: Color = NuvioTheme.colors.TextPrimary,
     fill: Color = CHIP_FILL,
     alignment: Alignment = Alignment.TopStart,
-    inset: Dp = 10.dp
+    inset: Dp = 10.dp,
+    border: BorderStroke? = null
 ) {
+    MarqueeChip(
+        text = text,
+        color = color,
+        fill = fill,
+        border = border,
+        modifier = Modifier
+            .align(alignment)
+            .padding(inset)
+    )
+}
+
+/** Standalone chip pill (`MarqueeCardChip` without `BoxScope`, for multi-chip rows such as Calendar D7). */
+@Composable
+internal fun MarqueeChip(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = NuvioTheme.colors.TextPrimary,
+    fill: Color = CHIP_FILL,
+    border: BorderStroke? = null
+) {
+    val shape = RoundedCornerShape(NuvioTheme.radii.xs)
     Text(
         text = text,
         style = NuvioTheme.textStyles.chip,
         color = color,
         maxLines = 1,
-        modifier = Modifier
-            .align(alignment)
-            .padding(inset)
-            .clip(RoundedCornerShape(NuvioTheme.radii.xs))
+        modifier = modifier
+            .clip(shape)
             .background(fill)
+            .then(if (border != null) Modifier.border(border, shape) else Modifier)
             .padding(horizontal = 6.dp, vertical = 2.dp)
     )
 }

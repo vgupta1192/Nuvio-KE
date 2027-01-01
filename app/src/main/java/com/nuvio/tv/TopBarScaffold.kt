@@ -19,17 +19,14 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FilterAlt
-import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -59,6 +56,8 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -77,6 +76,8 @@ import com.nuvio.tv.domain.model.DiscoverLocation
 import com.nuvio.tv.ui.components.AvatarArt
 import com.nuvio.tv.ui.components.ProfileAvatarCircle
 import com.nuvio.tv.ui.components.marquee.MarqueeTab
+import com.nuvio.tv.ui.components.marquee.TopBarRow
+import com.nuvio.tv.ui.components.marquee.UpdatePillContent
 import com.nuvio.tv.ui.components.trailerpreview.TrailerPreviewHost
 import com.nuvio.tv.ui.navigation.NuvioNavHost
 import com.nuvio.tv.ui.navigation.Screen
@@ -114,15 +115,22 @@ data class TopBarProfile(
 val LocalTopBarFocused = compositionLocalOf { false }
 
 /**
- * Marquee tab order (Live TV right after Home, Spec 34 D1); Discover is a tab only with "Show in Top Bar"
- * (stored IN_SIDEBAR); Live TV only when the active profile has it on (D17; null = not loaded yet, hidden).
+ * Marquee tab order (Live TV right after Home, Spec 34 D1; Calendar right after Library, Spec 175 D1);
+ * Discover is a tab only with "Show in Top Bar" (stored IN_SIDEBAR); Live TV only when the active
+ * profile has it on (D17; null = not loaded yet, hidden); Calendar only when enabled (Spec 175 D11;
+ * null = not loaded yet, hidden).
  */
-internal fun topBarTabRoutes(discoverLocation: DiscoverLocation?, liveTvEnabled: Boolean?): List<String> = buildList {
+internal fun topBarTabRoutes(
+    discoverLocation: DiscoverLocation?,
+    liveTvEnabled: Boolean?,
+    calendarEnabled: Boolean?
+): List<String> = buildList {
     add(Screen.Home.route)
     if (liveTvEnabled == true) add(Screen.LiveTv.route)
     add(Screen.Search.route)
     if (discoverLocation == DiscoverLocation.IN_SIDEBAR) add(Screen.Discover.route)
     add(Screen.Library.route)
+    if (calendarEnabled == true) add(Screen.Calendar.route)
     add(Screen.Settings.route)
 }
 
@@ -236,7 +244,7 @@ internal fun TopBarScaffold(
             if (SettingsAccess.isBlockedFromTopBar(Screen.AddonManager.route, latestBlockedRoutes)) {
                 latestOnBlockedRoute()
             } else {
-                navController.navigate(Screen.AddonManager.route)
+                navController.navigate(Screen.AddonManager.route) { launchSingleTop = true }
             }
         }
     }
@@ -377,7 +385,7 @@ private fun TopBar(
                 .height(marquee.scrimTopHeight)
                 .background(scrimBrush)
         )
-        Row(
+        TopBarRow(
             modifier = Modifier
                 .padding(top = bar.top)
                 .padding(horizontal = NuvioTheme.layout.tvSafeHorizontal)
@@ -404,39 +412,36 @@ private fun TopBar(
                     }
                 }
                 .focusGroup(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(bar.itemGap)
-        ) {
-            Text(
-                text = stringResource(R.string.top_bar_wordmark),
-                style = NuvioTheme.textStyles.wordmark,
-                color = NuvioTheme.colors.TextPrimary,
-                maxLines = 1
-            )
-            tabs.forEach { tab ->
-                key(tab.route) {
-                    MarqueeTab(
-                        label = tab.label,
-                        selected = tab.route == selectedRoute,
-                        onClick = { onTabClick(tab.route) },
-                        locked = tab.route in blockedRoutes,
-                        modifier = Modifier.focusRequester(tabFocusRequesters.getValue(tab.route))
-                    )
+            lead = {
+                Text(
+                    text = stringResource(R.string.top_bar_wordmark),
+                    style = NuvioTheme.textStyles.wordmark,
+                    color = NuvioTheme.colors.TextPrimary,
+                    maxLines = 1
+                )
+                tabs.forEach { tab ->
+                    key(tab.route) {
+                        MarqueeTab(
+                            label = tab.label,
+                            selected = tab.route == selectedRoute,
+                            onClick = { onTabClick(tab.route) },
+                            locked = tab.route in blockedRoutes,
+                            modifier = Modifier.focusRequester(tabFocusRequesters.getValue(tab.route))
+                        )
+                    }
                 }
-            }
-            Spacer(modifier = Modifier.weight(1f))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(bar.trailingGap)
-            ) {
-                if (previewingName != null) TopBarPreviewChip(previewingName)
+            },
+            preview = { if (previewingName != null) TopBarPreviewChip(previewingName) },
+            update = {
                 if (showUpdate) TopBarUpdatePill(pulse = pulseUpdate, onPulsed = onUpdatePulsed, onClick = onUpdateClick)
+            },
+            end = {
                 TopBarClock()
                 if (profile != null) {
                     TopBarAvatar(profile = profile, onClick = onProfileClick)
                 }
             }
-        }
+        )
     }
 }
 
@@ -508,7 +513,8 @@ private fun TopBarPreviewChip(name: String) {
 }
 
 /**
- * Spec 52 T2 `.s52pill`: amber at rest, white with black content when focused. Spec 80 D5: given a
+ * Spec 52 T2 `.s52pill`: amber at rest, white with black content when focused; its word shows only while the bar has
+ * room (Spec 205 D7). Spec 80 D5: given a
  * [pulse] release, the pill sends its rings out once (focus untouched) and reports [onPulsed] as
  * they start; the rings finish even though [pulse] then clears.
  */
@@ -536,10 +542,13 @@ private fun TopBarUpdatePill(pulse: Int?, onPulsed: (Int) -> Unit, onClick: () -
         }
         pulsing = null
     }
+    val label = stringResource(R.string.update_label)
     Surface(
         onClick = onClick,
         modifier = Modifier
             .height(bar.updatePillHeight)
+            // Said even when the bar has no room for the word (Spec 205 D7).
+            .semantics { contentDescription = label }
             .onFocusChanged { focused = it.isFocused }
             .updatePulseRing(progress = { ring.value }, brightenEdge = { !focused }),
         shape = ClickableSurfaceDefaults.shape(CircleShape),
@@ -557,24 +566,7 @@ private fun TopBarUpdatePill(pulse: Int?, onPulsed: (Int) -> Unit, onClick: () -
         ),
         scale = ClickableSurfaceDefaults.scale(scale = 1f, focusedScale = 1f, pressedScale = 1f)
     ) {
-        Row(
-            modifier = Modifier
-                .height(bar.updatePillHeight)
-                .padding(start = bar.updatePillPaddingStart, end = bar.updatePillPaddingEnd),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = Icons.Filled.FileDownload,
-                contentDescription = null,
-                modifier = Modifier.size(bar.updatePillIconSize)
-            )
-            Spacer(modifier = Modifier.width(bar.updatePillIconGap))
-            Text(
-                text = stringResource(R.string.update_label),
-                style = NuvioTheme.textStyles.panelButtonSmall,
-                maxLines = 1
-            )
-        }
+        UpdatePillContent(label)
     }
 }
 

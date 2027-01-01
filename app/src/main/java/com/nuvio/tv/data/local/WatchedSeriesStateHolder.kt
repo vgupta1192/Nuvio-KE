@@ -99,7 +99,8 @@ class WatchedSeriesStateHolder @Inject constructor(
     /**
      * Update badge IDs and mark the given series as freshly validated.
      * [revalidateAt] allows setting per-series deadlines (e.g. upcoming season premiere).
-     * Series not in [revalidateAt] get the default 7-day TTL.
+     * Series not in [revalidateAt] get the default 7-day TTL; those in [keepDeadlineIds] keep
+     * the deadline they already have, if any.
      * Private: callers go through [transformWithValidation], which derives [ids] from the
      * current set under the lock (a caller-side snapshot lost concurrent updates, L5-03).
      */
@@ -108,7 +109,8 @@ class WatchedSeriesStateHolder @Inject constructor(
         ids: Set<String>,
         validatedIds: Set<String>,
         revalidateAt: Map<String, Long> = emptyMap(),
-        profileId: Int = profileManager.activeProfileId.value
+        keepDeadlineIds: Set<String>,
+        profileId: Int
     ) {
         val idsChanged = _fullyWatchedSeriesIds.value != ids
         _fullyWatchedSeriesIds.value = ids
@@ -117,6 +119,7 @@ class WatchedSeriesStateHolder @Inject constructor(
         val updated = revalidateAfterMap.toMutableMap()
         var deadlinesChanged = false
         validatedIds.forEach { id ->
+            if (id in keepDeadlineIds && id in updated) return@forEach
             val newDeadline = revalidateAt[id] ?: defaultDeadline
             if (updated[id] != newDeadline) {
                 updated[id] = newDeadline
@@ -129,7 +132,8 @@ class WatchedSeriesStateHolder @Inject constructor(
         if (idsChanged) {
             val keysToRetain = ids + validatedIds
             val sizeBefore = updated.size
-            updated.keys.retainAll(keysToRetain)
+            // A real check-again time is kept: Next Up needs it for a show with an episode left unwatched.
+            updated.entries.removeAll { (id, deadline) -> deadline == Long.MAX_VALUE && id !in keysToRetain }
             if (updated.size != sizeBefore) deadlinesChanged = true
         }
 
@@ -148,10 +152,11 @@ class WatchedSeriesStateHolder @Inject constructor(
     fun transformWithValidation(
         validatedIds: Set<String>,
         revalidateAt: Map<String, Long> = emptyMap(),
+        keepDeadlineIds: Set<String> = emptySet(),
         profileId: Int = profileManager.activeProfileId.value,
         transform: (current: Set<String>) -> Set<String> = { it }
     ) {
-        updateWithValidation(transform(_fullyWatchedSeriesIds.value), validatedIds, revalidateAt, profileId)
+        updateWithValidation(transform(_fullyWatchedSeriesIds.value), validatedIds, revalidateAt, keepDeadlineIds, profileId)
     }
 
     /**

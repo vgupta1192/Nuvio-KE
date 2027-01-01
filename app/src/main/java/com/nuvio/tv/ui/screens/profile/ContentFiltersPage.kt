@@ -66,6 +66,7 @@ import androidx.tv.material3.Text
 import com.nuvio.tv.R
 import com.nuvio.tv.core.contentfilter.OwnTagSearchResult
 import com.nuvio.tv.domain.contentfilter.ContentFilterSettings
+import com.nuvio.tv.domain.contentfilter.HiddenTitle
 import com.nuvio.tv.ui.components.AvatarArt
 import com.nuvio.tv.ui.components.ProfileAvatarCircle
 import com.nuvio.tv.ui.theme.NuvioPrimitives
@@ -75,16 +76,16 @@ import kotlinx.coroutines.launch
 
 // Sandbox spec-117-content-filters stage 2 (`.cfwin`, `.cftop`, `.cfl`, `.cfr`, `.cfd`, `.cfc`) and
 // spec-122-filter-preview stage 4 (`.cfc span.al`), 960x540 dp.
-private val PAGE_FILL = Color(0xFF0B0B0B)
-private val PAGE_START = 40.dp
+internal val PAGE_FILL = Color(0xFF0B0B0B)
+internal val PAGE_START = 40.dp
 internal val PAGE_END = 48.dp
 private val TOP_ROW_TOP = 24.dp
 private val TOP_AVATAR = 32.dp
 private val TOP_GAP = 14.dp
 internal val BODY_TOP = 76.dp
-private val LIST_WIDTH = 400.dp
-private val LIST_GAP = 2.dp
-private val LIST_FADE = 56.dp
+internal val LIST_WIDTH = 400.dp
+internal val LIST_GAP = 2.dp
+internal val LIST_FADE = 56.dp
 private val ROW_MIN_HEIGHT = 40.dp
 private val ROW_RADIUS = 10.dp
 private val ROW_PADDING_H = 10.dp
@@ -118,20 +119,21 @@ internal val ROW_SUBTITLE_FOCUSED = Color.Black.copy(alpha = 0.65f)
 private val SWITCH_OFF_TRACK = Color.White.copy(alpha = 0.22f)
 private val SWITCH_OFF_TRACK_FOCUSED = Color.Black.copy(alpha = 0.25f)
 private val SWITCH_OFF_KNOB = Color.White.copy(alpha = 0.75f)
-private val FADE = Color.Black.copy(alpha = 0.95f)
+internal val LIST_FADE_COLOR = Color.Black.copy(alpha = 0.95f)
 
 /** The pack pane's test tag (androidTest `ContentFiltersPageFocusTest`). */
 internal const val PACK_PANE_TAG = "content_filters_pack_pane"
 
 /** The list's own rows' keys beside the pack ids (own pack ids start with `own:`, built-in ids come from the pack file). */
 private const val MY_WORDS_KEY = ContentFilterSettings.MY_WORDS_ID
+private const val HIDDEN_KEY = ContentFilterSettings.HIDDEN_TITLES_ID
 private const val CREATE_KEY = "create_pack"
 private const val PREVIEW_KEY = "preview_of"
 
 /**
  * The Content filters page (Spec 117 P9, M1 stages 2-4; full screen over the profile editor): the
  * profile's avatar, [crumbs] (plus the focused row's name for My words, an own pack or Create a
- * pack) and how many packs are on. The list on the left: My words, the profile's own packs, Create a
+ * pack) and how many packs are on. The list on the left: My words, Hidden titles, the profile's own packs, Create a
  * pack, then the built-in packs A to Z ([listed]). OK flips a pack's switch ([onTogglePack]); on My
  * words or Create a pack it moves into the pane. The pane on the right shows the focused row:
  * My words and own packs edit through [onEdit] (own-pack tags searched with [tagSearch], null with no
@@ -139,8 +141,10 @@ private const val PREVIEW_KEY = "preview_of"
  * built-in pack shows everything it hides, in full (P10) with its Never hidden titles (Spec 122 V5).
  * With [preview] (the primary's page only), "Preview filters of" leads the list (Spec 122 D3,
  * sandbox spec-122-filter-preview stage 1): OK moves into its pane, where OK on a choice writes it
- * at once, outside the editor's Save. Left or Back from the pane returns to its row; Back on the list calls [onDismiss]; the editor's
- * Save writes.
+ * at once, outside the editor's Save. Hidden titles (Spec 167 C, M1 stages c-list, c-empty) follow My
+ * words: [hiddenTitles] as stored now, OK on one hands it to [onUnhide] (written at once; null while
+ * the profile is not saved). Left or Back from the pane returns to its row; Back on the list calls
+ * [onDismiss]; the editor's Save writes.
  */
 @Composable
 internal fun ContentFiltersPage(
@@ -155,7 +159,9 @@ internal fun ContentFiltersPage(
     onCreatePack: (String) -> String?,
     tagSearch: (suspend (String) -> OwnTagSearchResult)?,
     onDismiss: () -> Unit,
-    preview: FilterPreviewInputs? = null
+    preview: FilterPreviewInputs? = null,
+    hiddenTitles: List<HiddenTitle> = emptyList(),
+    onUnhide: ((HiddenTitle) -> Unit)? = null
 ) {
     val requesters = remember { HashMap<String, FocusRequester>() }
     fun requester(key: String) = requesters.getOrPut(key) { FocusRequester() }
@@ -192,6 +198,7 @@ internal fun ContentFiltersPage(
 
     val extraCrumb = when {
         focusedKey == MY_WORDS_KEY -> stringResource(R.string.content_filters_my_words)
+        focusedKey == HIDDEN_KEY -> stringResource(R.string.content_filters_hidden_titles)
         focusedKey == CREATE_KEY -> stringResource(R.string.content_filters_create_pack)
         else -> focusedOwn?.name
     }
@@ -207,7 +214,7 @@ internal fun ContentFiltersPage(
             profileName = profileName,
             avatarColorHex = avatarColorHex,
             avatarArt = avatarArt,
-            onCount = enabledPackNames(settings, listed).size
+            status = stringResource(R.string.content_filters_page_count, enabledPackNames(settings, listed).size)
         )
         Box(
             modifier = Modifier
@@ -242,6 +249,21 @@ internal fun ContentFiltersPage(
                     ),
                     focusRequester = requester(MY_WORDS_KEY),
                     onFocused = { onRowFocused(MY_WORDS_KEY) },
+                    onClick = { paneEntry.requestFocus() }
+                )
+                val hiddenCount = hiddenTitles.size
+                ListRow(
+                    title = stringResource(R.string.content_filters_hidden_titles),
+                    subtitle = if (hiddenCount == 0) {
+                        stringResource(R.string.content_filters_hidden_row_empty)
+                    } else {
+                        hiddenTitles.joinToString { it.name }
+                    },
+                    trailing = RowTrailing.Open(
+                        pluralStringResource(R.plurals.content_filters_title_count, hiddenCount, hiddenCount).takeIf { hiddenCount > 0 }
+                    ),
+                    focusRequester = requester(HIDDEN_KEY),
+                    onFocused = { onRowFocused(HIDDEN_KEY) },
                     onClick = { paneEntry.requestFocus() }
                 )
                 ownPacks.forEach { own ->
@@ -285,7 +307,7 @@ internal fun ContentFiltersPage(
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
                     .height(LIST_FADE)
-                    .background(Brush.verticalGradient(listOf(Color.Transparent, FADE)))
+                    .background(Brush.verticalGradient(listOf(Color.Transparent, LIST_FADE_COLOR)))
             )
         }
         val onPaneFocus: (Boolean) -> Unit = { paneFocused = it }
@@ -308,6 +330,14 @@ internal fun ContentFiltersPage(
                     onFocusChanged = onPaneFocus,
                     onAdd = { input -> onEdit { it.addMyWords(input) } },
                     onRemove = { word -> onEdit { it.removeMyWord(word) } }
+                )
+                focusedKey == HIDDEN_KEY -> HiddenTitlesPane(
+                    profileName = profileName,
+                    titles = hiddenTitles,
+                    backTo = focusedRow,
+                    entryFocus = paneEntry,
+                    onFocusChanged = onPaneFocus,
+                    onUnhide = onUnhide
                 )
                 focusedKey == CREATE_KEY -> CreatePackPane(
                     profileName = profileName,
@@ -357,14 +387,14 @@ private fun ownPackSummary(counts: OwnPackCounts): String {
     }
 }
 
-/** `.cftop`: avatar, the breadcrumb (last part white) and "N on · set on this TV only". */
+/** `.cftop`: avatar, the breadcrumb (last part white) and the [status] ("N on · set on this TV only"). */
 @Composable
-private fun PageTopRow(
+internal fun PageTopRow(
     crumbs: List<String>,
     profileName: String,
     avatarColorHex: String,
     avatarArt: AvatarArt?,
-    onCount: Int
+    status: String
 ) {
     val marquee = NuvioTheme.marquee
     Row(
@@ -390,7 +420,7 @@ private fun PageTopRow(
             modifier = Modifier.weight(1f)
         )
         Text(
-            text = stringResource(R.string.content_filters_page_count, onCount),
+            text = status,
             style = NuvioTheme.textStyles.meta,
             color = marquee.onImage2,
             maxLines = 1
@@ -400,7 +430,7 @@ private fun PageTopRow(
 
 /** `.cfsec`: an uppercase group heading with its note at the end ("A to Z · all off to start"). */
 @Composable
-private fun ListSectionHeader(title: String, detail: String) {
+internal fun ListSectionHeader(title: String, detail: String) {
     val eyebrow = NuvioTheme.textStyles.eyebrow
     Row(
         modifier = Modifier.fillMaxWidth().padding(start = ROW_PADDING_H, end = ROW_PADDING_H, top = 8.dp, bottom = 4.dp),
@@ -417,29 +447,39 @@ private fun ListSectionHeader(title: String, detail: String) {
 }
 
 /** What a list row ends with: a pack's switch, My words' count and chevron, Create a pack's plus. */
-private sealed interface RowTrailing {
+internal sealed interface RowTrailing {
     data class Switch(val checked: Boolean) : RowTrailing
     data class Open(val value: String?) : RowTrailing
     data object Add : RowTrailing
 }
 
-/** `.cfr`: a row's name and line with its [trailing]; a white pill with dark content while focused. */
+/**
+ * `.cfr`: a row's name and line with its [trailing]; a white pill with dark content while focused, glass while
+ * [resting] (`.cfr.rest`: focus is in the pane it opened).
+ */
 @Composable
-private fun ListRow(
+internal fun ListRow(
     title: String,
     subtitle: String,
     trailing: RowTrailing,
     focusRequester: FocusRequester,
     onFocused: () -> Unit,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    resting: Boolean = false
 ) {
     var focused by remember { mutableStateOf(false) }
+    val fill = when {
+        focused -> NuvioPrimitives.white
+        resting -> NuvioTheme.marquee.glassFill
+        else -> Color.Transparent
+    }
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .heightIn(min = ROW_MIN_HEIGHT)
             .clip(RoundedCornerShape(ROW_RADIUS))
-            .background(if (focused) NuvioPrimitives.white else Color.Transparent)
+            .background(fill)
             .focusRequester(focusRequester)
             .onFocusChanged {
                 focused = it.isFocused
@@ -555,7 +595,7 @@ private fun PackPane(
             .then(
                 if (scrollable) {
                     Modifier
-                        .focusProperties { left = backTo }
+                        .focusProperties { start = backTo }
                         .onFocusChanged { onFocusChanged(it.isFocused) }
                         .onPreviewKeyEvent { event ->
                             if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false

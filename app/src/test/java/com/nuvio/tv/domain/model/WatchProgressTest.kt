@@ -1,9 +1,88 @@
 package com.nuvio.tv.domain.model
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WatchProgressTest {
+
+    @Test
+    fun `canResume returns true for sub-2 percent position (0m53s of 1h48m32s)`() {
+        val wp = watchProgress(
+            position = 53_000L,
+            duration = 6_512_000L
+        )
+        assertFalse(wp.isInProgress())
+        assertTrue(wp.canResume())
+    }
+
+    @Test
+    fun `canResume returns true for positive position with zero duration`() {
+        val wp = watchProgress(
+            position = 53_000L,
+            duration = 0L
+        )
+        assertTrue(wp.canResume())
+    }
+
+    @Test
+    fun `canResume returns true for sub-2 percent explicit progressPercent with zero position`() {
+        val wp = watchProgress(
+            position = 0L,
+            duration = 0L,
+            progressPercent = 0.8f
+        )
+        assertTrue(wp.canResume())
+    }
+
+    @Test
+    fun `canResume returns true when progress is at or above 2 percent threshold`() {
+        val atThreshold = watchProgress(
+            position = 2_000L,
+            duration = 100_000L
+        )
+        val midWatch = watchProgress(
+            position = 50_000L,
+            duration = 100_000L
+        )
+        assertTrue(atThreshold.canResume())
+        assertTrue(midWatch.canResume())
+    }
+
+    @Test
+    fun `canResume returns false when position is zero and no percent is set`() {
+        val wp = watchProgress(
+            position = 0L,
+            duration = 6_512_000L
+        )
+        assertFalse(wp.canResume())
+    }
+
+    @Test
+    fun `canResume returns false when position is zero and progressPercent is zero`() {
+        val wp = watchProgress(
+            position = 0L,
+            duration = 6_512_000L,
+            progressPercent = 0f
+        )
+        assertFalse(wp.canResume())
+    }
+
+    @Test
+    fun `canResume returns false when completed`() {
+        val completedLocal = watchProgress(
+            position = 90_000L,
+            duration = 100_000L
+        )
+        val completedSimkl = watchProgress(
+            position = 80_000L,
+            duration = 100_000L,
+            source = WatchProgress.SOURCE_SIMKL_PLAYBACK
+        )
+        assertFalse(completedLocal.canResume())
+        assertFalse(completedSimkl.canResume())
+    }
 
     @Test
     fun `resolveResumePosition returns position when duration and position are both valid`() {
@@ -16,13 +95,24 @@ class WatchProgressTest {
     }
 
     @Test
-    fun `resolveResumePosition clamps position to actualDuration`() {
+    fun `resolveResumePosition starts from the beginning when the position is past the end`() {
         val wp = watchProgress(
             position = 300000,
             duration = 180000
         )
         val result = wp.resolveResumePosition(actualDuration = 200000)
-        assertEquals(200000, result)
+        assertEquals(0, result)
+    }
+
+    @Test
+    fun `resolveResumePosition falls through to the percent when the position is past the end`() {
+        val wp = watchProgress(
+            position = 300000,
+            duration = 180000,
+            progressPercent = 25f
+        )
+        val result = wp.resolveResumePosition(actualDuration = 200000)
+        assertEquals(50000, result)
     }
 
     @Test
@@ -87,7 +177,8 @@ class WatchProgressTest {
     private fun watchProgress(
         position: Long,
         duration: Long,
-        progressPercent: Float? = null
+        progressPercent: Float? = null,
+        source: String = WatchProgress.SOURCE_LOCAL
     ): WatchProgress {
         return WatchProgress(
             contentId = "tt1234567",
@@ -103,7 +194,8 @@ class WatchProgressTest {
             position = position,
             duration = duration,
             lastWatched = 1000L,
-            progressPercent = progressPercent
+            progressPercent = progressPercent,
+            source = source
         )
     }
 }

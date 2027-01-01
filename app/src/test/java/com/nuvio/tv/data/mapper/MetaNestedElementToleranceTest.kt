@@ -3,6 +3,7 @@ package com.nuvio.tv.data.mapper
 import com.nuvio.tv.core.di.NetworkModule
 import com.nuvio.tv.data.remote.dto.MetaDto
 import com.nuvio.tv.data.remote.dto.MetaLinkDto
+import com.nuvio.tv.data.remote.dto.MetaResponseDto
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -35,6 +36,28 @@ class MetaNestedElementToleranceTest {
         assertEquals(listOf("stremio:///y"), meta.links.map { it.url })
         assertEquals(listOf("Actor A"), meta.castMembers.map { it.name })
         assertEquals(listOf("US"), meta.releaseDates.map { it.countryCode })
+    }
+
+    // Spec 210: Cinemeta-shaped episodes send `rating` as a number or a string, sometimes both in one show.
+    @Test
+    fun `an episode rating of any shape never fails the meta`() {
+        val payload = """
+        {"meta":{"id":"tt1","type":"series","name":"Show",
+         "videos":[{"id":"tt1:1:1","season":1,"episode":1,"rating":8.778},
+                   {"id":"tt1:1:2","season":1,"episode":2,"rating":7},
+                   {"id":"tt1:1:3","season":1,"episode":3,"rating":" 6.5 "},
+                   {"id":"tt1:1:4","season":1,"episode":4,"rating":0},
+                   {"id":"tt1:1:5","season":1,"episode":5,"rating":"N/A"},
+                   {"id":"tt1:1:6","season":1,"episode":6,"rating":null},
+                   {"id":"tt1:1:7","season":1,"episode":7},
+                   {"id":"tt1:1:8","season":1,"episode":8,"rating":{"imdb":8.1}},
+                   {"id":"tt1:1:9","season":1,"episode":9,"rating":[8.1]}]}}
+        """.trimIndent()
+
+        val videos = json.decodeFromString<MetaResponseDto>(payload).meta!!.toDomain().videos
+
+        assertEquals((1..9).toList(), videos.map { it.episode })
+        assertEquals(listOf(8.778, 7.0, 6.5, null, null, null, null, null, null), videos.map { it.rating })
     }
 
     @Test

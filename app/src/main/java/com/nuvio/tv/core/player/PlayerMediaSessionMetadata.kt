@@ -3,6 +3,9 @@ package com.nuvio.tv.core.player
 import android.net.Uri
 import android.util.Log
 import androidx.media3.common.MediaMetadata
+import com.nuvio.tv.R
+import com.nuvio.tv.ui.util.localizeEpisodeTitle
+import kotlinx.coroutines.flow.update
 
 /**
  * Builds a [MediaMetadata] from the current playback information so that
@@ -16,26 +19,26 @@ internal fun PlayerRuntimeController.buildMediaSessionMetadata(): MediaMetadata 
     // Title: for series use the show name, for movies use the main title.
     val displayTitle = state.contentName?.takeIf { it.isNotBlank() } ?: state.title
 
-    // Subtitle / artist: for series show "S1:E2 – Episode Title", for movies show the year.
+    // Subtitle / artist: for series show "S1 E2 – Episode Title", for movies show the year. Both parts in the
+    // app language (Spec 192 D9): the app's season/episode label, a stored English "Episode N" localized.
     val displaySubtitle = if (isSeries) {
         buildString {
             val s = state.currentSeason
             val e = state.currentEpisode
+            val episodeTitle = state.currentEpisodeTitle?.takeIf { it.isNotBlank() }?.localizeEpisodeTitle(textContext)
             if (s != null && e != null) {
-                append("S${s}:E${e}")
-                state.currentEpisodeTitle?.takeIf { it.isNotBlank() }?.let {
-                    append(" – $it")
-                }
+                append(textContext.getString(R.string.season_episode_format, s, e))
+                episodeTitle?.let { append(" – $it") }
             } else {
-                state.currentEpisodeTitle?.takeIf { it.isNotBlank() }?.let { append(it) }
+                episodeTitle?.let { append(it) }
             }
         }.takeIf { it.isNotBlank() }
     } else {
         state.releaseYear
     }
 
-    // Artwork: prefer poster, fall back to backdrop.
-    val artworkUri = (poster?.takeIf { it.isNotBlank() }
+    // Artwork: the picked poster, else the title's own, else its backdrop.
+    val artworkUri = (state.pickedPoster ?: poster?.takeIf { it.isNotBlank() }
         ?: backdrop?.takeIf { it.isNotBlank() })
         ?.let { runCatching { Uri.parse(it) }.getOrNull() }
 
@@ -48,6 +51,16 @@ internal fun PlayerRuntimeController.buildMediaSessionMetadata(): MediaMetadata 
             else MediaMetadata.MEDIA_TYPE_MOVIE
         )
         .build()
+}
+
+/**
+ * Shows [url], the poster the viewer picked, in the media session; null = the title's own. While a video plays this
+ * changes the item's metadata only: Media3 updates a source in place when its address stays the same.
+ */
+internal fun PlayerRuntimeController.showPickedPoster(url: String?) {
+    if (_uiState.value.pickedPoster == url) return
+    _uiState.update { it.copy(pickedPoster = url) }
+    updateMediaSessionMetadata()
 }
 
 /**
@@ -86,8 +99,9 @@ internal fun PlayerRuntimeController.updateMediaSessionMetadata() {
         }
         Log.d(
             PlayerRuntimeController.TAG,
+            // No artwork address: an addon's can hold a key.
             "MediaSession metadata updated: title=${metadata.title}, " +
-                "artist=${metadata.artist}, mediaId=$mediaId, artworkUri=${metadata.artworkUri}"
+                "artist=${metadata.artist}, mediaId=$mediaId, artwork=${metadata.artworkUri != null}"
         )
     } catch (e: Exception) {
         Log.w(PlayerRuntimeController.TAG, "Failed to update MediaSession metadata", e)

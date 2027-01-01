@@ -135,13 +135,24 @@ object PlayerStartupWatchdogPolicy {
      * posts MSG_STOP, so a loader error thrown first survives the stop, and a later re-prepare without
      * an arm (the subtitle media reload) fails on the normal retry count; either would otherwise reach
      * the auto-retry, which clears the box and restarts the torrent. A first frame retracts the box.
+     *
+     * Spec 204 L3-08: on any source, also inside the grace, a [linkFailure] ([isLinkFailure]) under a
+     * [box] that already blames the source ([failsOver]) is dropped too: it says nothing new, and the
+     * ladder's only answer is the same-link retry, which would take the box from under the viewer
+     * (a server resetting each connection after 3 s ends the loader's retries at ~36 s, the box shows
+     * at 20 s). Other errors, and a link failure under a box that blames the TV, still take the ladder.
      */
     fun keepsBoxOnLateError(
         torrentStream: Boolean,
         graceStopped: Boolean,
-        errorIsWatchdogBox: Boolean,
+        box: PlaybackFailure?,
         renderedFirstFrame: Boolean,
-    ): Boolean = torrentStream && graceStopped && errorIsWatchdogBox && !renderedFirstFrame
+        linkFailure: Boolean,
+    ): Boolean {
+        if (box?.fromStartupWatchdog != true || renderedFirstFrame) return false
+        val boxBlamesSource = box.facts.watchdogFire?.let(::failsOver) == true
+        return (torrentStream && graceStopped) || (linkFailure && boxBlamesSource)
+    }
 
     /**
      * Extend instead of firing while buffered-ahead keeps growing and this check

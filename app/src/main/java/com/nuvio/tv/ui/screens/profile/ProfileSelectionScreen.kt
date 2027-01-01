@@ -37,12 +37,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,6 +58,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.annotation.StringRes
@@ -68,6 +71,7 @@ import com.nuvio.tv.core.profile.PinLockouts
 import android.os.SystemClock
 import com.nuvio.tv.core.sync.SetProfilePinResult
 import com.nuvio.tv.data.remote.supabase.ProfileBackgroundCatalogItem
+import com.nuvio.tv.domain.contentfilter.HiddenTitle
 import com.nuvio.tv.domain.model.ContentRatingCap
 import com.nuvio.tv.domain.model.UserProfile
 import com.nuvio.tv.ui.components.CustomProfileBackgroundImage
@@ -88,6 +92,7 @@ import com.nuvio.tv.domain.model.photoUsers
 import com.nuvio.tv.ui.components.LocalLookLibrary
 import com.nuvio.tv.ui.components.PhotoBackgroundImage
 import com.nuvio.tv.ui.components.toArt
+import com.nuvio.tv.ui.theme.forContent
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
@@ -113,11 +118,13 @@ import androidx.compose.ui.geometry.center
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.tv.material3.Border
 import androidx.tv.material3.Icon
 import com.nuvio.tv.ui.components.marquee.MarqueeCard
 import com.nuvio.tv.ui.components.marquee.MarqueeToastHost
 import com.nuvio.tv.ui.components.marquee.rememberMarqueeToastState
+import com.nuvio.tv.ui.components.marquee.startSideStops
 import com.nuvio.tv.ui.screens.detail.DetailKeyHint
 import com.nuvio.tv.ui.screens.home.MarqueeBreadcrumb
 import com.nuvio.tv.TopBarClock
@@ -187,7 +194,7 @@ enum class ProfileSelectionMode {
 
 @Composable
 fun ProfileSelectionScreen(
-    onProfileSelected: () -> Unit,
+    onProfileSelected: (profileId: Int) -> Unit,
     screenMode: ProfileSelectionMode = ProfileSelectionMode.Selection,
     onBackPress: (() -> Unit)? = null,
     viewModel: ProfileSelectionViewModel = hiltViewModel()
@@ -199,6 +206,7 @@ fun ProfileSelectionScreen(
     val profileBackgroundCatalog by viewModel.profileBackgroundCatalog.collectAsState()
     val profilePinEnabled by viewModel.profilePinEnabled.collectAsState()
     val dpadUnlockState by viewModel.dpadUnlockState.collectAsState()
+    val authState by viewModel.authState.collectAsState()
     val isPinOperationInProgress by viewModel.isPinOperationInProgress.collectAsState()
     val pinLockedUntil by viewModel.pinLockedUntil.collectAsState()
     val liveTvEnabledById by viewModel.liveTvEnabledById.collectAsState()
@@ -207,6 +215,8 @@ fun ProfileSelectionScreen(
     val ratingCapById by viewModel.ratingCapById.collectAsState()
     // Spec 117 P9: null until loaded; Edit waits for the edited profile's read and the built-in packs.
     val contentFiltersById by viewModel.contentFiltersById.collectAsState()
+    // Spec 220 D10: null until loaded; what waits for the rating cap waits for the channel limit too.
+    val liveChannelLimitsById by viewModel.liveChannelLimitsById.collectAsState()
     val tmdbKeyState by viewModel.tmdbKeyState.collectAsState()
     val builtInPacks by viewModel.builtInPacks.collectAsState()
     val loadedLookEntries by viewModel.lookEntriesById.collectAsState()
@@ -234,6 +244,8 @@ fun ProfileSelectionScreen(
     var focusedAvatarColor by remember { mutableStateOf(Color(0xFF1E88E5)) }
     var focusedProfileId by remember { mutableStateOf<Int?>(null) }
     var optionsRequest by remember { mutableStateOf<ProfileOptionsRequest?>(null) }
+    // The card last used (OK or hold): the row focuses it again when it comes back (Spec 144 D1).
+    var usedCard by remember { mutableStateOf<PickerCard?>(null) }
     var profileToDelete by remember { mutableStateOf<UserProfile?>(null) }
     // The open editor (stages 7, 8): a new profile or an edit; null when closed.
     var editorDraft by remember { mutableStateOf<ProfileEditorDraft?>(null) }
@@ -243,18 +255,21 @@ fun ProfileSelectionScreen(
     // stays the PIN pad until that overlay is dismissed (reset on any state change).
     var dpadUnlockFallbackToPin by remember(pinOverlayState) { mutableStateOf(false) }
     val toast = rememberMarqueeToastState()
+    // The overlay's error line for a current-PIN check; [wrongRes] is the state's wrong-PIN copy
+    // (invalid vs incorrect). Null after a match.
+    fun pinErrorOf(outcome: PinVerifyOutcome, @StringRes wrongRes: Int): String? = when (outcome) {
+        PinVerifyOutcome.Unlocked -> null
+        PinVerifyOutcome.Wrong -> context.getString(wrongRes)
+        is PinVerifyOutcome.LockedOut -> context.getString(R.string.profile_pin_locked, outcome.seconds)
+        PinVerifyOutcome.Failed -> context.getString(R.string.profile_pin_verify_error)
+    }
     // A current-PIN check for the [asking] overlay: [onUnlocked] after a match (error cleared), else
-    // the overlay's error line; [wrongRes] is the state's wrong-PIN copy (invalid vs incorrect).
+    // the overlay's error line ([pinErrorOf]).
     // A reply that lands after Back closed (or replaced) that overlay is dropped.
     fun verifyPin(asking: ProfilePinOverlayState, pin: String, @StringRes wrongRes: Int, onUnlocked: () -> Unit) {
         viewModel.verifyProfilePin(asking.profile.id, pin) { outcome ->
             if (pinOverlayState !== asking) return@verifyProfilePin
-            pinOverlayError = when (outcome) {
-                PinVerifyOutcome.Unlocked -> null
-                PinVerifyOutcome.Wrong -> context.getString(wrongRes)
-                is PinVerifyOutcome.LockedOut -> context.getString(R.string.profile_pin_locked, outcome.seconds)
-                PinVerifyOutcome.Failed -> context.getString(R.string.profile_pin_verify_error)
-            }
+            pinOverlayError = pinErrorOf(outcome, wrongRes)
             if (outcome == PinVerifyOutcome.Unlocked) onUnlocked()
         }
     }
@@ -333,19 +348,21 @@ fun ProfileSelectionScreen(
             avatarArt = backgroundProfile?.takeIf { backgroundSelection == null }?.let { avatarArtById[it.id] }
         )
 
+        // Forward (picker to PIN) moves the way the language reads: mirrored in RTL (Spec 192 D13).
+        val dir = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
         AnimatedContent(
             targetState = pinOverlayState,
             transitionSpec = {
                 val entering = fadeIn(tween(240)) + slideInHorizontally(
                     animationSpec = tween(320, easing = ProfileCardFocusEasing),
                     initialOffsetX = { fullWidth ->
-                        if (targetState == null) -fullWidth / 10 else fullWidth / 12
+                        dir * if (targetState == null) -fullWidth / 10 else fullWidth / 12
                     }
                 )
                 val exiting = fadeOut(tween(NuvioMotion.tokens.durations.fast)) + slideOutHorizontally(
                     animationSpec = tween(240),
                     targetOffsetX = { fullWidth ->
-                        if (targetState == null) fullWidth / 12 else -fullWidth / 12
+                        dir * if (targetState == null) fullWidth / 12 else -fullWidth / 12
                     }
                 )
                 entering togetherWith exiting
@@ -354,17 +371,23 @@ fun ProfileSelectionScreen(
             label = "profilePinTransition"
         ) { activePinOverlay ->
             if (activePinOverlay == null) {
+                // A layer over the row holds focus; once the last one closes, the row refocuses the used card.
+                val rowCovered = pinOverlayState != null || optionsRequest != null ||
+                    editorDraft != null || profileToDelete != null
                 ProfileSelectionMainContent(
                     header = header,
                     showHint = !toast.onScreen,
                     profiles = profiles,
                     activeProfileId = activeProfileId,
-                    canAddProfile = showAddProfile(viewModel.canAddProfile, managedByPrimary, profiles, ratingCapById),
+                    canAddProfile = showAddProfile(viewModel.canAddProfile, managedByPrimary, profiles, ratingCapById, liveChannelLimitsById),
                     profilePinEnabled = profilePinEnabled,
                     ratingCapById = ratingCapById.orEmpty(),
                     avatarArtById = avatarArtById,
+                    usedCard = usedCard,
+                    rowCovered = rowCovered,
                     onProfileFocused = onProfileFocusedChange,
                     onProfileSelected = { profile ->
+                        usedCard = PickerCard.Profile(profile.id)
                         if (isManagementMode) {
                             optionsRequest = ProfileOptionsRequest(profile, openedByHold = false)
                         } else {
@@ -372,11 +395,12 @@ fun ProfileSelectionScreen(
                                 pinOverlayError = null
                                 pinOverlayState = ProfilePinOverlayState.Unlock(profile)
                             } else {
-                                viewModel.selectProfile(profile.id, onComplete = onProfileSelected)
+                                viewModel.selectProfile(profile.id) { onProfileSelected(profile.id) }
                             }
                         }
                     },
                     onProfileLongPress = { profile ->
+                        usedCard = PickerCard.Profile(profile.id)
                         if (optionsNeedPin(isManagementMode, hasPin = profilePinEnabled[profile.id] == true)) {
                             pinOverlayError = null
                             pinOverlayState = ProfilePinOverlayState.UnlockForOptions(profile)
@@ -384,7 +408,10 @@ fun ProfileSelectionScreen(
                             optionsRequest = ProfileOptionsRequest(profile, openedByHold = true)
                         }
                     },
-                    onAddProfileClick = { editorDraft = ProfileEditorDraft.create() }
+                    onAddProfileClick = {
+                        usedCard = PickerCard.Add
+                        editorDraft = ProfileEditorDraft.create()
+                    }
                 )
             } else {
                 val dpadUnlock = dpadUnlockState
@@ -415,10 +442,7 @@ fun ProfileSelectionScreen(
                         onUnlocked = {
                             pinOverlayError = null
                             pinOverlayState = null
-                            viewModel.selectProfile(
-                                unlockProfile.id,
-                                onComplete = onProfileSelected
-                            )
+                            viewModel.selectProfile(unlockProfile.id) { onProfileSelected(unlockProfile.id) }
                         }
                     )
                 } else {
@@ -465,10 +489,7 @@ fun ProfileSelectionScreen(
                                 is ProfilePinOverlayState.Unlock -> {
                                     verifyPin(activePinOverlay, pin, R.string.profile_pin_invalid) {
                                         pinOverlayState = null
-                                        viewModel.selectProfile(
-                                            activePinOverlay.profile.id,
-                                            onComplete = onProfileSelected
-                                        )
+                                        viewModel.selectProfile(activePinOverlay.profile.id) { onProfileSelected(activePinOverlay.profile.id) }
                                     }
                                 }
 
@@ -494,19 +515,13 @@ fun ProfileSelectionScreen(
                                 }
 
                                 is ProfilePinOverlayState.VerifyCurrentForRemove -> {
-                                    viewModel.clearProfilePin(
-                                        profileId = activePinOverlay.profile.id,
-                                        currentPin = pin
-                                    ) { success ->
-                                        val current = pinOverlayState === activePinOverlay
-                                        if (success) {
-                                            if (current) {
-                                                pinOverlayError = null
-                                                pinOverlayState = null
-                                            }
+                                    viewModel.removeProfilePin(activePinOverlay.profile.id, pin) { outcome ->
+                                        if (pinOverlayState === activePinOverlay) {
+                                            pinOverlayError = pinErrorOf(outcome, R.string.profile_pin_incorrect)
+                                            if (outcome == PinVerifyOutcome.Unlocked) pinOverlayState = null
+                                        }
+                                        if (outcome == PinVerifyOutcome.Unlocked) {
                                             toast.show(context.getString(R.string.profile_pin_lock_removed_for_profile, activePinOverlay.profile.name))
-                                        } else if (current) {
-                                            pinOverlayError = context.getString(R.string.profile_pin_incorrect)
                                         }
                                     }
                                 }
@@ -541,11 +556,14 @@ fun ProfileSelectionScreen(
                 },
                 liveTvEditable = managedByPrimary,
                 ratingLimitAccess = editorRatingAccess,
-                openProfiles = noPinUnlimitedProfiles(draft.original?.id, profiles, profilePinEnabled, ratingCapById)
+                openProfiles = noPinUnlimitedProfiles(
+                    draft.original?.id, profiles, profilePinEnabled, ratingCapById, draft.liveChannels.limited, liveChannelLimitsById
+                )
                     .map(UserProfile::name),
                 contentFilterAccess = editorFilterAccess,
                 builtInPacks = builtInPacks.orEmpty(),
                 tagSearch = viewModel::searchTags.takeIf { tmdbKeyState?.hasKey == true },
+                liveChannelCatalog = viewModel.liveChannelCatalog,
                 // Spec 122 D3: only the primary's own page previews; a pick is written at once.
                 filterPreview = if (previewPickerShown(draft.original, editorFilterAccess)) {
                     FilterPreviewInputs(profiles, contentFiltersById, avatarArtById) { id ->
@@ -556,6 +574,9 @@ fun ProfileSelectionScreen(
                 } else {
                     null
                 },
+                // Spec 167 C: the list as stored now (a hide on a title's page shows at once); OK unhides at once.
+                hiddenTitles = draft.original?.id?.let { contentFiltersById?.get(it)?.storedOrNull()?.hiddenTitles }.orEmpty(),
+                onUnhide = draft.original?.id?.let { id -> { title: HiddenTitle -> viewModel.unhideTitle(id, title.keys) } },
                 library = library,
                 photoUserNames = { photo -> photoUsers(photo.id, profiles, lookEntriesById, library.sets).map { it.name } },
                 onRemovePhoto = { photo ->
@@ -583,6 +604,7 @@ fun ProfileSelectionScreen(
                     val lookNotSaved = { toast.show(context.getString(R.string.profile_look_save_failed)) }
                     val ratingCapNotSaved = { toast.show(context.getString(R.string.rating_limit_save_failed)) }
                     val filtersNotSaved = { toast.show(context.getString(R.string.content_filters_save_failed)) }
+                    val channelsNotSaved = { toast.show(context.getString(R.string.live_channels_save_failed)) }
                     val report: (Boolean) -> Unit = { saved ->
                         onResult(saved)
                         if (saved) {
@@ -601,6 +623,7 @@ fun ProfileSelectionScreen(
                             localAvatar = draft.localAvatar, onLookNotSaved = lookNotSaved,
                             ratingCap = draft.ratingCap, onRatingCapNotSaved = ratingCapNotSaved,
                             contentFilters = draft.contentFilters, onContentFiltersNotSaved = filtersNotSaved,
+                            liveChannels = draft.liveChannels, onLiveChannelsNotSaved = channelsNotSaved,
                             onResult = report
                         )
                     } else {
@@ -611,7 +634,9 @@ fun ProfileSelectionScreen(
                             ratingCap = ratingCapEditFor(editorRatingAccess, draft.ratingCap),
                             onRatingCapNotSaved = ratingCapNotSaved,
                             contentFilters = contentFilterEditFor(editorFilterAccess, draft.contentFiltersChanged, draft.contentFilters),
-                            onContentFiltersNotSaved = filtersNotSaved, onResult = report
+                            onContentFiltersNotSaved = filtersNotSaved,
+                            liveChannels = liveChannelEditFor(editorRatingAccess, draft.liveChannels),
+                            onLiveChannelsNotSaved = channelsNotSaved, onResult = report
                         )
                     }
                 }
@@ -638,33 +663,37 @@ fun ProfileSelectionScreen(
                 avatarArt = avatarArtById[profile.id],
                 sharesAddonsOf = sharesAddonsOf(profile, profiles),
                 options = profileOptionRows(
-                    canDelete = profileDeletable(profile, managedByPrimary, ratingCapById),
+                    canDelete = profileDeletable(profile, managedByPrimary, ratingCapById, liveChannelLimitsById),
                     hasPin = hasPin
                 ),
+                optionEnabled = { profileOptionEnabled(it, authState) },
                 openedByHold = request.openedByHold,
                 onDismiss = { optionsRequest = null },
                 onOption = { option ->
                     val target = profileOptionTarget(option, profile, hasPin, request.verifiedPin)
                     optionsRequest = null
                     when (target) {
-                        // Not before the look entries, My photos, the rating cap and the content filters
-                        // load: a save would clear a look (or a photo pick) the draft never saw, and the
+                        // Not before the look entries, My photos, the rating cap, the channel limit and the content
+                        // filters load: a save would clear a look (or a photo pick) the draft never saw, and the
                         // editor would show the wrong limit or save over the stored filters.
-                        ProfileOptionTarget.Edit -> loadedLookEntries
-                            ?.takeIf {
-                                loadedPhotos != null && ratingCapLoaded(profile.id, ratingCapById) &&
-                                    contentFiltersReady(profile.id, contentFiltersById, builtInPacks)
-                            }
-                            ?.let { looks ->
+                        ProfileOptionTarget.Edit -> {
+                            val looks = loadedLookEntries
+                            val channels = liveChannelLimitsById?.get(profile.id)
+                            if (looks != null && channels != null && loadedPhotos != null &&
+                                ratingCapLoaded(profile.id, ratingCapById) &&
+                                contentFiltersReady(profile.id, contentFiltersById, builtInPacks)
+                            ) {
                                 editorDraft = ProfileEditorDraft.edit(
                                     profile,
                                     liveTvEnabledById[profile.id] ?: true,
                                     ratingCapById?.get(profile.id),
                                     looks[profile.id],
                                     library.sets,
-                                    contentFiltersById?.get(profile.id)?.storedOrNull()
+                                    contentFiltersById?.get(profile.id)?.storedOrNull(),
+                                    channels
                                 )
                             }
+                        }
                         ProfileOptionTarget.ConfirmDelete -> profileToDelete = profile
                         is ProfileOptionTarget.Pin -> {
                             pinOverlayError = null
@@ -704,6 +733,7 @@ private fun ProfileOptionsPanel(
     avatarArt: AvatarArt?,
     sharesAddonsOf: String?,
     options: List<ProfileOption>,
+    optionEnabled: (ProfileOption) -> Boolean,
     openedByHold: Boolean,
     onDismiss: () -> Unit,
     onOption: (ProfileOption) -> Unit
@@ -719,7 +749,8 @@ private fun ProfileOptionsPanel(
         PanelEyebrow(text = stringResource(R.string.profile_selection_options_title))
         ProfilePanelHead(
             title = profile.name,
-            subtitle = sharesAddonsOf?.let { stringResource(R.string.profile_shares_addons, it) }
+            subtitle = sharesAddonsOf?.let { stringResource(R.string.profile_shares_addons, it) },
+            titleIsContent = true
         ) {
             ProfileAvatarCircle(
                 name = profile.name,
@@ -730,6 +761,7 @@ private fun ProfileOptionsPanel(
         }
         PanelRule()
         options.forEachIndexed { index, option ->
+            val enabled = optionEnabled(option)
             val (title, subtitle, icon) = when (option) {
                 ProfileOption.EDIT -> Triple(
                     stringResource(R.string.profile_options_edit),
@@ -738,7 +770,11 @@ private fun ProfileOptionsPanel(
                 )
                 ProfileOption.SET_PIN -> Triple(
                     stringResource(R.string.profile_pin_set),
-                    stringResource(R.string.profile_options_set_pin_sub, profile.name),
+                    if (enabled) {
+                        stringResource(R.string.profile_options_set_pin_sub, profile.name)
+                    } else {
+                        stringResource(R.string.profile_options_set_pin_signed_out)
+                    },
                     Icons.Filled.Lock
                 )
                 ProfileOption.CHANGE_PIN -> Triple(
@@ -763,6 +799,7 @@ private fun ProfileOptionsPanel(
                 selected = false,
                 trailingIcon = icon,
                 destructive = option == ProfileOption.DELETE,
+                enabled = enabled,
                 focusRequester = if (index == 0) firstRow else null,
                 onClick = { onOption(option) }
             )
@@ -854,12 +891,16 @@ private fun ProfileSelectionBackground(
                             )
                         )
                         .background(
+                            // The half-fade sits under the wordmark, on the start side: the right in RTL (Spec 192 D13).
                             brush = Brush.horizontalGradient(
-                                colorStops = arrayOf(
-                                    0f to halfFadeStrong,
-                                    0.45f to halfFadeSoft,
-                                    0.72f to Color.Transparent,
-                                    1f to Color.Transparent
+                                colorStops = startSideStops(
+                                    LocalLayoutDirection.current == LayoutDirection.Rtl,
+                                    listOf(
+                                        0f to halfFadeStrong,
+                                        0.45f to halfFadeSoft,
+                                        0.72f to Color.Transparent,
+                                        1f to Color.Transparent
+                                    )
                                 )
                             )
                         )
@@ -962,6 +1003,8 @@ private fun ProfileSelectionMainContent(
     profilePinEnabled: Map<Int, Boolean>,
     ratingCapById: Map<Int, ContentRatingCap?>,
     avatarArtById: Map<Int, AvatarArt?>,
+    usedCard: PickerCard?,
+    rowCovered: Boolean,
     onProfileFocused: (UserProfile) -> Unit,
     onProfileSelected: (UserProfile) -> Unit,
     onProfileLongPress: (UserProfile) -> Unit,
@@ -1005,6 +1048,8 @@ private fun ProfileSelectionMainContent(
             profilePinEnabled = profilePinEnabled,
             ratingCapById = ratingCapById,
             avatarArtById = avatarArtById,
+            usedCard = usedCard,
+            rowCovered = rowCovered,
             onProfileFocused = onProfileFocused,
             onProfileSelected = onProfileSelected,
             onProfileLongPress = onProfileLongPress,
@@ -1023,7 +1068,12 @@ private fun ProfileSelectionMainContent(
     }
 }
 
-/** One centred row: full-size circles up to five items, the compact size at six (profiles + Add; [profileRowIsCompact]). */
+/**
+ * One centred row: full-size circles up to five items, the compact size at six (profiles + Add;
+ * [profileRowIsCompact]). Focus goes to [pickerFocusIndex]'s item on load, when the row changes, and
+ * when [rowCovered] clears (a panel or the editor over the row closed); the PIN screen replaces the
+ * row, so its return composes the row anew.
+ */
 @Composable
 private fun ProfileGrid(
     profiles: List<UserProfile>,
@@ -1032,6 +1082,8 @@ private fun ProfileGrid(
     profilePinEnabled: Map<Int, Boolean>,
     ratingCapById: Map<Int, ContentRatingCap?>,
     avatarArtById: Map<Int, AvatarArt?>,
+    usedCard: PickerCard?,
+    rowCovered: Boolean,
     onProfileFocused: (UserProfile) -> Unit,
     onProfileSelected: (UserProfile) -> Unit,
     onProfileLongPress: (UserProfile) -> Unit,
@@ -1039,19 +1091,14 @@ private fun ProfileGrid(
     modifier: Modifier = Modifier
 ) {
     val totalItems = profiles.size + if (canAddProfile) 1 else 0
-    val initialFocusIndex = remember(profiles, activeProfileId, canAddProfile) {
-        profiles.indexOfFirst { it.id == activeProfileId }
-            .takeIf { it >= 0 }
-            ?: if (profiles.isNotEmpty()) 0 else if (canAddProfile) 0 else -1
-    }
     val focusRequesters = remember(totalItems) {
         List(totalItems) { FocusRequester() }
     }
+    // Read when the effect runs, not a key: a newly used card must not pull focus while its layer opens.
+    val focusIndex by rememberUpdatedState(pickerFocusIndex(profiles, canAddProfile, activeProfileId, usedCard))
 
-    LaunchedEffect(totalItems, initialFocusIndex) {
-        if (focusRequesters.isNotEmpty() && initialFocusIndex in focusRequesters.indices) {
-            focusRequesters[initialFocusIndex].requestFocusAfterFrames()
-        }
+    LaunchedEffect(totalItems, activeProfileId, rowCovered) {
+        if (!rowCovered) focusRequesters.getOrNull(focusIndex)?.requestFocusAfterFrames()
     }
 
     if (profiles.isEmpty() && !canAddProfile) {
@@ -1204,7 +1251,7 @@ private fun ProfileRowName(text: String, focused: Boolean) {
     ) {
         Text(
             text = text,
-            style = if (focused) styles.profileRowNameFocused else styles.profileRowName,
+            style = (if (focused) styles.profileRowNameFocused else styles.profileRowName).forContent(),
             color = if (focused) NuvioPrimitives.white else NuvioTheme.marquee.onImage3,
             textAlign = TextAlign.Center,
             maxLines = 1,
@@ -1230,13 +1277,15 @@ private fun ProfileLockBadge(focused: Boolean, avatarSize: Dp, modifier: Modifie
     // The avatar's centre in badge-size units from the badge's top-left (it sits in the corner).
     val pivot = (avatarSize / 2 - (avatarSize - tokens.lockBadgeSize)) / tokens.lockBadgeSize
     val edgeWidth = tokens.lockBadgeEdgeWidth
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     Box(
         modifier = modifier
             .zIndex(2f)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
-                transformOrigin = TransformOrigin(pivot, pivot)
+                // On the avatar's rim when it grows: the badge sits bottom-end, the left in RTL (Spec 192 D13).
+                transformOrigin = TransformOrigin(if (rtl) 1f - pivot else pivot, pivot)
             }
             .size(tokens.lockBadgeSize)
             // The edge sits outside the disc (box-shadow spread in the mockup).
@@ -1550,48 +1599,51 @@ private fun ProfilePinBoxes(
 ) {
     val tokens = NuvioTheme.marquee.profiles
     val shape = RoundedCornerShape(tokens.boxRadius)
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(tokens.boxGap),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        repeat(ProfilePinLength) { index ->
-            val isFilled = index < value.length
-            val isActive = showCursor && index == value.length
-            val border = when {
-                isErrorState -> BorderStroke(tokens.boxActiveOutlineWidth, tokens.boxErrorOutline)
-                isActive -> BorderStroke(tokens.boxActiveOutlineWidth, NuvioPrimitives.white)
-                isFilled -> BorderStroke(tokens.boxOutlineWidth, tokens.boxFilledOutline)
-                else -> BorderStroke(tokens.boxOutlineWidth, tokens.boxOutline)
-            }
-            val fill = when {
-                isErrorState -> tokens.boxErrorFill
-                isActive -> tokens.boxActiveFill
-                isFilled -> tokens.boxFilledFill
-                else -> Color.Transparent
-            }
-            Box(
-                modifier = Modifier
-                    .size(tokens.boxWidth, tokens.boxHeight)
-                    .clip(shape)
-                    .background(fill)
-                    .border(border, shape),
-                contentAlignment = Alignment.Center
-            ) {
-                when {
-                    isErrorState -> Unit
-                    isFilled -> Box(
-                        modifier = Modifier
-                            .size(tokens.boxDot)
-                            .clip(CircleShape)
-                            .background(NuvioPrimitives.white)
-                    )
-                    isActive -> Box(
-                        modifier = Modifier
-                            .size(tokens.boxCursorWidth, tokens.boxCursorHeight)
-                            .graphicsLayer { alpha = cursorAlpha() }
-                            .background(NuvioPrimitives.white)
-                    )
+    // The boxes fill left to right with the keypad (Spec 192 D19 PIN1).
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Row(
+            modifier = modifier,
+            horizontalArrangement = Arrangement.spacedBy(tokens.boxGap),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            repeat(ProfilePinLength) { index ->
+                val isFilled = index < value.length
+                val isActive = showCursor && index == value.length
+                val border = when {
+                    isErrorState -> BorderStroke(tokens.boxActiveOutlineWidth, tokens.boxErrorOutline)
+                    isActive -> BorderStroke(tokens.boxActiveOutlineWidth, NuvioPrimitives.white)
+                    isFilled -> BorderStroke(tokens.boxOutlineWidth, tokens.boxFilledOutline)
+                    else -> BorderStroke(tokens.boxOutlineWidth, tokens.boxOutline)
+                }
+                val fill = when {
+                    isErrorState -> tokens.boxErrorFill
+                    isActive -> tokens.boxActiveFill
+                    isFilled -> tokens.boxFilledFill
+                    else -> Color.Transparent
+                }
+                Box(
+                    modifier = Modifier
+                        .size(tokens.boxWidth, tokens.boxHeight)
+                        .clip(shape)
+                        .background(fill)
+                        .border(border, shape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    when {
+                        isErrorState -> Unit
+                        isFilled -> Box(
+                            modifier = Modifier
+                                .size(tokens.boxDot)
+                                .clip(CircleShape)
+                                .background(NuvioPrimitives.white)
+                        )
+                        isActive -> Box(
+                            modifier = Modifier
+                                .size(tokens.boxCursorWidth, tokens.boxCursorHeight)
+                                .graphicsLayer { alpha = cursorAlpha() }
+                                .background(NuvioPrimitives.white)
+                        )
+                    }
                 }
             }
         }

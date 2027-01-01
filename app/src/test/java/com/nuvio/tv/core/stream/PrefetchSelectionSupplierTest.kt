@@ -49,6 +49,11 @@ class PrefetchSelectionSupplierTest {
         coEvery { it.badgesFor(any()) } returns emptyList()
     }
 
+    // P2P off, the default.
+    private val torrentSettings = mockk<com.nuvio.tv.core.torrent.TorrentSettings>().also {
+        every { it.settings } returns flowOf(com.nuvio.tv.core.torrent.TorrentSettingsData())
+    }
+
     private val supplier = PrefetchSelectionSupplier(
         context = mockk(relaxed = true),
         playerSettingsDataStore = settings,
@@ -62,7 +67,8 @@ class PrefetchSelectionSupplierTest {
                 override fun save(value: String) = Unit
             },
             kotlin.time.Clock.System
-        )
+        ),
+        torrentSettings = torrentSettings
     )
 
     private suspend fun publishEmpty(uiKey: String) {
@@ -363,5 +369,30 @@ class PrefetchSelectionSupplierTest {
             groups, contentId = null, runtimeMinutes = 60, episode = true, film = false, bingeOverride = "g1", prewarm = false
         )!!
         assertEquals(other.url, notExempt.winner.url)
+    }
+
+    // Spec 165 S1: the prefetch reads the P2P switch, so it predicts the press: a torrent-only list
+    // ranks no winner with P2P off, and its torrent with P2P on.
+    @Test
+    fun `the rank follows the p2p switch`() = runTest {
+        every { settings.playerSettings } returns flowOf(PlayerSettings(streamAutoPlayMode = StreamAutoPlayMode.FIRST_STREAM))
+        val torrentOnly = listOf(
+            AddonStreams(
+                addonName = "A",
+                addonLogo = null,
+                streams = listOf(
+                    Stream(
+                        name = "A 2160p", title = null, description = null, url = null,
+                        ytId = null, infoHash = "0123456789abcdef0123456789abcdef01234567", fileIdx = null,
+                        externalUrl = null, behaviorHints = null, addonName = "A", addonLogo = null
+                    )
+                )
+            )
+        )
+        suspend fun rank() = supplier.rankAndPrewarm(torrentOnly, contentId = null, runtimeMinutes = null, episode = false, film = false, uiKey = null, prewarm = false)
+
+        assertNull(rank())
+        every { torrentSettings.settings } returns flowOf(com.nuvio.tv.core.torrent.TorrentSettingsData(p2pEnabled = true))
+        assertEquals(torrentOnly.single().streams.single(), rank()?.winner)
     }
 }

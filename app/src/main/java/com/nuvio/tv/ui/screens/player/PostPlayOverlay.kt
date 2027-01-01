@@ -42,9 +42,11 @@ import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.tv.material3.Border
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
@@ -57,6 +59,7 @@ import com.nuvio.tv.ui.components.marquee.MarqueeEyebrow
 import com.nuvio.tv.ui.theme.NuvioMotion
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.BlurTransformation
 import com.nuvio.tv.ui.screens.detail.formatShortReleaseDate
 import com.nuvio.tv.ui.util.formatRuntimeMinutes
@@ -82,7 +85,7 @@ fun PostPlayOverlay(
     accent: () -> Color,
     nextEpisodeFocusRequester: FocusRequester,
     progressBarFocusRequester: FocusRequester?,
-    leftFocusRequester: FocusRequester?,
+    startFocusRequester: FocusRequester?,
     onPlayNext: () -> Unit,
     onContinueStillWatching: () -> Unit,
     onDismissStillWatching: () -> Unit,
@@ -111,10 +114,11 @@ fun PostPlayOverlay(
         label = "postPlayCardHeight"
     )
 
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     transition.AnimatedVisibility(
         visible = { it != null },
-        enter = PostPlayCardEnter,
-        exit = PostPlayCardExit,
+        enter = postPlayCardEnter(rtl),
+        exit = postPlayCardExit(rtl),
         modifier = modifier,
     ) {
         val onCardClick: () -> Unit = when {
@@ -141,10 +145,10 @@ fun PostPlayOverlay(
                     }
                 }
                 .then(
-                    if (progressBarFocusRequester != null || leftFocusRequester != null) {
+                    if (progressBarFocusRequester != null || startFocusRequester != null) {
                         Modifier.focusProperties {
                             progressBarFocusRequester?.let { down = it }
-                            leftFocusRequester?.let { left = it }
+                            startFocusRequester?.let { start = it }
                         }
                     } else {
                         Modifier
@@ -199,10 +203,11 @@ fun PreviousEpisodeSearchCard(
     var shown by remember { mutableStateOf(episode) }
     if (episode != null) shown = episode
     val shape = RoundedCornerShape(marquee.cardRadius)
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     AnimatedVisibility(
         visible = episode != null,
-        enter = PostPlayCardEnter,
-        exit = PostPlayCardExit,
+        enter = postPlayCardEnter(rtl),
+        exit = postPlayCardExit(rtl),
         modifier = modifier,
     ) {
         val info = shown ?: return@AnimatedVisibility
@@ -227,10 +232,13 @@ fun PreviousEpisodeSearchCard(
     }
 }
 
-private val PostPlayCardEnter = slideInHorizontally(animationSpec = tween(260), initialOffsetX = { it / 2 }) +
-    fadeIn(animationSpec = tween(220))
-private val PostPlayCardExit = slideOutHorizontally(animationSpec = tween(200), targetOffsetX = { it / 2 }) +
-    fadeOut(animationSpec = tween(160))
+// The card enters from the end edge it sits on and leaves the same way: the left in RTL (Spec 192 D13, sheet PP1).
+private fun postPlayCardEnter(rtl: Boolean) =
+    slideInHorizontally(animationSpec = tween(260), initialOffsetX = { if (rtl) -it / 2 else it / 2 }) +
+        fadeIn(animationSpec = tween(220))
+private fun postPlayCardExit(rtl: Boolean) =
+    slideOutHorizontally(animationSpec = tween(200), targetOffsetX = { if (rtl) -it / 2 else it / 2 }) +
+        fadeOut(animationSpec = tween(160))
 
 /** The episode card's row: still (when there is one), then eyebrow, episode line and [factsLine]. */
 @Composable
@@ -296,7 +304,7 @@ private fun AutoPlayBody(
         if (overview != null) {
             Text(
                 text = overview,
-                style = NuvioTheme.textStyles.addonText,
+                style = NuvioTheme.textStyles.addonText.forContent(),
                 fontWeight = FontWeight.Normal,
                 color = NuvioTheme.marquee.onImage2,
                 maxLines = 2,
@@ -345,7 +353,7 @@ private fun StillWatchingBody(
                             runCatching { continueFocusRequester.requestFocus() }
                         }
                     }
-                    .focusProperties { right = exitFocusRequester },
+                    .focusProperties { end = exitFocusRequester },
             )
             OsdPill(
                 label = stringResource(R.string.still_watching_exit),
@@ -354,7 +362,7 @@ private fun StillWatchingBody(
                 height = osd.postPlayPillHeight,
                 modifier = Modifier
                     .focusRequester(exitFocusRequester)
-                    .focusProperties { left = continueFocusRequester },
+                    .focusProperties { start = continueFocusRequester },
             )
             if (mode.countdownSec != null) {
                 PostPlayStatusLine(text = stringResource(R.string.still_watching_countdown, mode.countdownSec))

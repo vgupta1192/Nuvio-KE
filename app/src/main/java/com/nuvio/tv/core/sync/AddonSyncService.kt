@@ -3,6 +3,7 @@ package com.nuvio.tv.core.sync
 import android.util.Log
 import com.nuvio.tv.core.auth.AuthManager
 import com.nuvio.tv.core.auth.withJwtRefreshRetry
+import com.nuvio.tv.core.logging.forLog
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.util.canonicalizeAddonUrl
 import com.nuvio.tv.data.local.AddonPreferences
@@ -85,7 +86,7 @@ class AddonSyncService @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to push addons to remote", e)
+            Log.e(TAG, "Failed to push addons to remote", e.forLog())
             Result.failure(e)
         }
     }.also { pushHealth.record(SyncDomain.ADDONS, profileId, it) }
@@ -148,7 +149,7 @@ class AddonSyncService @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to get remote addon URLs", e)
+            Log.e(TAG, "Failed to get remote addon URLs", e.forLog())
             Result.failure(e)
         }
     }

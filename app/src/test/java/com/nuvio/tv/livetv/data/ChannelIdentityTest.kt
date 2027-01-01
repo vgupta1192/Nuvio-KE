@@ -4,6 +4,7 @@ import com.nuvio.tv.data.local.localStoreJson
 import com.nuvio.tv.livetv.model.Channel
 import com.nuvio.tv.livetv.model.LiveStream
 import com.nuvio.tv.livetv.parse.M3uParser
+import com.nuvio.tv.livetv.source.ChannelPack
 import com.nuvio.tv.livetv.source.LiveSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -19,7 +20,9 @@ class ChannelIdentityTest {
         assertEquals("src#xt:101", ChannelIdentity.xtreamKey("src", "101"))
         // Apart from an M3U item's URL key: a get.php list and a login never share keys.
         val url = "http://tv.example.net/live/u/p/101.ts"
-        assertEquals("src#url:$url", ChannelIdentity.m3uKey("src", null, url))
+        val key = ChannelIdentity.m3uKey("src", null, url)
+        assertEquals("src#uh:" + ChannelPack.scanKey("url:$url"), key)
+        assertNotEquals(ChannelIdentity.xtreamKey("src", "101"), key)
     }
 
     @Test
@@ -103,7 +106,7 @@ class ChannelIdentityTest {
             "https://jmp2.uk/sam-USBA300024TN.m3u8" to (GuideService.SAMSUNG to "usba300024tn"),
             "http://jmp2.uk/stvp-GB2300002AI?x=1" to (GuideService.SAMSUNG to "gb2300002ai")
         )
-        good.forEach { (url, want) -> assertEquals(url, want, ChannelIdentity.providerId(url)) }
+        good.forEach { (url, want) -> assertEquals(url, want, providerRef(url)) }
         listOf(
             "https://jmp2.uk/plex-6a1610bebdf296985fd95603.m3u8", // one half only
             "https://jmp2.uk/plex-6a1610bebdf296985fd95603-66635fc0ca7b22f4c3a2d74z.m3u8", // not hex
@@ -115,7 +118,7 @@ class ChannelIdentityTest {
             "https://evil.example/jmp2.uk/stvp-IN4000600Q",
             "https://jmp2.uk.evil.example/stvp-IN4000600Q",
             "https://example.org/a?u=https://jmp2.uk/stvp-IN4000600Q"
-        ).forEach { assertNull(it, ChannelIdentity.providerId(it)) }
+        ).forEach { assertNull(it, providerRef(it)) }
         val ch = Channel(
             key = "k", sourceId = "s", name = "n",
             streams = listOf("https://jmp2.uk/stvp-IN4000600Q", "https://jmp2.uk/plex-$plex.m3u8").map { LiveStream(it) }
@@ -123,6 +126,73 @@ class ChannelIdentityTest {
         assertEquals(listOf("in4000600q", plex), ChannelIdentity.providerIds(ch))
         assertEquals(setOf(GuideService.SAMSUNG, GuideService.PLEX), ChannelIdentity.services(ch))
     }
+
+    @Test
+    fun `a Pluto TV stitch URL carries the id the Pluto guide keys its channel by`() {
+        // The Pluto TV addon's own playout URL (probed 2026-12-04): the 24-hex id is the i.mjh.nz
+        // Pluto guide's channel id, so a tuned addon channel matches without a jmp2.uk URL.
+        val id = "62ba60f059624e000781c436"
+        listOf(
+            "https://ipv4.pluto.tv/api/tn/video/playout/v2/stitch/hls/channel/$id/master.m3u8",
+            "https://pluto.tv/channel/$id",
+            "http://service-stitcher.clusters.pluto.tv/v1/stitch/embed/hls/channel/${id.uppercase()}/master.m3u8?x=1",
+            "https://pluto.tv:443/live/channel/$id/"
+        ).forEach { assertEquals(it, GuideService.PLUTO to id, providerRef(it)) }
+        listOf(
+            "https://evil.example/pluto.tv/api/tn/channel/$id/master.m3u8", // host is not pluto.tv
+            "https://pluto.tv.evil.example/channel/$id/master.m3u8",
+            "https://notpluto.tv/channel/$id/master.m3u8",
+            "https://pluto.tv:443@evil.example/channel/$id/master.m3u8", // userinfo spoofing
+            "https://pluto.tv:x@evil.example/channel/$id/master.m3u8",
+            "https://a.pluto.tv:443@evil.example/channel/$id/master.m3u8",
+            "https://evil.example\\.pluto.tv/channel/$id/master.m3u8", // backslash terminates authority in WHATWG/HttpUrl
+            "https://.pluto.tv/channel/$id/master.m3u8", // empty leading label
+            "https://pluto.tv/channel/$id" + "0", // 25 hex
+            "https://pluto.tv/channel/${id.dropLast(1)}/x", // 23 hex
+            "https://pluto.tv/channel/${id.dropLast(1)}g/master.m3u8", // not hex
+            "https://pluto.tv/vod/$id/master.m3u8", // no channel segment
+            "https://pluto.tv/channel/master.m3u8"
+        ).forEach { assertNull(it, providerRef(it)) }
+    }
+
+    @Test
+    fun `learned provider ids count with the ones the streams carry`() {
+        // Spec 176 G1: a tuned addon channel keeps what its resolved streams said.
+        val learned = Channel(
+            key = "addon#st:pbs|PBS Nature", sourceId = "addon", name = "PBS Nature",
+            streams = emptyList(), learnedProviderIds = listOf("plu-5ddbf866b1862a0009a0648e")
+        )
+        assertEquals(listOf("5ddbf866b1862a0009a0648e"), ChannelIdentity.providerIds(learned))
+        assertEquals(setOf(GuideService.PLUTO), ChannelIdentity.services(learned))
+
+        // A stream the playlist already carries and a learned copy of it are one id.
+        val both = learned.copy(
+            streams = listOf(LiveStream("https://jmp2.uk/plu-5DDBF866B1862A0009A0648E.m3u8")),
+            learnedProviderIds = listOf("plu-5ddbf866b1862a0009a0648e", "sam-in4000600q")
+        )
+        assertEquals(listOf("5ddbf866b1862a0009a0648e", "in4000600q"), ChannelIdentity.providerIds(both))
+        assertEquals(setOf(GuideService.PLUTO, GuideService.SAMSUNG), ChannelIdentity.services(both))
+    }
+
+    @Test
+    fun `provider tokens round-trip to their service and id`() {
+        val tokens = ChannelIdentity.providerTokens(
+            listOf(
+                "https://jmp2.uk/plu-5DDBF866B1862A0009A0648E",
+                "https://jmp2.uk/stvp-IN4000600Q",
+                "https://ipv4.pluto.tv/api/tn/video/playout/v2/stitch/hls/channel/5ddbf866b1862a0009a0648e/master.m3u8",
+                "https://example.org/plain.m3u8"
+            ).map { LiveStream(it) }
+        )
+        assertEquals(listOf("plu-5ddbf866b1862a0009a0648e", "sam-in4000600q", "plu-5ddbf866b1862a0009a0648e"), tokens)
+        assertEquals(GuideService.PLUTO to "5ddbf866b1862a0009a0648e", ChannelIdentity.tokenRef(tokens[0]))
+        assertEquals(GuideService.SAMSUNG to "in4000600q", ChannelIdentity.tokenRef(tokens[1]))
+        assertNull(ChannelIdentity.tokenRef(""))
+    }
+
+    /** The pre-token form of the tests above: a URL's service and id (Spec 176 G1 moved it to tokens). */
+    private fun providerRef(url: String): Pair<GuideService, String>? =
+        ChannelIdentity.providerToken(url)?.let(ChannelIdentity::tokenRef)
 
     @Test
     fun `name normalisation follows the measured match rules`() {
@@ -175,7 +245,7 @@ class ChannelIdentityTest {
         assertTrue(dw.altNames.isEmpty()) // the first item names the channel; it had no tvg-name
         assertEquals(listOf("https://example.org/dw-sd.m3u8", "https://example.org/dw-hd.m3u8"), dw.streams.map { it.url })
         val noId = channels[1]
-        assertEquals("src1#url:https://example.org/noid.m3u8", noId.key)
+        assertEquals(addressFreeKey("src1#url:https://example.org/noid.m3u8"), noId.key)
         assertNull(noId.country)
         assertTrue(noId.altNames.isEmpty()) // tvg-name equal to the title is not an extra name
         assertEquals(mapOf("Referer" to "https://r.example/"), noId.streams.single().headers)
@@ -239,6 +309,12 @@ class ChannelIdentityTest {
         )
         assertEquals(full, localStoreJson.decodeFromString(Channel.serializer(), localStoreJson.encodeToString(Channel.serializer(), full)))
 
+        // Spec 176 G1: learned provider ids are memory-only; their own file holds them.
+        val learned = full.copy(learnedProviderIds = listOf("plu-5ddbf866b1862a0009a0648e"))
+        val learnedJson = localStoreJson.encodeToString(Channel.serializer(), learned)
+        assertFalse("learnedProviderIds" in learnedJson)
+        assertNull(localStoreJson.decodeFromString(Channel.serializer(), learnedJson).learnedProviderIds)
+
         // A cache written before Spec 74 S1.
         val old = """{"key":"s#url:u","sourceId":"s","name":"Old","streams":[{"url":"u","headers":{"Referer":"r"},"drm":true}]}"""
         val decoded = localStoreJson.decodeFromString(Channel.serializer(), old)
@@ -271,5 +347,42 @@ class ChannelIdentityTest {
         assertEquals(p.entries.mapNotNull { ChannelIdentity.normalizeTvgId(it.tvgId) }.toSet().size, channels.size)
         assertEquals("in", channels.first().country)
         assertEquals(channels.size, channels.map { it.key }.toSet().size)
+    }
+
+    @Test
+    fun `no key maker leaves an address in a key, and an old key converts to the new one (Spec 220 D11)`() {
+        val url = "http://tv.example.net/live/user/pass/101.ts"
+        val made = mapOf(
+            "s#url:$url" to ChannelIdentity.m3uKey("s", null, url),
+            "s#url:rtsp-without-scheme" to ChannelIdentity.m3uKey("s", " ", "rtsp-without-scheme"),
+            "s#id:$url" to ChannelIdentity.m3uKey("s", url, "https://example.org/x"),
+            "s#st:$url|News" to ChannelIdentity.stremioKey("s", url, "News"),
+            "pack#ch:$url" to ChannelPack.channelKey(url, "News", null)
+        )
+        for ((old, new) in made) {
+            assertTrue(new, Regex("""(s|pack)#uh:[0-9a-f]{16}""").matches(new!!))
+            assertEquals(new, addressFreeKey(old))
+            assertEquals(new, addressFreeKey(new)) // converting twice changes nothing
+        }
+        assertEquals(made.size, made.values.toSet().size)
+        for (kept in listOf("s#id:a.in", "s#xt:101", "s#st:tve:RNE.TV|Radio 3", "pack#nc:bbc|uk", "plain")) {
+            assertEquals(kept, addressFreeKey(kept))
+        }
+    }
+
+    @Test
+    fun `one hash serves a batch and gives the scan store's keys`() {
+        val hash = AddressHash()
+        for (text in listOf("abc", "https://a/1.m3u8", "", "https://a/2.m3u8", "abc", "ব")) {
+            assertEquals(ChannelPack.scanKey(text), hash.of(text))
+        }
+    }
+
+    @Test
+    fun `in a converted map the entry already under the new key wins, whatever the order`() {
+        val old = "s#url:http://h/u/p/1"
+        val new = addressFreeKey(old)
+        assertEquals(mapOf(new to 2, "s#id:a" to 3), addressFreeKeys(mapOf(old to 1, new to 2, "s#id:a" to 3)))
+        assertEquals(mapOf(new to 2), addressFreeKeys(mapOf(new to 2, old to 1)))
     }
 }

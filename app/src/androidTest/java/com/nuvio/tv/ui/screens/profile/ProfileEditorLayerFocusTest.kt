@@ -20,10 +20,12 @@ import com.nuvio.tv.data.local.MyPhotoKind
 import com.nuvio.tv.domain.contentfilter.ContentFilterSettings
 import com.nuvio.tv.domain.contentfilter.FilterPack
 import com.nuvio.tv.domain.model.UserProfile
+import com.nuvio.tv.livetv.data.LiveChannelLimit
 import com.nuvio.tv.ui.components.LocalLookLibrary
 import com.nuvio.tv.ui.theme.NuvioTheme
 import java.io.File
 import kotlin.time.Instant
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -55,7 +57,8 @@ class ProfileEditorLayerFocusTest {
             ratingCap = null,
             look = null,
             sets = library.sets,
-            contentFilters = ContentFilterSettings()
+            contentFilters = ContentFilterSettings(),
+            liveChannels = LiveChannelLimit.None
         )
         rule.setContent {
             NuvioTheme {
@@ -71,6 +74,7 @@ class ProfileEditorLayerFocusTest {
                     contentFilterAccess = ContentFilterAccess.EDIT,
                     builtInPacks = listOf(FilterPack("anime")),
                     tagSearch = null,
+                    liveChannelCatalog = MutableStateFlow(null),
                     filterPreview = null,
                     onDismiss = {},
                     onSubmit = {},
@@ -87,7 +91,7 @@ class ProfileEditorLayerFocusTest {
     }
 
     /**
-     * From the Name field to the Access row [downs] below Live TV, then OK: the remote's path. Tab,
+     * From the Name field to the Access row [downs] below Live TV (Live TV channels is the first), then OK: the remote's path. Tab,
      * not Down, leaves the field: a test key has no D-pad source, so the field keeps Down (117 F3).
      */
     private fun openAccessRow(downs: Int) {
@@ -112,8 +116,11 @@ class ProfileEditorLayerFocusTest {
 
     @Test
     fun contentFiltersPageTakesAndHoldsFocusOverTheEditor() {
-        openAccessRow(downs = 2)
+        openAccessRow(downs = 3)
         focused("Your own words and phrases")
+        // Hidden titles (Spec 167 C) sits between My words and Create a pack.
+        press(Key.DirectionDown)
+        focused("Hidden titles")
         press(Key.DirectionDown)
         focused("Your own name, words, genres and tags")
         // Right from Create a pack enters its pane, never the editor's avatar grid underneath.
@@ -127,7 +134,7 @@ class ProfileEditorLayerFocusTest {
 
     @Test
     fun ratingLimitPanelTakesFocusOverTheEditor() {
-        openAccessRow(downs = 1)
+        openAccessRow(downs = 2)
         // The panel's No limit row (the editor's own row reads "Rating limit" too, so check it is not that one).
         focused("No limit")
         rule.onNode(isFocused()).assert(!hasText("Rating limit"))
@@ -148,6 +155,49 @@ class ProfileEditorLayerFocusTest {
         focused("Use for Zayn")
         back()
         assertTrue(photoTileFocused())
+    }
+
+    /** Spec 144 F20: the tile last reached by the D-pad (chip, Down, Left, Right), as on the Shield, not by Tab. */
+    private fun holdPhotoReachedByDpad() {
+        repeat(40) { if (!photoTileFocused()) press(Key.Tab) }
+        assertTrue(photoTileFocused())
+        press(Key.DirectionUp)
+        // Down from the chip re-enters the grid on its last tile (the grid's restorer).
+        press(Key.DirectionDown)
+        assertTrue(photoTileFocused())
+        press(Key.DirectionLeft)
+        assertTrue(addFromPhoneFocused())
+        press(Key.DirectionRight)
+        assertTrue(photoTileFocused())
+        press(Key.Menu)
+        focused("Use for Zayn")
+    }
+
+    private fun addFromPhoneFocused(): Boolean =
+        rule.onAllNodesWithText(ADD_FROM_PHONE_SUB).fetchSemanticsNodes().isNotEmpty()
+
+    @Test
+    fun myPhotoPanelBackReturnsToTheTileReachedByDpad() {
+        holdPhotoReachedByDpad()
+        back()
+        assertTrue(photoTileFocused())
+    }
+
+    @Test
+    fun myPhotoPanelUseReturnsToTheHeldTile() {
+        holdPhotoReachedByDpad()
+        press(Key.DirectionCenter)
+        assertTrue(photoTileFocused())
+    }
+
+    /** Remove: the tile goes, so focus lands on Add from phone (the test's remove is a no-op, the tile stays). */
+    @Test
+    fun myPhotoPanelRemoveReturnsToAddFromPhone() {
+        holdPhotoReachedByDpad()
+        press(Key.DirectionDown)
+        focused("Remove from My photos")
+        press(Key.DirectionCenter)
+        assertTrue(addFromPhoneFocused())
     }
 
     private companion object {

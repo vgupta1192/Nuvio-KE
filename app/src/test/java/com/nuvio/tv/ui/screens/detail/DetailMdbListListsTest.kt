@@ -1,6 +1,8 @@
 package com.nuvio.tv.ui.screens.detail
 
 import com.nuvio.tv.data.mdblist.MdbListOwnedList
+import com.nuvio.tv.data.wetrakr.WeTrakrListsRead
+import com.nuvio.tv.data.wetrakr.WeTrakrOwnList
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -75,5 +77,27 @@ class DetailMdbListListsTest {
         assertTrue(ui.isPaused(999L))
         assertFalse(ui.isPaused(1_000L))
         assertFalse(DetailMdbListUi(connected).isPaused(0L))
+    }
+
+    @Test
+    fun `a confirmed WeTrakr change moves membership and that list's count, only in its own session`() {
+        val read = WeTrakrListsRead(
+            wetrakrId = 126,
+            movie = true,
+            lists = listOf(WeTrakrOwnList(7, "Sunday night films", 41, 250), WeTrakrOwnList(8, "Blender shorts", 12, 250)),
+            membership = setOf(7L)
+        )
+        val ui = DetailWeTrakrListsUi(session = 3, panel = read)
+        val added = ui.withListChange(3, 8, on = true)
+        assertEquals(setOf(7L, 8L), added.panel!!.membership)
+        assertEquals(listOf(41, 13), added.panel!!.lists.map { it.itemCount })
+        val removed = added.withListChange(3, 7, on = false)
+        assertEquals(setOf(8L), removed.panel!!.membership)
+        assertEquals(listOf(40, 13), removed.panel!!.lists.map { it.itemCount })
+        assertSame(ui, ui.withListChange(3, 7, on = true))
+        assertSame(ui, ui.withListChange(2, 8, on = true))
+        val closed = DetailWeTrakrListsUi(session = 3)
+        assertSame(closed, closed.withListChange(3, 8, on = true))
+        assertFalse(DetailWeTrakrListsUi().connected)
     }
 }

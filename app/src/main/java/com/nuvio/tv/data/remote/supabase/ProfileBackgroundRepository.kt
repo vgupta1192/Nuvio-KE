@@ -3,6 +3,7 @@ package com.nuvio.tv.data.remote.supabase
 import android.content.Context
 import android.util.Log
 import com.nuvio.tv.core.auth.AuthManager
+import com.nuvio.tv.core.logging.forLog
 import com.nuvio.tv.data.local.MemberCatalogStorage
 import com.nuvio.tv.domain.model.AuthState
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -72,6 +73,8 @@ class ProfileBackgroundRepository @Inject constructor(
         // Signed out, only the cached catalog shows: an anonymous answer would mark the catalog
         // loaded and hide the account's backgrounds after a mid-session sign-in (Spec 31 S6).
         if (authManager.authState.value !is AuthState.FullAccount) return
+        // Same with no live session yet (saved login still retrying, Spec 162 S6 F2): the ask would be anonymous.
+        if (!authManager.hasLiveSession()) return
         if (remoteLoaded || catalogLoadJob?.isActive == true) return
         catalogLoadJob = scope.launch {
             try {
@@ -86,7 +89,7 @@ class ProfileBackgroundRepository @Inject constructor(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                Log.w(ProfileBackgroundTag, "Unable to load supporter profile backgrounds", error)
+                Log.w(ProfileBackgroundTag, "Unable to load supporter profile backgrounds", error.forLog())
             }
         }
     }
@@ -187,7 +190,7 @@ class ProfileBackgroundRepository @Inject constructor(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            Log.w(ProfileBackgroundTag, "Unable to load supporter profile background ${item.id}", error)
+            Log.w(ProfileBackgroundTag, "Unable to load supporter profile background ${item.id}", error.forLog())
         }
     }
 

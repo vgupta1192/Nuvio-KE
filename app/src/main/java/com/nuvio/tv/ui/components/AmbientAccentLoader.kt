@@ -20,6 +20,7 @@ import coil3.request.SuccessResult
 import coil3.request.allowHardware
 import coil3.toBitmap
 import com.nuvio.tv.BuildConfig
+import com.nuvio.tv.ui.artwork.pictureOr
 import com.nuvio.tv.ui.theme.AmbientAccent
 import com.nuvio.tv.ui.theme.NuvioTheme
 import kotlinx.coroutines.Dispatchers
@@ -44,19 +45,22 @@ private val accentCache = LruCache<String, Any>(ACCENT_CACHE_SIZE)
  * the main thread from a small software decode and cached per URL. Null for a null URL and when
  * the art has no usable swatch: callers fall back to palette `Secondary`. While a new URL is
  * computing, the previous URL's accent stays (no flash through the fallback colour).
+ * [pickedUrl] is drawn over [imageUrl] (Spec 211), so the accent is the picked picture's, or
+ * [imageUrl]'s when the pick does not load.
  */
 @Composable
-fun rememberAmbientAccent(imageUrl: String?): State<Color?> {
+fun rememberAmbientAccent(imageUrl: String?, pickedUrl: String? = null): State<Color?> {
     val context = LocalContext.current
-    val cached = imageUrl?.let { accentCache.get(it) }
-    return produceState(initialValue = cached as? Color, imageUrl) {
+    val drawnUrl = pickedUrl ?: imageUrl
+    val cached = drawnUrl?.let { accentCache.get(it) }
+    return produceState(initialValue = cached as? Color, drawnUrl, imageUrl) {
         // produceState keeps its state across key changes, so a cache hit must publish itself.
-        if (imageUrl.isNullOrBlank() || cached != null) {
+        if (drawnUrl.isNullOrBlank() || cached != null) {
             value = cached as? Color
             return@produceState
         }
         val request = ImageRequest.Builder(context)
-            .data(imageUrl)
+            .pictureOr(imageUrl, pickedUrl)
             .size(ACCENT_DECODE_WIDTH_PX, ACCENT_DECODE_HEIGHT_PX)
             // Palette reads pixels; a HARDWARE bitmap refuses that.
             .allowHardware(false)
@@ -74,11 +78,12 @@ fun rememberAmbientAccent(imageUrl: String?): State<Color?> {
             if (BuildConfig.DEBUG && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                 bitmap.config == Bitmap.Config.HARDWARE
             ) {
-                Log.w(TAG, "HARDWARE bitmap reached AmbientAccent for $imageUrl")
+                Log.w(TAG, "HARDWARE bitmap reached AmbientAccent for $drawnUrl")
             }
             AmbientAccent.fromBitmap(bitmap)
         }
-        accentCache.put(imageUrl, accent ?: NoAccent)
+        // The picture that loaded: a failed pick's request ends as its fallback's.
+        accentCache.put(result.request.data as? String ?: drawnUrl, accent ?: NoAccent)
         value = accent
     }
 }
@@ -89,8 +94,8 @@ fun rememberAmbientAccent(imageUrl: String?): State<Color?> {
  * card): the caller then never recomposes per tween frame.
  */
 @Composable
-fun rememberAmbientAccentProvider(imageUrl: String?): () -> Color {
-    val ambientAccent by rememberAmbientAccent(imageUrl)
+fun rememberAmbientAccentProvider(imageUrl: String?, pickedUrl: String? = null): () -> Color {
+    val ambientAccent by rememberAmbientAccent(imageUrl, pickedUrl)
     val accentState = animateColorAsState(
         targetValue = ambientAccent ?: NuvioTheme.colors.Secondary,
         animationSpec = tween(NuvioTheme.motion.durations.fast),

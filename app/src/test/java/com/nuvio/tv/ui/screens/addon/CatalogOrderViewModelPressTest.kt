@@ -14,6 +14,9 @@ import com.nuvio.tv.data.mdblist.MdbListHomeIndex
 import com.nuvio.tv.data.mdblist.MdbListHomeList
 import com.nuvio.tv.data.mdblist.MdbListHomeListKind
 import com.nuvio.tv.data.mdblist.MdbListHomeRows
+import com.nuvio.tv.core.tracking.TrackingProviderId
+import com.nuvio.tv.data.wetrakr.WeTrakrHomeList
+import com.nuvio.tv.data.wetrakr.WeTrakrHomeRows
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.CatalogDescriptor
 import com.nuvio.tv.domain.model.Collection
@@ -66,6 +69,8 @@ class CatalogOrderViewModelPressTest {
     private val sync = mockk<HomeCatalogSettingsSyncService>(relaxed = true)
     private val mdbListIndex = MutableStateFlow<MdbListHomeIndex?>(null)
     private val mdbListRows = mockk<MdbListHomeRows> { every { index() } returns mdbListIndex }
+    private val weTrakrLists = MutableStateFlow<List<WeTrakrHomeList>?>(null)
+    private val weTrakrRows = mockk<WeTrakrHomeRows> { every { index() } returns weTrakrLists }
     private val watchlist = "mdblist_watchlist"
     private val weekend = "mdblist_11"
 
@@ -95,7 +100,8 @@ class CatalogOrderViewModelPressTest {
             collectionsDataStore = collections,
             layoutPreferenceDataStore = layout,
             homeCatalogSettingsSyncService = sync,
-            mdbListHomeRows = mdbListRows
+            mdbListHomeRows = mdbListRows,
+            weTrakrHomeRows = weTrakrRows
         )
     }
 
@@ -298,13 +304,13 @@ class CatalogOrderViewModelPressTest {
             val items = viewModel.uiState.value.items
             assertEquals(listOf(watchlist, one, weekend, two, three), items.map { it.key })
             val row = items.first { it.key == weekend }
-            assertTrue(row.isMdbList)
+            assertTrue(row.isTrackerList)
             assertEquals("Weekend", row.catalogName)
             assertTrue(row.isDisabled)
             assertEquals("Watchlist", items.first().catalogName)
-            assertFalse(items.first { it.key == one }.isMdbList)
-            assertEquals(MdbListRowFacts(MdbListRowKind.OWN, 41), row.mdbList)
-            assertEquals(null, items.first { it.key == one }.mdbList)
+            assertFalse(items.first { it.key == one }.isTrackerList)
+            assertEquals(TrackerListRowFacts(TrackerListRowKind.OWN, 41), row.trackerList)
+            assertEquals(null, items.first { it.key == one }.trackerList)
         }
 
     @Test
@@ -363,7 +369,7 @@ class CatalogOrderViewModelPressTest {
         val viewModel = viewModel()
         advanceUntilIdle()
 
-        assertTrue(viewModel.uiState.value.items.none { it.isMdbList })
+        assertTrue(viewModel.uiState.value.items.none { it.isTrackerList })
         viewModel.moveDown(one)
         viewModel.toggleCatalogEnabled(two)
         advanceUntilIdle()
@@ -371,6 +377,35 @@ class CatalogOrderViewModelPressTest {
         assertEquals(listOf(weekend, two, one, three), layout.homeCatalogOrderKeys.first())
         assertEquals(setOf(weekend, one, two), layout.disabledHomeCatalogKeys.first().toSet())
     }
+
+    @Test
+    fun `WeTrakr rows are listed beside MDBList's, new ones first, and hide and rename without a push`() =
+        runTest(mainDispatcherRule.dispatcher) {
+            layout.setHomeCatalogOrderKeys(listOf(watchlist, weekend, one, two, three))
+            connectMdbList()
+            weTrakrLists.value = listOf(
+                WeTrakrHomeList(7, "Sunday night films", 41, dynamic = false),
+                WeTrakrHomeList(10, "Auto", 80, dynamic = true)
+            )
+            val viewModel = viewModel()
+            advanceUntilIdle()
+
+            val items = viewModel.uiState.value.items
+            assertEquals(listOf("wetrakr_7", "wetrakr_10", watchlist, weekend, one, two, three), items.map { it.key })
+            assertEquals(
+                TrackerListRowFacts(TrackerListRowKind.OWN, 41, TrackingProviderId.WETRAKR),
+                items.first().trackerList
+            )
+            assertEquals(TrackerListRowKind.DYNAMIC, items[1].trackerList?.kind)
+            assertEquals("WeTrakr", items.first().addonName)
+
+            viewModel.toggleCatalogEnabled("wetrakr_10")
+            viewModel.renameCatalog("wetrakr_7", "Sundays")
+            advanceUntilIdle()
+            assertEquals(setOf(one, "wetrakr_10"), layout.disabledHomeCatalogKeys.first().toSet())
+            assertEquals(mapOf("wetrakr_7" to "Sundays"), layout.customCatalogTitles.first())
+            verify(exactly = 0) { sync.triggerPush() }
+        }
 
     @Test
     fun `MDBList rows carry their kind and count for the source line`() {
@@ -387,11 +422,11 @@ class CatalogOrderViewModelPressTest {
         )
         assertEquals(
             mapOf(
-                watchlist to MdbListRowFacts(MdbListRowKind.WATCHLIST, null),
-                "mdblist_1" to MdbListRowFacts(MdbListRowKind.OWN, 41),
-                "mdblist_2" to MdbListRowFacts(MdbListRowKind.DYNAMIC, 900),
-                "mdblist_3" to MdbListRowFacts(MdbListRowKind.LIKED, 250),
-                "mdblist_ext_3" to MdbListRowFacts(MdbListRowKind.IMPORTED, 40)
+                watchlist to TrackerListRowFacts(TrackerListRowKind.WATCHLIST, null),
+                "mdblist_1" to TrackerListRowFacts(TrackerListRowKind.OWN, 41),
+                "mdblist_2" to TrackerListRowFacts(TrackerListRowKind.DYNAMIC, 900),
+                "mdblist_3" to TrackerListRowFacts(TrackerListRowKind.LIKED, 250),
+                "mdblist_ext_3" to TrackerListRowFacts(TrackerListRowKind.IMPORTED, 40)
             ),
             facts
         )

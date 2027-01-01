@@ -3,6 +3,7 @@ package com.nuvio.tv.ui.screens.profile
 import com.nuvio.tv.data.local.ContentFilterRead
 import com.nuvio.tv.domain.contentfilter.ContentFilterSettings
 import com.nuvio.tv.domain.contentfilter.FilterPack
+import com.nuvio.tv.domain.contentfilter.HiddenTitle
 import com.nuvio.tv.domain.contentfilter.OwnPack
 import com.nuvio.tv.domain.contentfilter.PackWord
 import com.nuvio.tv.domain.model.UserProfile
@@ -143,6 +144,18 @@ class ContentFilterEditingTest {
         )
         assertNull("still loading: no status (D35)", previewChoices(profiles, null, listed)[2].summary)
         assertNull("still loading: no status (D35)", previewChoices(profiles, reads - 2, listed)[2].summary)
+    }
+
+    @Test
+    fun `a profile with only hidden titles reads Hidden titles, My words still first (Spec 167, a560ea9a)`() {
+        val hidden = listOf(HiddenTitle(listOf("tv:tt0121955"), "South Park"))
+        val reads = mapOf(
+            3 to ContentFilterRead.Stored(ContentFilterSettings(hiddenTitles = hidden)),
+            4 to ContentFilterRead.Stored(ContentFilterSettings(myWords = listOf("wwe"), hiddenTitles = hidden))
+        )
+        val choices = previewChoices(profiles, reads, listed)
+        assertEquals(PreviewSummary.HiddenTitlesOnly, choices.single { it.profile?.id == 3 }.summary)
+        assertEquals(PreviewSummary.MyWordsOnly, choices.single { it.profile?.id == 4 }.summary)
     }
 
     @Test

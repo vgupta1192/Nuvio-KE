@@ -112,6 +112,7 @@ class DecodeCapabilityTest {
         preferredBingeGroup = bingeGroup,
         failures = failures,
         hiddenKeys = emptySet(),
+        p2pEnabled = true,
         softwareOnly = decode.softwareOnly
     )
 

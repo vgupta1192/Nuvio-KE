@@ -14,12 +14,12 @@ class LiveChannelSearchTest {
 
     /** Names only (no numbers). */
     private fun byName(names: List<String>, query: String) =
-        LiveChannelSearch.search(names, query, LiveChannelSearch::prepare) { null }
+        LiveChannelSearch.search(names, query, LiveChannelSearch::prepare, native = { emptyList() }, number = { null })
 
     /** "number name" pairs, searched by both. */
     private fun byBoth(vararg channels: Pair<String, String>, query: String): List<String> {
         val prepared = channels.associate { it to LiveChannelSearch.prepare(it.second) }
-        return LiveChannelSearch.search(channels.toList(), query, { prepared.getValue(it) }, { it.first })
+        return LiveChannelSearch.search(channels.toList(), query, { prepared.getValue(it) }, native = { emptyList() }, number = { it.first })
             .map { "${it.item.first} ${it.tier}" }
     }
 
@@ -160,7 +160,7 @@ class LiveChannelSearchTest {
 
     @Test(expected = IllegalArgumentException::class)
     fun `highlight is for name matches only`() {
-        val hit = LiveChannelSearch.search(listOf("WION"), "7069", LiveChannelSearch::prepare) { "7069" }.single()
+        val hit = LiveChannelSearch.search(listOf("WION"), "7069", LiveChannelSearch::prepare, native = { emptyList() }, number = { "7069" }).single()
         LiveChannelSearch.highlight("WION", hit)
     }
 
@@ -181,7 +181,21 @@ class LiveChannelSearchTest {
     @Test
     fun `a channel without a number is still found by name`() {
         val prepared = LiveChannelSearch.prepare("706 Music")
-        val hits = LiveChannelSearch.search(listOf("x"), "706", { prepared }) { null }
+        val hits = LiveChannelSearch.search(listOf("x"), "706", { prepared }, native = { emptyList() }, number = { null })
         assertEquals(listOf(Tier.PREFIX), hits.map { it.tier })
+    }
+
+    @Test
+    fun `Arabic, Persian and Urdu spellings of one word match (Spec 220 X3-07)`() {
+        // Arabic yeh, kaf, teh marbuta against Persian yeh, keheh and Urdu heh goal.
+        assertEquals(Tier.PREFIX, tier("\u0627\u0644\u062C\u0632\u064A\u0631\u0629", "\u0627\u0644\u062C\u0632\u06CC\u0631\u06C1"))
+        assertEquals(Tier.PREFIX, tier("\u06A9\u06CC", "\u0643\u0649"))
+        // Hamza and madda on the alef, a kashida and a zero-width non-joiner are not typed by everyone.
+        assertEquals(Tier.PREFIX, tier("\u0622\u062C \u0646\u06CC\u0648\u0632", "\u0627\u062C \u0646\u064A\u0648\u0632"))
+        assertEquals(Tier.PREFIX, tier("\u062E\u0640\u0628\u0631", "\u062E\u0628\u0631"))
+        assertEquals(Tier.PREFIX, tier("\u0645\u06CC\u200C\u062E", "\u0645\u06CC\u062E"))
+        assertEquals(Tier.PREFIX, tier("\u0645\u06CC\u062E", "\u0645\u06CC\u200D\u062E"))
+        // The mark still covers the original letters.
+        assertEquals("\u062E\u0640\u0628", highlighted("\u062E\u0640\u0628\u0631", "\u062E\u0628"))
     }
 }

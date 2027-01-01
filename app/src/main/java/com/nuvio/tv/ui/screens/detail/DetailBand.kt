@@ -43,6 +43,7 @@ import com.nuvio.tv.ui.components.marquee.marqueeStaggered
 import com.nuvio.tv.ui.components.marquee.rememberMarqueeEnter
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.formatHeroRuntime
 import com.nuvio.tv.ui.util.localizeEpisodeTitle
 import java.util.Locale
@@ -205,7 +206,7 @@ private fun DetailBlock(content: DetailBlockContent, accent: () -> Color) {
         MarqueeEyebrow(text = content.eyebrow, accent = accent, modifier = Modifier.marqueeStaggered(enter, 0))
         Text(
             text = content.title,
-            style = NuvioTheme.textStyles.blockTitle,
+            style = NuvioTheme.textStyles.blockTitle.forContent(),
             color = NuvioPrimitives.white,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
@@ -229,7 +230,7 @@ private fun DetailBlock(content: DetailBlockContent, accent: () -> Color) {
         content.description?.let {
             Text(
                 text = it,
-                style = NuvioTheme.textStyles.bodyDetail,
+                style = NuvioTheme.textStyles.bodyDetail.forContent(),
                 color = marquee.onImageBody,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -256,14 +257,15 @@ private fun episodeBlockContent(
     val key = episode.season?.let { s -> episode.episode?.let { e -> s to e } }
     val progress = key?.let { episodeProgressMap[it] }?.takeIf { it.isInProgress() }
     val episodeWord = stringResource(R.string.episodes_episode)
+    val episodeNumber = stringResource(R.string.episodes_episode_number)
     val season = episode.season?.takeIf { inSections }?.let { seasonLabel(it) }
     val resume = stringResource(R.string.cw_resume)
     val percent = stringResource(R.string.cw_percent_watched)
     val hoursMinLeft = stringResource(R.string.cw_hours_min_left)
     val minLeft = stringResource(R.string.cw_min_left)
     val rating = key?.let { episodeRatings[it] }
-    return remember(episode, inSections, season, progress, rating, episodeWord, resume, percent, hoursMinLeft, minLeft, context) {
-        val episodeLabel = episode.episode?.let { "$episodeWord $it" } ?: episodeWord
+    return remember(episode, inSections, season, progress, rating, episodeWord, episodeNumber, resume, percent, hoursMinLeft, minLeft, context) {
+        val episodeLabel = episode.episode?.let { episodeNumber.format(it.toString()) } ?: episodeWord
         DetailBlockContent(
             key = episode.id,
             inSections = inSections,

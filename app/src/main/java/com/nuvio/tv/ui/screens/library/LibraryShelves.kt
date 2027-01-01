@@ -66,11 +66,15 @@ private val LEADING_ARTICLE_REGEX = Regex("^(the|an|a)\\s+", RegexOption.IGNORE_
 private fun titleSortKey(title: String): String =
     title.trim().replace(LEADING_ARTICLE_REGEX, "").lowercase(Locale.ROOT)
 
-private val LibraryTitleAscending: Comparator<LibraryEntry> =
-    compareBy<LibraryEntry> { titleSortKey(it.name.ifBlank { it.id }) }.thenBy { it.id }
+/** An entry with its [titleSortKey], built once per sort: a comparator would rebuild it (a regex) on every compare. */
+private class TitleKeyed(val key: String, val entry: LibraryEntry)
 
-private val LibraryTitleDescending: Comparator<LibraryEntry> =
-    compareByDescending<LibraryEntry> { titleSortKey(it.name.ifBlank { it.id }) }.thenBy { it.id }
+private fun List<LibraryEntry>.sortedByTitle(descending: Boolean): List<LibraryEntry> {
+    val byKey = if (descending) compareByDescending<TitleKeyed> { it.key } else compareBy<TitleKeyed> { it.key }
+    return map { TitleKeyed(titleSortKey(it.name.ifBlank { it.id }), it) }
+        .sortedWith(byKey.thenBy { it.entry.id })
+        .map { it.entry }
+}
 
 /**
  * [entries] in [sort] order (the Sort & filter grid). Recently watched (U1): by [lastWatchedById]
@@ -80,16 +84,15 @@ internal fun sortLibraryEntries(
     entries: List<LibraryEntry>,
     sort: LibrarySortOption,
     lastWatchedById: Map<String, Long>
-): List<LibraryEntry> = entries.sortedWith(
-    when (sort) {
-        LibrarySortOption.ADDED_DESC -> LibraryAddedNewestFirst
-        LibrarySortOption.ADDED_ASC -> LibraryAddedOldestFirst
-        LibrarySortOption.TITLE_ASC -> LibraryTitleAscending
-        LibrarySortOption.TITLE_DESC -> LibraryTitleDescending
-        LibrarySortOption.RECENTLY_WATCHED ->
-            compareByDescending<LibraryEntry> { lastWatchedById[it.id] ?: 0L }.then(LibraryAddedNewestFirst)
-    }
-)
+): List<LibraryEntry> = when (sort) {
+    LibrarySortOption.ADDED_DESC -> entries.sortedWith(LibraryAddedNewestFirst)
+    LibrarySortOption.ADDED_ASC -> entries.sortedWith(LibraryAddedOldestFirst)
+    LibrarySortOption.TITLE_ASC -> entries.sortedByTitle(descending = false)
+    LibrarySortOption.TITLE_DESC -> entries.sortedByTitle(descending = true)
+    LibrarySortOption.RECENTLY_WATCHED -> entries.sortedWith(
+        compareByDescending<LibraryEntry> { lastWatchedById[it.id] ?: 0L }.then(LibraryAddedNewestFirst)
+    )
+}
 
 /** One genre shelf in the making: the first spelling met, and its titles. */
 private class GenreBucket(val label: String) {

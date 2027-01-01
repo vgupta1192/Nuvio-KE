@@ -26,6 +26,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import android.media.MediaMetadataRetriever
 import androidx.media3.common.C
 import androidx.media3.exoplayer.ExoPlayer
+import com.nuvio.tv.core.player.PlayerPlaybackNetworking
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -96,6 +97,7 @@ object SeekThumbnails {
     suspend fun startWhenEligible(
         context: Context,
         url: String,
+        headers: Map<String, String>,
         titleKey: String,
         playerProvider: () -> ExoPlayer?
     ) {
@@ -138,7 +140,7 @@ object SeekThumbnails {
             return
         }
         stopSession()
-        val s = Session(context, url, titleKey, durationMs, playerProvider)
+        val s = Session(context, url, headers, titleKey, durationMs, playerProvider)
         session = s
         s.start()
     }
@@ -156,6 +158,7 @@ object SeekThumbnails {
     private class Session(
         context: Context,
         private val url: String,
+        private val headers: Map<String, String>,
         titleKey: String,
         private val durationMs: Long,
         private val playerProvider: () -> ExoPlayer?
@@ -421,7 +424,7 @@ object SeekThumbnails {
             retriever?.let { return it }
             val r = MediaMetadataRetriever()
             val tOpen0 = SystemClock.elapsedRealtime()
-            r.setDataSource(url, emptyMap())
+            r.setDataSource(url, retrieverHeaders(headers))
             val tOpen1 = SystemClock.elapsedRealtime()
             val srcW = r.extractMetadata(
                 MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
@@ -493,5 +496,19 @@ object SeekThumbnails {
             val cause = t.cause?.let { " <- ${it.javaClass.simpleName}: ${it.message}" } ?: ""
             return "${t.javaClass.simpleName}: ${t.message}$cause"
         }
+    }
+}
+
+/**
+ * The stream's [headers] for MediaMetadataRetriever. It repeats them on every redirect hop, so with a
+ * credential among them its own switch refuses a redirect to another host or protocol: no previews there.
+ * Close to the player's [PlayerPlaybackNetworking.redirectCredentialsAllowed]; the port it cannot tell apart.
+ */
+internal fun retrieverHeaders(headers: Map<String, String>): Map<String, String> {
+    val sent = headers.filterKeys { !it.equals("Range", ignoreCase = true) }
+    return if (sent.keys.none(PlayerPlaybackNetworking::isRedirectCredential)) {
+        sent
+    } else {
+        sent + ("android-allow-cross-domain-redirect" to "0")
     }
 }

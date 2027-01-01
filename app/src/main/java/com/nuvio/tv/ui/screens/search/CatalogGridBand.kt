@@ -108,7 +108,7 @@ internal class CatalogGridBand(
         items.firstOrNull { it.key == settle.settledKey } ?: items.getOrNull(settle.seedIndex) ?: items.firstOrNull()
     }
 
-    /** A card is to take focus: back from Details (set on resume), or the first open's card 1. */
+    /** A card is to take focus: back from Details (set on resume), after a process kill with no header, or the first open's card 1. */
     val focusPending: Boolean get() = restoreFocus.value || initialFocusPending.value
 
     fun onResumed() {
@@ -123,7 +123,7 @@ internal class CatalogGridBand(
         restoreOnResume.value = true
     }
 
-    /** The user moved focus before card 1 took it (the host's header got it): leave it there. */
+    /** The user moved in the host's header, or asked for the row again (Retry) from there: leave focus on it. */
     fun cancelInitialFocus() {
         initialFocusPending.value = false
     }
@@ -278,6 +278,9 @@ internal fun rememberCatalogGridBand(
     val onOpenDetailState = rememberUpdatedState(onOpenDetail)
     val scope = rememberCoroutineScope()
     val band = remember {
+        // Built again after a process kill with a card focused: only leaving for Details marks a restore, and with no
+        // header nothing else would take focus (Spec 217 L12-04).
+        if (headerFocusRequester == null && !initialFocusPending.value && !restoreOnResume.value) restoreFocus.value = true
         CatalogGridBand(
             listState = listState,
             scope = scope,

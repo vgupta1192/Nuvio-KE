@@ -11,7 +11,7 @@ import com.nuvio.tv.core.tracking.TrackingProviderId
 import com.nuvio.tv.core.tracking.TrackingScrobbleAction
 import com.nuvio.tv.core.tracking.TrackingScrobbleEvent
 import java.io.File
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlin.math.nextDown
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -36,8 +36,8 @@ class MdbListWritesTest {
     private val accounts = accountStore()
     private val quota = MdbListQuota { clock.now }
     private val session = MdbListSession(mdbListClient(engine, clock), accounts, quota)
-    private val profile = MutableStateFlow(1)
-    private val scrobbler = MdbListScrobbler(session, TEST_CONFIG, profile, IDENTITY_NUMBERING)
+    private val refusals = mutableListOf<String>()
+    private val scrobbler = MdbListScrobbler(session, TEST_CONFIG, IDENTITY_NUMBERING, logRefused = { refusals += it })
     private val writer = MdbListHistoryWriter(session, IDENTITY_NUMBERING) { 1_763_000_000_000L }
 
     private suspend fun connected(profileId: Int = 1, key: String = "key-one-12345") =
@@ -52,11 +52,10 @@ class MdbListWritesTest {
     private fun body(index: Int = 0): JsonObject = Json.parseToJsonElement(engine.calls[index].body!!).jsonObject
 
     @Test
-    fun `a film's start goes with its ids, progress and the app name on the active profile's key`() = runTest {
+    fun `a film's start goes with its ids, progress and the app name on the playing profile's key`() = runTest {
         connected(2, "key-two-12345")
-        profile.value = 2
         engine.reply(200, """{"id":5,"action":"start"}""")
-        scrobbler.scrobble(TrackingScrobbleAction.START, TrackingScrobbleEvent(film, 12.5))
+        scrobbler.scrobble(2, TrackingScrobbleAction.START, TrackingScrobbleEvent(film, 12.5))
         val call = engine.calls.single()
         assertEquals("/scrobble/start", call.path)
         assertEquals(MdbListHttpMethod.POST, call.method)
@@ -73,13 +72,35 @@ class MdbListWritesTest {
     fun `an episode's stop names the show with flat numbers and clamps the progress`() = runTest {
         connected()
         engine.reply(200, """{"action":"scrobble"}""")
-        scrobbler.scrobble(TrackingScrobbleAction.STOP, TrackingScrobbleEvent(episode(), 104.0))
+        scrobbler.scrobble(1, TrackingScrobbleAction.STOP, TrackingScrobbleEvent(episode(), 104.0))
         assertEquals("/scrobble/stop", engine.calls.single().path)
         val show = body().getValue("show").jsonObject
         assertEquals(1, show.getValue("season").jsonPrimitive.content.toInt())
         assertEquals(2, show.getValue("episode").jsonPrimitive.content.toInt())
         assertEquals(81189L, show.getValue("ids").jsonObject.getValue("tvdb").jsonPrimitive.content.toLong())
         assertEquals(100.0, body().getValue("progress").jsonPrimitive.content.toDouble(), 0.0)
+    }
+
+    @Test
+    fun `progress goes with two decimals and never reaches the watched mark early`() = runTest {
+        connected()
+        val sentFor = listOf(
+            0.0 to "0.0",
+            0.00012 to "0.0",
+            33.333333333333336 to "33.33",
+            66.66666666666667 to "66.66",
+            79.995 to "79.99",
+            80.0.nextDown() to "79.99",
+            80.0 to "80.0",
+            80.00123456 to "80.0",
+            99.99999 to "99.99",
+            100.0 to "100.0"
+        )
+        sentFor.forEach { (percent, _) ->
+            engine.reply(200, "{}")
+            scrobbler.scrobble(1, TrackingScrobbleAction.STOP, TrackingScrobbleEvent(film, percent))
+        }
+        assertEquals(sentFor.map { it.second }, sentFor.indices.map { body(it).getValue("progress").jsonPrimitive.content })
     }
 
     @Test
@@ -92,7 +113,7 @@ class MdbListWritesTest {
             TrackingScrobbleEvent(wholeSeries, 10.0),
             TrackingScrobbleEvent(episode(season = null), 10.0),
             TrackingScrobbleEvent(film, Double.NaN)
-        ).forEach { scrobbler.scrobble(TrackingScrobbleAction.PAUSE, it) }
+        ).forEach { scrobbler.scrobble(1, TrackingScrobbleAction.PAUSE, it) }
         assertTrue(engine.calls.isEmpty())
     }
 
@@ -100,7 +121,7 @@ class MdbListWritesTest {
     fun `a spent day sends no scrobble`() = runTest {
         connected()
         quota.recordFailure(1, MdbListApiException(429, dailyLimit = true))
-        failsWith<MdbListQuotaExceededException> { scrobbler.scrobble(TrackingScrobbleAction.START, TrackingScrobbleEvent(film, 1.0)) }
+        failsWith<MdbListQuotaExceededException> { scrobbler.scrobble(1, TrackingScrobbleAction.START, TrackingScrobbleEvent(film, 1.0)) }
         assertTrue(engine.calls.isEmpty())
     }
 
@@ -217,8 +238,8 @@ class MdbListWritesTest {
         connected()
         conanLookups()
         engine.reply(200, """{"action":"start"}""")
-        MdbListScrobbler(session, TEST_CONFIG, profile, numbering()::toMdbList) { clock.now }
-            .scrobble(TrackingScrobbleAction.START, TrackingScrobbleEvent(conan(34, 35), 3.0))
+        MdbListScrobbler(session, TEST_CONFIG, numbering()::toMdbList, { clock.now })
+            .scrobble(1, TrackingScrobbleAction.START, TrackingScrobbleEvent(conan(34, 35), 3.0))
         assertEquals(listOf("/imdb/show/$CONAN_IMDB/", "/shows/$CONAN_TMDB/tvdb-map/", "/scrobble/start"), engine.calls.map { it.path })
         val show = body(2).getValue("show").jsonObject
         assertEquals(1 to 1221, show.getValue("season").jsonPrimitive.content.toInt() to show.getValue("episode").jsonPrimitive.content.toInt())
@@ -264,16 +285,45 @@ class MdbListWritesTest {
     }
 
     @Test
+    fun `a refused play logs the status and MDBList's reason, without the key, a URL or the account name`() = runTest {
+        accounts.save(1, TrackingProviderId.MDBLIST, TrackingAccount(accessToken = "key-one-12345", accountName = "arshadk"))
+        suspend fun refusedWith(status: Int, body: String): String {
+            engine.reply(status, body)
+            failsWith<MdbListApiException> { scrobbler.scrobble(1, TrackingScrobbleAction.STOP, TrackingScrobbleEvent(film, 90.0)) }
+            return refusals.last()
+        }
+        assertEquals("MDBList refused scrobble stop: HTTP 400, Invalid app_name", refusedWith(400, """{"error":"Invalid app_name"}"""))
+        assertEquals(
+            "MDBList refused scrobble stop: HTTP 422, [{\"loc\":[\"body\",\"movie\"],\"msg\":\"field required\"}]",
+            refusedWith(422, """{"detail":[{"loc":["body","movie"],"msg":"field required"}]}""")
+        )
+        assertEquals("MDBList refused scrobble stop: HTTP 403, {\"code\":7}", refusedWith(403, """{"code":7}"""))
+        assertEquals("MDBList refused scrobble stop: HTTP 502, no reason given", refusedWith(502, "<html>Bad gateway</html>"))
+
+        assertEquals("MDBList refused scrobble stop: HTTP 400, Invalid app_name", refusedWith(400, """{"error":true,"message":"Invalid app_name"}"""))
+        assertEquals("MDBList refused scrobble stop: HTTP 400, field required", refusedWith(400, """{"error":" ","detail":"field required"}"""))
+
+        val hostile = refusedWith(400, """{"error":"No\nplan for ARSHADK (KEY-one-12345) at https://api.mdblist.com/x?apikey=key-one-12345 or /y?a=1 ${"z".repeat(400)}"}""")
+        val reason = hostile.removePrefix("MDBList refused scrobble stop: HTTP 400, ")
+        assertTrue(reason, reason.startsWith("No plan for <name> (<key>) at <url> or <url> zzz"))
+        assertTrue(reason.length <= 160)
+
+        engine.reply(401, """{"error":"Invalid API key!"}""")
+        failsWith<MdbListSignedOutException> { scrobbler.scrobble(1, TrackingScrobbleAction.STOP, TrackingScrobbleEvent(film, 90.0)) }
+        assertEquals("MDBList refused scrobble stop: HTTP 401, Invalid API key!", refusals.last())
+    }
+
+    @Test
     fun `the numbering's after-send step runs only once MDBList accepted the write`() = runTest {
         connected()
         var sent = 0
         val numbering: MdbListNumbering = { _, reference, _ -> MdbListNumbered(reference) { sent++ } }
-        val scrobbler = MdbListScrobbler(session, TEST_CONFIG, profile, numbering) { clock.now }
+        val scrobbler = MdbListScrobbler(session, TEST_CONFIG, numbering, { clock.now }) { }
         engine.reply(400)
-        failsWith<MdbListApiException> { scrobbler.scrobble(TrackingScrobbleAction.START, TrackingScrobbleEvent(episode(), 3.0)) }
+        failsWith<MdbListApiException> { scrobbler.scrobble(1, TrackingScrobbleAction.START, TrackingScrobbleEvent(episode(), 3.0)) }
         assertEquals(0, sent)
         engine.reply(200, "{}")
-        scrobbler.scrobble(TrackingScrobbleAction.START, TrackingScrobbleEvent(episode(), 3.0))
+        scrobbler.scrobble(1, TrackingScrobbleAction.START, TrackingScrobbleEvent(episode(), 3.0))
         assertEquals(1, sent)
 
         val writer = MdbListHistoryWriter(session, numbering) { clock.now }

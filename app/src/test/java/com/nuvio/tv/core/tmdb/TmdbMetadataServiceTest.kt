@@ -4,18 +4,14 @@ import com.nuvio.tv.data.remote.api.TmdbCollectionPart
 
 import com.nuvio.tv.data.remote.api.TmdbRecommendationResult
 
-import com.nuvio.tv.data.remote.api.TmdbAggregateCreditsResponse
 import com.nuvio.tv.data.remote.api.TmdbApi
 import com.nuvio.tv.data.remote.api.TmdbCollectionResponse
 import com.nuvio.tv.data.remote.api.TmdbCollectionSummary
 import com.nuvio.tv.data.remote.api.TmdbCompany
 import com.nuvio.tv.data.remote.api.TmdbCompanyDetailsResponse
-import com.nuvio.tv.data.remote.api.TmdbCreditsResponse
 import com.nuvio.tv.data.remote.api.TmdbDetailsResponse
 import com.nuvio.tv.data.remote.api.TmdbDiscoverResponse
 import com.nuvio.tv.data.remote.api.TmdbDiscoverResult
-import com.nuvio.tv.data.remote.api.TmdbImagesResponse
-import com.nuvio.tv.data.remote.api.TmdbMovieReleaseDatesResponse
 import com.nuvio.tv.data.remote.api.TmdbNetwork
 import com.nuvio.tv.data.remote.api.TmdbNetworkDetailsResponse
 import com.nuvio.tv.data.remote.api.TmdbPersonCreditCast
@@ -23,7 +19,6 @@ import com.nuvio.tv.data.remote.api.TmdbPersonCreditCrew
 import com.nuvio.tv.data.remote.api.TmdbPersonCreditsResponse
 import com.nuvio.tv.data.remote.api.TmdbPersonResponse
 import com.nuvio.tv.data.remote.api.TmdbRecommendationsResponse
-import com.nuvio.tv.data.remote.api.TmdbTvContentRatingsResponse
 import com.nuvio.tv.data.remote.api.TmdbVideosResponse
 import com.nuvio.tv.domain.model.ContentType
 import io.mockk.coEvery
@@ -53,7 +48,7 @@ class TmdbMetadataServiceTest {
     @Test
     fun `fetchEnrichment maps tmdb ids onto production and network companies`() = runTest {
         val api = mockk<TmdbApi>()
-        coEvery { api.getMovieDetails(any(), any(), any()) } returns Response.success(
+        coEvery { api.getMovieDetails(any(), any(), any(), any(), any()) } returns Response.success(
             TmdbDetailsResponse(
                 id = 10,
                 productionCompanies = listOf(
@@ -64,12 +59,9 @@ class TmdbMetadataServiceTest {
                 )
             )
         )
-        coEvery { api.getMovieCredits(any(), any(), any()) } returns Response.success(TmdbCreditsResponse())
-        coEvery { api.getMovieImages(any(), any(), any()) } returns Response.success(TmdbImagesResponse())
-        coEvery { api.getMovieReleaseDates(any(), any()) } returns Response.success(TmdbMovieReleaseDatesResponse())
         coEvery { api.getMovieVideos(any(), any(), any()) } returns Response.success(TmdbVideosResponse(id = 10))
 
-        val service = TmdbMetadataService(api, TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, kotlinx.coroutines.Dispatchers.IO, TEST_TMDB_KEYS) { "Unknown" }
 
         val enrichment = service.fetchEnrichment(
             tmdbId = "10",
@@ -85,7 +77,7 @@ class TmdbMetadataServiceTest {
     @Test
     fun `fetchEnrichment formats ongoing tv release range`() = runTest {
         val api = mockk<TmdbApi>()
-        coEvery { api.getTvDetails(any(), any(), any()) } returns Response.success(
+        coEvery { api.getTvDetails(any(), any(), any(), any(), any()) } returns Response.success(
             TmdbDetailsResponse(
                 id = 20,
                 name = "Ongoing Show",
@@ -94,12 +86,9 @@ class TmdbMetadataServiceTest {
                 status = "Returning Series"
             )
         )
-        coEvery { api.getTvAggregateCredits(any(), any(), any()) } returns Response.success(TmdbAggregateCreditsResponse())
-        coEvery { api.getTvImages(any(), any(), any()) } returns Response.success(TmdbImagesResponse())
-        coEvery { api.getTvContentRatings(any(), any()) } returns Response.success(TmdbTvContentRatingsResponse())
         coEvery { api.getTvVideos(any(), any(), any()) } returns Response.success(TmdbVideosResponse(id = 20))
 
-        val service = TmdbMetadataService(api, TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, kotlinx.coroutines.Dispatchers.IO, TEST_TMDB_KEYS) { "Unknown" }
 
         val enrichment = service.fetchEnrichment(
             tmdbId = "20",
@@ -113,7 +102,7 @@ class TmdbMetadataServiceTest {
     @Test
     fun `fetchEnrichment formats ended tv release range`() = runTest {
         val api = mockk<TmdbApi>()
-        coEvery { api.getTvDetails(any(), any(), any()) } returns Response.success(
+        coEvery { api.getTvDetails(any(), any(), any(), any(), any()) } returns Response.success(
             TmdbDetailsResponse(
                 id = 21,
                 name = "Ended Show",
@@ -122,12 +111,9 @@ class TmdbMetadataServiceTest {
                 status = "Ended"
             )
         )
-        coEvery { api.getTvAggregateCredits(any(), any(), any()) } returns Response.success(TmdbAggregateCreditsResponse())
-        coEvery { api.getTvImages(any(), any(), any()) } returns Response.success(TmdbImagesResponse())
-        coEvery { api.getTvContentRatings(any(), any()) } returns Response.success(TmdbTvContentRatingsResponse())
         coEvery { api.getTvVideos(any(), any(), any()) } returns Response.success(TmdbVideosResponse(id = 21))
 
-        val service = TmdbMetadataService(api, TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, kotlinx.coroutines.Dispatchers.IO, TEST_TMDB_KEYS) { "Unknown" }
 
         val enrichment = service.fetchEnrichment(
             tmdbId = "21",
@@ -143,30 +129,15 @@ class TmdbMetadataServiceTest {
         val api = mockk<TmdbApi>()
         val gate = CompletableDeferred<Unit>()
         var detailsCalls = 0
-        var creditsCalls = 0
-        var imagesCalls = 0
-        var releaseCalls = 0
 
-        coEvery { api.getMovieDetails(any(), any(), any()) } coAnswers {
+        coEvery { api.getMovieDetails(any(), any(), any(), any(), any()) } coAnswers {
             detailsCalls += 1
             gate.await()
             Response.success(TmdbDetailsResponse(id = 10, title = "Movie", overview = "Synopsis"))
         }
-        coEvery { api.getMovieCredits(any(), any(), any()) } coAnswers {
-            creditsCalls += 1
-            Response.success(TmdbCreditsResponse())
-        }
-        coEvery { api.getMovieImages(any(), any(), any()) } coAnswers {
-            imagesCalls += 1
-            Response.success(TmdbImagesResponse())
-        }
-        coEvery { api.getMovieReleaseDates(any(), any()) } coAnswers {
-            releaseCalls += 1
-            Response.success(TmdbMovieReleaseDatesResponse())
-        }
         coEvery { api.getMovieVideos(any(), any(), any()) } returns Response.success(TmdbVideosResponse(id = 10))
 
-        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS) { "Unknown" }
 
         val first = async { service.fetchEnrichment(tmdbId = "10", contentType = ContentType.MOVIE, language = "en") }
         val second = async { service.fetchEnrichment(tmdbId = "10", contentType = ContentType.MOVIE, language = "en") }
@@ -178,9 +149,6 @@ class TmdbMetadataServiceTest {
         val results = awaitAll(first, second)
 
         assertEquals(1, detailsCalls)
-        assertEquals(1, creditsCalls)
-        assertEquals(1, imagesCalls)
-        assertEquals(1, releaseCalls)
         assertEquals(results[0], results[1])
     }
 
@@ -249,7 +217,7 @@ class TmdbMetadataServiceTest {
         }
 
         // Rails are fetched concurrently; a test dispatcher keeps the recording mock single-threaded.
-        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS) { "Unknown" }
 
         val data = service.fetchEntityBrowse(
             entityKind = TmdbEntityKind.COMPANY,
@@ -314,7 +282,7 @@ class TmdbMetadataServiceTest {
             page
         }
 
-        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS) { "Unknown" }
 
         val data = service.fetchEntityBrowse(
             entityKind = TmdbEntityKind.COMPANY,
@@ -366,7 +334,7 @@ class TmdbMetadataServiceTest {
             api.discoverTv(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
         } returns page
 
-        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS) { "Unknown" }
 
         suspend fun browse() = service.fetchEntityBrowse(
             entityKind = TmdbEntityKind.COMPANY,
@@ -429,7 +397,7 @@ class TmdbMetadataServiceTest {
         } throws AssertionError("movie discovery must not run for networks")
 
         // Rails are fetched concurrently; a test dispatcher keeps the recording mock single-threaded.
-        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS) { "Unknown" }
 
         val data = service.fetchEntityBrowse(
             entityKind = TmdbEntityKind.NETWORK,
@@ -454,17 +422,14 @@ class TmdbMetadataServiceTest {
         val api = mockk<TmdbApi>()
         val gate = CompletableDeferred<Unit>()
         var detailsCalls = 0
-        coEvery { api.getMovieDetails(any(), any(), any()) } coAnswers {
+        coEvery { api.getMovieDetails(any(), any(), any(), any(), any()) } coAnswers {
             detailsCalls += 1
             gate.await()
             Response.success(TmdbDetailsResponse(id = 10, title = "Movie", overview = "Synopsis"))
         }
-        coEvery { api.getMovieCredits(any(), any(), any()) } returns Response.success(TmdbCreditsResponse())
-        coEvery { api.getMovieImages(any(), any(), any()) } returns Response.success(TmdbImagesResponse())
-        coEvery { api.getMovieReleaseDates(any(), any()) } returns Response.success(TmdbMovieReleaseDatesResponse())
         coEvery { api.getMovieVideos(any(), any(), any()) } returns Response.success(TmdbVideosResponse(id = 10))
 
-        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS) { "Unknown" }
 
         val first = async { service.fetchEnrichment(tmdbId = "10", contentType = ContentType.MOVIE, language = "en") }
         advanceUntilIdle()
@@ -483,7 +448,7 @@ class TmdbMetadataServiceTest {
     fun `collection ref skips series without any request`() = runTest {
         val api = mockk<TmdbApi>()
 
-        val service = TmdbMetadataService(api, TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, kotlinx.coroutines.Dispatchers.IO, TEST_TMDB_KEYS) { "Unknown" }
 
         assertNull(service.fetchCollectionRef(tmdbId = "20", contentType = ContentType.SERIES, language = "en"))
         assertNull(service.fetchCollectionRef(tmdbId = "20", contentType = ContentType.TV, language = "en"))
@@ -502,7 +467,7 @@ class TmdbMetadataServiceTest {
             )
         )
 
-        val service = TmdbMetadataService(api, TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, kotlinx.coroutines.Dispatchers.IO, TEST_TMDB_KEYS) { "Unknown" }
 
         val first = service.fetchCollectionRef(tmdbId = "10", contentType = ContentType.MOVIE, language = "en")
         val second = service.fetchCollectionRef(tmdbId = "10", contentType = ContentType.MOVIE, language = "en")
@@ -519,7 +484,7 @@ class TmdbMetadataServiceTest {
             TmdbDetailsResponse(id = 10, title = "Movie", belongsToCollection = null)
         )
 
-        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS) { "Unknown" }
 
         assertNull(service.fetchCollectionRef(tmdbId = "10", contentType = ContentType.MOVIE, language = "en"))
         assertNull(service.fetchCollectionRef(tmdbId = "10", contentType = ContentType.MOVIE, language = "en"))
@@ -542,7 +507,7 @@ class TmdbMetadataServiceTest {
             )
         }
 
-        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS) { "Unknown" }
 
         assertNull(service.fetchCollectionRef(tmdbId = "10", contentType = ContentType.MOVIE, language = "en"))
         assertEquals(
@@ -565,7 +530,7 @@ class TmdbMetadataServiceTest {
             )
         )
 
-        val service = TmdbMetadataService(api, TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, kotlinx.coroutines.Dispatchers.IO, TEST_TMDB_KEYS) { "Unknown" }
 
         suspend fun page() = service.fetchEntityRailPage(
             entityKind = TmdbEntityKind.COMPANY,
@@ -600,7 +565,7 @@ class TmdbMetadataServiceTest {
             TmdbDiscoverResponse(results = listOf(TmdbDiscoverResult(id = 5, name = "Show", posterPath = "/s.jpg")))
         )
 
-        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS) { "Unknown" }
 
         suspend fun browse() = service.fetchEntityBrowse(
             entityKind = TmdbEntityKind.NETWORK,
@@ -628,7 +593,7 @@ class TmdbMetadataServiceTest {
             api.discoverTv(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
         } throws IOException("offline")
 
-        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS) { "Unknown" }
 
         suspend fun browse() = service.fetchEntityBrowse(
             entityKind = TmdbEntityKind.NETWORK,
@@ -674,7 +639,7 @@ class TmdbMetadataServiceTest {
                 TmdbPersonCreditCast(id = 11, title = "Person entry", mediaType = "person", posterPath = "/11.jpg")
             )
         )
-        val service = TmdbMetadataService(api, TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, kotlinx.coroutines.Dispatchers.IO, TEST_TMDB_KEYS) { "Unknown" }
 
         val person = service.fetchPersonDetail(personId = 7, language = "en")!!
         val acting = person.departments.single()
@@ -720,7 +685,7 @@ class TmdbMetadataServiceTest {
                 TmdbPersonCreditCrew(id = 6, title = "Untagged", mediaType = "movie", posterPath = "/6.jpg", job = "Thanks")
             )
         )
-        val service = TmdbMetadataService(api, TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, kotlinx.coroutines.Dispatchers.IO, TEST_TMDB_KEYS) { "Unknown" }
 
         val person = service.fetchPersonDetail(personId = 7, language = "en")!!
         // Most credits first, ties by name.
@@ -737,6 +702,35 @@ class TmdbMetadataServiceTest {
     }
 
     @Test
+    fun `person credits skip talk show guest spots but keep hosted talk shows`() = runTest {
+        // Spec 162 S12 (A8 N3-9): TMDB genre 10767 = Talk.
+        val api = personApi(
+            cast = listOf(
+                TmdbPersonCreditCast(id = 1, name = "Late Night Guest Spot", mediaType = "tv", posterPath = "/1.jpg", character = "Self - Guest", genreIds = listOf(10767, 35)),
+                TmdbPersonCreditCast(id = 2, name = "Morning Chat", mediaType = "tv", posterPath = "/2.jpg", character = "Self", genreIds = listOf(10767)),
+                TmdbPersonCreditCast(id = 3, name = "Jane Doe Tonight", mediaType = "tv", posterPath = "/3.jpg", character = "Self - Host", genreIds = listOf(10767)),
+                TmdbPersonCreditCast(id = 4, name = "Crime Drama", mediaType = "tv", posterPath = "/4.jpg", character = "Detective Ghost", genreIds = listOf(18, 80)),
+                TmdbPersonCreditCast(id = 5, name = "Weekend Talk", mediaType = "tv", posterPath = "/5.jpg", character = "Co-Host", genreIds = listOf(10767)),
+                // "Ghost" holds "host" but not as a word: still a guest spot.
+                TmdbPersonCreditCast(id = 6, name = "Spooky Chat", mediaType = "tv", posterPath = "/6.jpg", character = "Ghost", genreIds = listOf(10767))
+            ),
+            crew = listOf(
+                TmdbPersonCreditCrew(id = 2, name = "Morning Chat", mediaType = "tv", posterPath = "/2.jpg", department = "Production", job = "Executive Producer", genreIds = listOf(10767))
+            )
+        )
+        val service = TmdbMetadataService(api, kotlinx.coroutines.Dispatchers.IO, TEST_TMDB_KEYS) { "Unknown" }
+
+        val person = service.fetchPersonDetail(personId = 7, language = "en")!!
+        val acting = person.departments.single { it.name == "Acting" }
+        assertEquals(
+            setOf("Jane Doe Tonight", "Crime Drama", "Weekend Talk"),
+            acting.credits.map { it.preview.name }.toSet()
+        )
+        // A crew credit on a talk show is not a guest spot.
+        assertEquals(listOf("Morning Chat"), person.departments.single { it.name == "Production" }.credits.map { it.preview.name })
+    }
+
+    @Test
     fun `person also-known-as drops blanks, repeats and the person's own name`() = runTest {
         val api = personApi(
             person = TmdbPersonResponse(
@@ -745,7 +739,7 @@ class TmdbMetadataServiceTest {
                 alsoKnownAs = listOf(" Mira H. ", "Mira Halden", "", "Mira Halden-Vos", "Mira H.")
             )
         )
-        val service = TmdbMetadataService(api, TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, kotlinx.coroutines.Dispatchers.IO, TEST_TMDB_KEYS) { "Unknown" }
 
         val person = service.fetchPersonDetail(personId = 7, language = "en")!!
         assertEquals(listOf("Mira H.", "Mira Halden-Vos"), person.alsoKnownAs)
@@ -778,7 +772,7 @@ class TmdbMetadataServiceTest {
             if (calls == 1) Response.error(401, "".toResponseBody(null))
             else Response.success(TmdbRecommendationsResponse(results = emptyList()))
         }
-        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS) { "Unknown" }
 
         assertEquals(emptyList<Any>(), service.fetchMoreLikeThis("5", ContentType.MOVIE, "en"))
         service.fetchMoreLikeThis("5", ContentType.MOVIE, "en")
@@ -797,7 +791,7 @@ class TmdbMetadataServiceTest {
             if (calls == 1) Response.error(401, "".toResponseBody(null))
             else Response.success(TmdbCollectionResponse(id = 87, parts = emptyList()))
         }
-        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS) { "Unknown" }
 
         service.fetchMovieCollection(87, "en")
         service.fetchMovieCollection(87, "en")
@@ -821,7 +815,7 @@ class TmdbMetadataServiceTest {
         coEvery { api.getCollectionDetails(87, TEST_TMDB_KEY, "en") } returns Response.success(
             TmdbCollectionResponse(id = 87, parts = listOf(TmdbCollectionPart(id = 11, title = "Eleven", genreIds = listOf(16), adult = false)))
         )
-        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS)
+        val service = TmdbMetadataService(api, StandardTestDispatcher(testScheduler), TEST_TMDB_KEYS) { "Unknown" }
 
         val related = service.fetchMoreLikeThis("5", ContentType.MOVIE, "en").associateBy { it.id }
         assertEquals(listOf(27, 53), related.getValue("tmdb:9").tmdbGenreIds)

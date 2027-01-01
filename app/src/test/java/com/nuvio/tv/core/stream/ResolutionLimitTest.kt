@@ -65,7 +65,8 @@ class ResolutionLimitTest {
     fun `resolutionOf reads as the full facts do`() {
         for (text in listOf("Film.2160p.UHD", "Film 4K HDR", "Film.UHD.BluRay.1080p", "Film.720p", "Film", "Film DTS-HD 1080")) {
             val s = stream(text)
-            assertEquals(text, ReleaseFactsParser.factsFor(s).resolution, ReleaseFactsParser.resolutionOf(s))
+            // The cheap path against a parse without the memo (Spec 169: a memo hit would compare with itself).
+            assertEquals(text, ReleaseFactsParser.parseFacts(s).resolution, ReleaseFactsParser.parseResolution(s))
         }
     }
 
@@ -78,7 +79,7 @@ class ResolutionLimitTest {
             ))
         )
         assertEquals(P1080, ReleaseFactsParser.resolutionOf(aio))
-        assertEquals(ReleaseFactsParser.factsFor(aio).resolution, ReleaseFactsParser.resolutionOf(aio))
+        assertEquals(ReleaseFactsParser.parseFacts(aio).resolution, ReleaseFactsParser.parseResolution(aio))
     }
 
     @Test

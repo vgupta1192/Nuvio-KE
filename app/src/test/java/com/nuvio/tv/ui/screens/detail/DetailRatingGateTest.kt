@@ -6,7 +6,9 @@ import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.PosterShape
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Spec 64 K2b: which titles Detail opens under the active profile's rating limit (D13). */
@@ -46,6 +48,37 @@ class DetailRatingGateTest {
     }
 
     @Test
+    fun `boards that overrule the US rating name the age they rate it (Spec 167 A)`() {
+        val teensLimit = ActiveRatingLimit(ContentRatingCap.TEENS, "Zayn")
+        assertEquals(
+            DetailRatingBlock(title = "Tears of Steel", rating = "TV-PG", limit = teensLimit, abroadAge = 15),
+            detailRatingBlock(meta("TV-PG", mapOf("GB" to "15", "DE" to "16", "KR" to "15")), teensLimit, fromTmdbFallback = false)
+        )
+        assertEquals(
+            DetailRatingBlock(title = "Tears of Steel", rating = "TV-Y", limit = olderKids, abroadAge = 18),
+            detailRatingBlock(meta("TV-Y", mapOf("GB" to "18", "DE" to "18", "KR" to "19")), olderKids, fromTmdbFallback = false)
+        )
+        assertEquals(
+            DetailRatingBlock(title = "Tears of Steel", rating = "TV-Y", limit = olderKids, abroadAge = 10),
+            detailRatingBlock(meta("TV-Y", mapOf("GB" to "12", "DE" to "12", "KR" to "12")), olderKids, fromTmdbFallback = false)
+        )
+        // The US code from the map's own US entry is cross-checked the same way.
+        assertEquals(
+            DetailRatingBlock(title = "Tears of Steel", rating = "TV-Y", limit = olderKids, abroadAge = 15),
+            detailRatingBlock(
+                meta(null, mapOf("US" to "TV-Y", "GB" to "15", "DE" to "16", "KR" to "15")),
+                olderKids,
+                fromTmdbFallback = false
+            )
+        )
+        // A US rating above the limit that the boards do not overrule keeps the plain copy.
+        assertEquals(
+            DetailRatingBlock(title = "Tears of Steel", rating = "TV-14", limit = olderKids),
+            detailRatingBlock(meta("TV-14", mapOf("GB" to "12", "DE" to "12", "KR" to "15")), olderKids, fromTmdbFallback = false)
+        )
+    }
+
+    @Test
     fun `a TMDB fallback meta blocks as unrated even with an allowed-looking rating`() {
         assertEquals(
             DetailRatingBlock(title = "Tears of Steel", rating = null, limit = olderKids),
@@ -80,4 +113,35 @@ class DetailRatingGateTest {
         castMembers = emptyList(), videos = emptyList(), country = null, awards = null, language = null,
         links = emptyList(), ageRating = ageRating, nonUsRatings = nonUs
     )
+
+    @Test
+    fun `190 an unrated title opens on an MDBList tier within the limit, else blocks as unrated`() {
+        val teens = ActiveRatingLimit(ContentRatingCap.TEENS, "Zayn")
+        assertNull(detailRatingBlock(meta(null), teens, fromTmdbFallback = false, mdbListTier = ContentRatingCap.TEENS))
+        assertEquals(
+            DetailRatingBlock(title = "Tears of Steel", rating = null, limit = teens),
+            detailRatingBlock(meta(null), teens, fromTmdbFallback = false, mdbListTier = ContentRatingCap.MATURE)
+        )
+        assertEquals(
+            DetailRatingBlock(title = "Tears of Steel", rating = "TV-MA", limit = teens),
+            detailRatingBlock(meta("TV-MA"), teens, fromTmdbFallback = false, mdbListTier = ContentRatingCap.TEENS)
+        )
+        assertEquals(
+            "a TMDB fallback meta never takes MDBList's tier",
+            DetailRatingBlock(title = "Tears of Steel", rating = null, limit = teens),
+            detailRatingBlock(meta(null), teens, fromTmdbFallback = true, mdbListTier = ContentRatingCap.TEENS)
+        )
+    }
+
+    @Test
+    fun `190 MDBList is asked only for an unplaceable addon meta under a Teens or higher limit`() {
+        val teens = ActiveRatingLimit(ContentRatingCap.TEENS, "Zayn")
+        assertTrue(asksMdbListAge(meta(null), teens, fromTmdbFallback = false))
+        assertTrue(asksMdbListAge(meta("NR"), ActiveRatingLimit(ContentRatingCap.ADULTS_ONLY, "Zayn"), fromTmdbFallback = false))
+        assertFalse(asksMdbListAge(meta(null), olderKids, fromTmdbFallback = false))
+        assertFalse(asksMdbListAge(meta(null), null, fromTmdbFallback = false))
+        assertFalse(asksMdbListAge(meta(null), teens, fromTmdbFallback = true))
+        assertFalse(asksMdbListAge(meta("PG-13"), teens, fromTmdbFallback = false))
+        assertFalse(asksMdbListAge(meta(null, mapOf("GB" to "12A", "DE" to "12", "KR" to "12")), teens, fromTmdbFallback = false))
+    }
 }

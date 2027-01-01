@@ -80,6 +80,8 @@ data class ExternalAutoNextEpisode(
     val nextVideoId: String,
     val nextSeason: Int?,
     val nextEpisode: Int,
+    /** Spec 158: the profile active when the finished episode started; null when unknown (fails closed). */
+    val startedProfileId: Int? = null,
     // Lets the collector skip a value replayed after a config change while still
     // acting on a genuinely new event after a process restart.
     val requestedAtMs: Long = System.currentTimeMillis()
@@ -162,7 +164,8 @@ class ExternalPlaybackTracker @Inject constructor(
     private val playerSettingsDataStore: PlayerSettingsDataStore,
     private val skipIntroRepository: SkipIntroRepository,
     private val torrentService: TorrentService,
-    private val watchCountDataStore: WatchCountDataStore
+    private val watchCountDataStore: WatchCountDataStore,
+    private val profileManager: com.nuvio.tv.core.profile.ProfileManager
 ) {
     companion object {
         private const val TAG = "ExtPlaybackTracker"
@@ -219,9 +222,9 @@ class ExternalPlaybackTracker @Inject constructor(
     private var nextEpisodePrefetchJob: Job? = null
     private var nextEpisodeSnapshot: ExternalNextEpisodeSnapshot = ExternalNextEpisodeSnapshot.Unknown
     private var autoNextEnabledForPendingLaunch: Boolean? = null
-    // TorrentService session of the torrent the external player streams. Owned from launchPlayer
-    // on (the launching screen may be popped while the player runs); shut down on return
-    // (stopTracking) or when the launch ends without an external player.
+    // TorrentService session of the torrent the external player streams. Owned from a successful
+    // launch on (the launching screen may be popped while the player runs); shut down on return
+    // (stopTracking).
     private var torrentSession: Long? = null
 
     private val autoPlayNextNavigationEvents = ExternalAutoNextNavigationEvents(
@@ -255,10 +258,13 @@ class ExternalPlaybackTracker @Inject constructor(
     var pendingMetadata: ExternalPlaybackMetadata? = null
         private set
 
+    /** Spec 158: who started [pendingMetadata]'s playback; persisted beside it, never cleared (each start overwrites). */
+    private var startedProfileId: Int? = null
+
     val isTracking: Boolean get() = pendingMetadata != null
 
     /**
-     * Called before launching an external player. Stores metadata and starts keep-alive service.
+     * Called before launching an external player. Stores the metadata a return is matched against.
      */
     fun startTracking(
         metadata: ExternalPlaybackMetadata,
@@ -277,6 +283,8 @@ class ExternalPlaybackTracker @Inject constructor(
         staleReturnWatchdogJob?.cancel()
         staleReturnWatchdogJob = null
         pendingMetadata = metadata
+        // Spec 158: the mirror may trail a pick by milliseconds; a playback starts seconds after one.
+        startedProfileId = profileManager.storedActiveProfileId.value
         // A manual launch is always fresh; only an auto-launch within the window is a continuation
         // that keeps a user's abort in effect (so one Back press stops a runaway chain).
         val shouldResetAbort = !autoNextNavigationPending &&
@@ -299,11 +307,6 @@ class ExternalPlaybackTracker @Inject constructor(
         persistAutoNextState(this.nextEpisodeSnapshot, autoNextEnabled)
         startNextEpisodePrefetch(metadata)
 
-        // Keep the process alive while the external player is foregrounded. Some boxes
-        // (e.g. NVIDIA Shield) otherwise kill it, dropping tracking state. Started while
-        // we're still foreground, so background-FGS-start restrictions don't apply.
-        ExternalPlaybackKeepAliveService.start(appContext)
-
         Log.d(TAG, "Started tracking: content=${metadata.contentId}, video=${metadata.videoId}")
     }
 
@@ -319,7 +322,9 @@ class ExternalPlaybackTracker @Inject constructor(
      * @param resumePositionMs Position to resume from (ms), 0 to auto-fetch
      * @param startFromBeginning Skip saved progress and explicitly start at zero
      * @param torrentSession TorrentService session whose torrent [url] streams; the tracker owns
-     *   it from this call on (see [adoptTorrentSession])
+     *   it once the external player took the stream ([adoptTorrentSession]), the caller until then
+     * @param onLaunched the caller's hand-over, run as soon as the external player took the stream
+     *   and never when the launch fails, so the caller's own playback survives a failure
      * @param context Fallback context for fire-and-forget launch
      */
     suspend fun launchPlayer(
@@ -333,45 +338,8 @@ class ExternalPlaybackTracker @Inject constructor(
         autoLaunch: Boolean = false,
         nextEpisodeSnapshot: ExternalNextEpisodeSnapshot? = null,
         torrentSession: Long? = null,
-        context: Context
-    ): Boolean {
-        if (torrentSession != null) adoptTorrentSession(torrentSession)
-        var intentSent = false
-        try {
-            return launchPlayerTracked(
-                metadata, url, title, headers, resumePositionMs, startFromBeginning, subtitles,
-                autoLaunch, nextEpisodeSnapshot, context, onIntentSent = { intentSent = true }
-            )
-        } finally {
-            // Failed, cancelled or abandoned before an external player took the stream.
-            if (!intentSent && torrentSession != null) releaseTorrentSession(torrentSession)
-        }
-    }
-
-    /** Takes ownership of [session]: [stopTracking] shuts it down when the player returns. */
-    internal fun adoptTorrentSession(session: Long) {
-        // Any previously held session is stale (the caller's beginSession superseded it).
-        torrentSession = session
-    }
-
-    private fun releaseTorrentSession(session: Long? = torrentSession) {
-        if (session == null || session != torrentSession) return
-        torrentSession = null
-        torrentService.shutdown(session)
-    }
-
-    private suspend fun launchPlayerTracked(
-        metadata: ExternalPlaybackMetadata,
-        url: String,
-        title: String?,
-        headers: Map<String, String>?,
-        resumePositionMs: Long,
-        startFromBeginning: Boolean,
-        subtitles: List<SubtitleInput>?,
-        autoLaunch: Boolean,
-        nextEpisodeSnapshot: ExternalNextEpisodeSnapshot?,
         context: Context,
-        onIntentSent: () -> Unit
+        onLaunched: () -> Unit = {}
     ): Boolean {
         if (shouldCancelPendingAutoLaunch(autoLaunch)) {
             Log.d(AUTO_NEXT_TAG, "auto launch cancelled before tracker setup")
@@ -393,36 +361,57 @@ class ExternalPlaybackTracker @Inject constructor(
         // Resolve resume position (if not given) and intro/outro skip segments off the main
         // thread, then launch. Skip resolution is bounded so it never stalls the launch for long
         // and is cached, so an auto-next chain pays it only once.
-        val launched = coroutineScope {
-            val positionDeferred = async {
-                when {
-                    startFromBeginning -> 0L
-                    resumePositionMs > 0L -> resumePositionMs
-                    else -> getResumePosition(metadata)
+        var handedOver = false
+        val launched = try {
+            coroutineScope {
+                val positionDeferred = async {
+                    when {
+                        startFromBeginning -> 0L
+                        resumePositionMs > 0L -> resumePositionMs
+                        else -> getResumePosition(metadata)
+                    }
+                }
+                val skipSegmentsDeferred = async {
+                    resolveSkipSegmentsJson(metadata)
+                }
+                val position = positionDeferred.await()
+                val skipSegmentsJson = skipSegmentsDeferred.await()
+                if (shouldCancelPendingAutoLaunch(autoLaunch)) {
+                    Log.d(AUTO_NEXT_TAG, "auto launch cancelled during player preparation")
+                    false
+                } else {
+                    withContext(Dispatchers.Main.immediate) {
+                        doLaunch(
+                            url = url,
+                            title = title,
+                            headers = headers,
+                            resumePositionMs = position,
+                            startFromBeginning = startFromBeginning,
+                            subtitles = subtitles,
+                            skipSegmentsJson = skipSegmentsJson,
+                            context = context
+                        ).also { sent ->
+                            // The same main-thread turn as the launch, so no cancellation falls
+                            // between them.
+                            if (sent) {
+                                handedOver = true
+                                if (torrentSession != null) adoptTorrentSession(torrentSession)
+                                // Keep the process alive while the external player is foregrounded. Some
+                                // boxes (e.g. NVIDIA Shield) otherwise kill it, dropping tracking state.
+                                // We are still foreground here, so background-FGS-start restrictions
+                                // don't apply. Not before the launch: stopping the service of a failed
+                                // one before it went foreground can crash Android 8-11 (Spec 215 L1-03).
+                                ExternalPlaybackKeepAliveService.start(appContext)
+                                onLaunched()
+                            }
+                        }
+                    }
                 }
             }
-            val skipSegmentsDeferred = async {
-                resolveSkipSegmentsJson(metadata)
-            }
-            val position = positionDeferred.await()
-            val skipSegmentsJson = skipSegmentsDeferred.await()
-            if (shouldCancelPendingAutoLaunch(autoLaunch)) {
-                Log.d(AUTO_NEXT_TAG, "auto launch cancelled during player preparation")
-                false
-            } else {
-                withContext(Dispatchers.Main.immediate) {
-                    doLaunch(
-                        url = url,
-                        title = title,
-                        headers = headers,
-                        resumePositionMs = position,
-                        startFromBeginning = startFromBeginning,
-                        subtitles = subtitles,
-                        skipSegmentsJson = skipSegmentsJson,
-                        context = context
-                    ).also { if (it) onIntentSent() }
-                }
-            }
+        } catch (e: Throwable) {
+            // The screen closed (or a read failed) before the launch: no return will end the tracking.
+            if (!handedOver) abandonLaunch()
+            throw e
         }
         if (!launched) {
             if (shouldCancelPendingAutoLaunch(autoLaunch)) {
@@ -430,11 +419,27 @@ class ExternalPlaybackTracker @Inject constructor(
             } else {
                 Log.w(TAG, "External player launch failed")
             }
-            releaseAutoNextOverlay(forceRelease = true)
-            clearPersistedMetadata()
-            stopTracking()
+            abandonLaunch()
         }
         return launched
+    }
+
+    private fun abandonLaunch() {
+        releaseAutoNextOverlay(forceRelease = true)
+        clearPersistedMetadata()
+        stopTracking()
+    }
+
+    /** Takes ownership of [session]: [stopTracking] shuts it down when the player returns. */
+    private fun adoptTorrentSession(session: Long) {
+        // Any previously held session is stale (the caller's beginSession superseded it).
+        torrentSession = session
+    }
+
+    private fun releaseTorrentSession() {
+        val session = torrentSession ?: return
+        torrentSession = null
+        torrentService.shutdown(session)
     }
 
     /**
@@ -530,6 +535,7 @@ class ExternalPlaybackTracker @Inject constructor(
         }
         if (pendingMetadata == null) {
             Log.d(TAG, "onActivityResult recovered metadata from disk (process was recreated)")
+            startedProfileId = loadPersistedStartedProfileId()
             nextEpisodeSnapshot = loadPersistedNextEpisodeSnapshot()
             autoNextEnabledForPendingLaunch = loadPersistedAutoNextEnabled()
         }
@@ -689,8 +695,13 @@ class ExternalPlaybackTracker @Inject constructor(
             .putInt("episode", m.episode ?: Int.MIN_VALUE)
             .putString("episodeTitle", m.episodeTitle)
             .putString("year", m.year)
+            .putInt("startedProfileId", startedProfileId ?: Int.MIN_VALUE)
             .apply()
     }
+
+    /** Null for data saved before Spec 158 or with no profile loaded: auto-next then fails closed. */
+    private fun loadPersistedStartedProfileId(): Int? =
+        persistedPrefs.getInt("startedProfileId", Int.MIN_VALUE).takeIf { it != Int.MIN_VALUE }
 
     private fun persistAutoNextState(
         snapshot: ExternalNextEpisodeSnapshot,
@@ -875,6 +886,8 @@ class ExternalPlaybackTracker @Inject constructor(
         fun dismissOverlayIfCurrent() {
             if (_autoNextOverlay.value === overlay) _autoNextOverlay.value = null
         }
+        // Read now: a start during the job's lookups would overwrite the field.
+        val startedBy = startedProfileId
 
         autoNextJob?.cancel()
         autoNextJob = scope.launch {
@@ -951,7 +964,8 @@ class ExternalPlaybackTracker @Inject constructor(
                     year = metadata.year,
                     nextVideoId = nextVideoId,
                     nextSeason = nextSeason,
-                    nextEpisode = nextEpisode
+                    nextEpisode = nextEpisode,
+                    startedProfileId = startedBy
                 )
             )
 
@@ -1073,6 +1087,7 @@ class ExternalPlaybackTracker @Inject constructor(
         val recoveredFromDisk = pendingMetadata == null
         val metadata = pendingMetadata ?: loadPersistedMetadata() ?: return
         if (recoveredFromDisk) {
+            startedProfileId = loadPersistedStartedProfileId()
             nextEpisodeSnapshot = loadPersistedNextEpisodeSnapshot()
             autoNextEnabledForPendingLaunch = loadPersistedAutoNextEnabled()
         }

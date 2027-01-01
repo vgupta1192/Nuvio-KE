@@ -41,7 +41,7 @@ class CatalogRepositoryMalformedEntryTest {
             healthStore = mockk(relaxed = true),
             wireJson = NetworkModule.provideWireJson(),
             activeRatingCap = testRatingCap(),
-            ratingFilter = CatalogRatingFilter(mockk()),
+            ratingFilter = CatalogRatingFilter(mockk(), NO_MDBLIST_AGE),
             contentFilter = noContentFilter()
         )
 
@@ -81,7 +81,7 @@ class CatalogRepositoryMalformedEntryTest {
             healthStore = healthStore,
             wireJson = NetworkModule.provideWireJson(),
             activeRatingCap = testRatingCap(),
-            ratingFilter = CatalogRatingFilter(mockk()),
+            ratingFilter = CatalogRatingFilter(mockk(), NO_MDBLIST_AGE),
             contentFilter = noContentFilter()
         )
 

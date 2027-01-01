@@ -2,6 +2,7 @@ package com.nuvio.tv.ui.screens.settings.backup
 
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.GridView
@@ -248,6 +249,8 @@ private fun SavedPanel(panel: BackupPanel.Saved, viewModel: BackupViewModel) {
         )
         BackupChips(chips)
         BackupLine(stringResource(R.string.backup_keep_private))
+        // Spec 212 D9: the backup was made without these poster photos.
+        if (panel.photosLeftOut > 0) BackupLine(pluralStringResource(R.plurals.backup_photos_left_out, panel.photosLeftOut, panel.photosLeftOut))
     }
 }
 
@@ -337,6 +340,8 @@ private fun RestoreListPanel(panel: BackupPanel.RestoreList, viewModel: BackupVi
 @Composable
 private fun ChecklistPanel(panel: BackupPanel.Checklist, viewModel: BackupViewModel) {
     val confirmFocus = remember { FocusRequester() }
+    val scroll = rememberScrollState()
+    val lastRow = remember { FocusRequester() }
     val header = panel.header
     val longDate = rememberDateFormat("dMMMyyyy")
     val pairSub = stringResource(if (panel.signedOut) R.string.backup_restore_pair_out else R.string.backup_restore_pair_in)
@@ -354,10 +359,28 @@ private fun ChecklistPanel(panel: BackupPanel.Checklist, viewModel: BackupViewMo
                 focusRequester = confirmFocus,
             )
         },
+        scroll = scroll,
+        lastRow = lastRow,
     ) {
         BackupSourceLine(sourceLine(header.deviceName, longDate(header.createdAtMs), header.appVersionName))
+        BackupLine(stringResource(if (panel.signedOut) R.string.backup_restore_warn_out else R.string.backup_restore_warn_in), info = false)
+        // Ticked or not: a line that came and went with the tick would move the rows under the focus.
+        panel.matching.matches.filter { it.addonsDiffer && panel.signedOut }.forEach { match ->
+            BackupLine(stringResource(R.string.backup_restore_addons_kept, panel.tvNames[match.tvId].orEmpty()))
+        }
+        val skipped = panel.matching.skipped.map {
+            if (it.reason == com.nuvio.tv.core.backup.SkippedProfile.Reason.NOT_ON_TV) {
+                stringResource(R.string.backup_restore_skipped_not_on_tv, it.name)
+            } else {
+                stringResource(R.string.backup_restore_skipped_not_unique, it.name)
+            }
+        }
+        if (skipped.isNotEmpty()) {
+            BackupLine(leadText(stringResource(R.string.backup_restore_skipped), " " + skipped.joinToString(" · ")))
+        }
+        if (panel.signedOut) BackupLine(stringResource(R.string.backup_restore_sign_in_later))
         BackupPanelSection(stringResource(R.string.backup_restore_matched))
-        panel.matching.matches.forEach { match ->
+        panel.matching.matches.forEachIndexed { index, match ->
             val backupName = header.profiles.first { it.id == match.backupId }.name
             val tvName = panel.tvNames[match.tvId].orEmpty()
             BackupRow(
@@ -365,6 +388,7 @@ private fun ChecklistPanel(panel: BackupPanel.Checklist, viewModel: BackupViewMo
                 subtitle = if (match.backupId == 1) stringResource(R.string.backup_restore_primary, pairSub) else pairSub,
                 leading = { BackupTickBox(match.backupId in panel.profiles) },
                 onClick = { viewModel.toggleProfile(match.backupId) },
+                modifier = if (index == 0) Modifier.scrollsToTopOnFocus(scroll) else Modifier,
             )
         }
         BackupRow(
@@ -372,6 +396,7 @@ private fun ChecklistPanel(panel: BackupPanel.Checklist, viewModel: BackupViewMo
             subtitle = stringResource(R.string.backup_restore_device_sub, header.deviceName.ifEmpty { stringResource(R.string.backup_unknown_device) }),
             leading = { BackupTickBox(panel.device) },
             onClick = viewModel::toggleDevice,
+            modifier = if (panel.hasSecrets) Modifier else Modifier.focusRequester(lastRow),
         )
         if (panel.hasSecrets) {
             BackupRow(
@@ -384,23 +409,9 @@ private fun ChecklistPanel(panel: BackupPanel.Checklist, viewModel: BackupViewMo
                     null
                 },
                 onClick = viewModel::toggleSecrets,
+                modifier = Modifier.focusRequester(lastRow),
             )
         }
-        val skipped = panel.matching.skipped.map {
-            if (it.reason == com.nuvio.tv.core.backup.SkippedProfile.Reason.NOT_ON_TV) {
-                stringResource(R.string.backup_restore_skipped_not_on_tv, it.name)
-            } else {
-                stringResource(R.string.backup_restore_skipped_not_unique, it.name)
-            }
-        }
-        if (skipped.isNotEmpty()) {
-            BackupLine(leadText(stringResource(R.string.backup_restore_skipped), " " + skipped.joinToString(" · ")))
-        }
-        panel.matching.matches.filter { it.addonsDiffer && it.backupId in panel.profiles && panel.signedOut }.forEach { match ->
-            BackupLine(stringResource(R.string.backup_restore_addons_kept, panel.tvNames[match.tvId].orEmpty()))
-        }
-        if (panel.signedOut) BackupLine(stringResource(R.string.backup_restore_sign_in_later))
-        BackupLine(stringResource(if (panel.signedOut) R.string.backup_restore_warn_out else R.string.backup_restore_warn_in), info = false)
     }
 }
 

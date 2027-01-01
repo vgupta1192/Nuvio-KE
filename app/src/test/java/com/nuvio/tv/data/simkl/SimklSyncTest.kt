@@ -167,6 +167,25 @@ class SimklSyncTest {
     }
 
     @Test
+    fun `a held-marks run replays the kept marks and reads nothing, D21`() = runTest {
+        signedIn()
+        var replays = 0
+        val replaying = SimklSync(session, store, accounts, replayPending = { replays++ }) { clock.now }
+
+        assertFalse(replaying.refresh(1, TrackingRefreshIntent.HELD_MARKS))
+        assertEquals(1, replays)
+        assertTrue(engine.calls.isEmpty())
+    }
+
+    @Test
+    fun `a held-marks run whose replay fails still reads nothing, D21`() = runTest {
+        signedIn()
+        val failing = SimklSync(session, store, accounts, replayPending = { throw SimklException("down") }) { clock.now }
+        assertFalse(failing.refresh(1, TrackingRefreshIntent.HELD_MARKS))
+        assertTrue(engine.calls.isEmpty())
+    }
+
+    @Test
     fun `too many items splits by status`() = runTest {
         signedIn()
         engine.reply(200, activities("a"))
@@ -264,6 +283,42 @@ class SimklSyncTest {
         removing.await()
         assertEquals("d", store.get(1)!!.activities!!.all)
         assertTrue(store.get(1)!!.playback.isEmpty())
+    }
+
+    @Test
+    fun `a snapshot edit during a sync that pulls a delta is not undone by the sync's save`() = runTest {
+        signedIn()
+        initialSync()
+        val generation = store.generation(1)
+        engine.hold = CompletableDeferred()
+        // A list moved: the sync reads the snapshot, then fetches a delta without show 2 (rated_at not moved yet).
+        engine.replyTo(SimklHttpMethod.GET, "/sync/activities", 200, activities("d", watching = "w2"))
+        engine.replyTo(SimklHttpMethod.GET, "/sync/all-items", 200, """{"shows":[${show(1, "tt1")}]}""")
+        val syncing = async { sync.refresh(1, TrackingRefreshIntent.USER_INITIATED) }
+        // Rate's local edit (Spec 139 C2) lands while the pull is in flight.
+        val editing = async {
+            sync.editSnapshot(1, generation) { snapshot ->
+                snapshot.copy(entries = snapshot.entries.map { if (it.media?.simklId == 2L) it.copy(userRating = 7.0) else it })
+            }
+        }
+        testScheduler.runCurrent()
+        engine.hold!!.complete(Unit)
+        assertTrue(syncing.await())
+        editing.await()
+        assertEquals("d", store.get(1)!!.activities!!.all)
+        assertEquals(7.0, store.get(1)!!.entries.single { it.media?.simklId == 2L }.userRating)
+    }
+
+    @Test
+    fun `a snapshot edit after an account change saves nothing`() = runTest {
+        signedIn()
+        initialSync()
+        val generation = store.generation(1)
+        store.clear(1)
+
+        sync.editSnapshot(1, generation) { it.copy(entries = emptyList()) }
+
+        assertNull(store.get(1))
     }
 
     @Test

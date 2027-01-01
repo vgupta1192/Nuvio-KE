@@ -40,6 +40,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,6 +63,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
@@ -173,6 +175,7 @@ internal fun StreamSourcesPanel(
     // the first frame once the process has queried its decoders (auto-play does, before a list
     // shows); else nothing to say until the query, off the main thread, answers.
     val context = LocalContext.current.applicationContext
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val decode by produceState(
         remember(context) { DecodeCapability.currentIfProbed(context) } ?: DecodeCapability.UNKNOWN,
         context
@@ -360,7 +363,8 @@ internal fun StreamSourcesPanel(
                 enter = fadeIn(animationSpec = tween(260)) +
                     slideInHorizontally(
                         animationSpec = tween(260),
-                        initialOffsetX = { fullWidth -> (fullWidth * 0.06f).toInt() }
+                        // Eases in from the panel's end edge, the left in RTL (Spec 192 D13, PL1).
+                        initialOffsetX = { fullWidth -> (fullWidth * 0.06f).toInt().let { if (rtl) -it else it } }
                     ),
                 exit = fadeOut(animationSpec = tween(120))
             ) {
@@ -642,11 +646,12 @@ private const val FOOT_UPSTREAM_NAMES = 2
  */
 @Composable
 private fun MissingUpstreamsFoot(names: List<String>, hideNames: Boolean) {
-    val templates = MissingUpstreamsTemplates(
-        one = stringResource(R.string.stream_upstreams_missing_one),
-        list = stringResource(R.string.stream_upstreams_missing_list),
-        more = stringResource(R.string.stream_upstreams_missing_more)
-    )
+    val one = stringResource(R.string.stream_upstreams_missing_one)
+    val list = stringResource(R.string.stream_upstreams_missing_list)
+    val resources = LocalContext.current.resources
+    val templates = remember(one, list, resources) {
+        MissingUpstreamsTemplates(one, list) { count -> resources.getQuantityString(R.plurals.stream_upstreams_missing_more, count) }
+    }
     val missing = remember(names) { missingUpstreamsCount(names) }
     val line = if (hideNames) {
         if (missing == 0) return

@@ -38,7 +38,7 @@ internal class MarqueeLongPress(private val tracker: LongPressKeyTracker) {
             }
             if (native.action == AndroidKeyEvent.ACTION_DOWN && native.keyCode == AndroidKeyEvent.KEYCODE_MENU) {
                 triggered = true
-                onLongPress()
+                if (native.repeatCount == 0) onLongPress()
                 return@onPreviewKeyEvent true
             }
             if (tracker.handle(native, ::isSelectKey) {

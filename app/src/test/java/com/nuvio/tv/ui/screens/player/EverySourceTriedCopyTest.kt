@@ -11,6 +11,8 @@ import com.nuvio.tv.core.player.exhaustedFailoverOf
 import com.nuvio.tv.core.player.triedFor
 import com.nuvio.tv.core.stream.FailureCause
 import com.nuvio.tv.core.stream.FailureMark
+import com.nuvio.tv.core.util.RealUiStrings
+import com.nuvio.tv.core.util.UiStrings
 import com.nuvio.tv.ui.components.sources.SourceFailureMarks
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -20,7 +22,7 @@ import org.junit.Test
 /** Spec 75 S5: the every-source-tried box (mockup stage 6, S5 Q1-Q3 recommended wording) and the failover marks. */
 class EverySourceTriedCopyTest {
 
-    private val s: FailureStrings = RealFailureStrings
+    private val s: UiStrings = RealUiStrings
 
     private fun tried(cause: FailureCause, addon: String? = "AIOStreams", file: String? = "a.mkv") =
         TriedSource(FailureMark(cause), addon, file)

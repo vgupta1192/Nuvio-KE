@@ -11,6 +11,7 @@ import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.SeekParameters
 import com.nuvio.tv.R
 import com.nuvio.tv.data.local.SubtitleStyleSettings
+import com.nuvio.tv.data.local.SubtitleStylePreset
 import com.nuvio.tv.data.repository.SkipInterval
 import com.nuvio.tv.domain.model.WatchProgress
 import kotlinx.coroutines.delay
@@ -214,6 +215,10 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
             if (isUsingMpvEngine()) {
                 val view = mpvView
                 if (view != null) {
+                    // Spec 184 D1: this tick's libmpv reads run on the mpv worker while main stays free; the
+                    // getters below return them. A view or engine change while suspended starts the tick over.
+                    view.refreshState()
+                    if (mpvView !== view || !isUsingMpvEngine()) continue
                     // Read before the failure slot: mpv posts its playback start before an END_FILE
                     // that follows it, so a failure after an observed start is taken this tick.
                     val playbackStarted = view.hasStartedPlayback()
@@ -299,8 +304,10 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
                             playbackEnded = naturalEnded
                         )
                     }
+                    if (firstFrameReady && playingNow && !cacheBuffering) tryShowParentalGuide()
                     updateMpvAvailableTracks()
                     updateActiveSkipInterval(pos)
+                    updateRewindSubtitlesAt(pos)
                     evaluatePostPlayOverlayVisibility(
                         positionMs = pos,
                         durationMs = playerDuration
@@ -558,14 +565,14 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
                     val message = if (statsHidden) {
                         null
                     } else {
-                        val speed = formatTorrentSpeed(context, _uiState.value.torrentDownloadSpeed)
-                        val peerInfo = context.getString(
+                        val speed = formatTorrentSpeed(textContext, _uiState.value.torrentDownloadSpeed)
+                        val peerInfo = textContext.getString(
                             R.string.player_torrent_peer_info,
                             _uiState.value.torrentSeeds,
                             _uiState.value.torrentPeers
                         )
                         val bufLabel = String.format("%.0fs", bufferedSec)
-                        context.getString(
+                        textContext.getString(
                             R.string.player_torrent_buffered_status,
                             bufLabel,
                             peerInfo,
@@ -581,6 +588,7 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
                     }
                 }
                 updateActiveSkipInterval(pos)
+                updateRewindSubtitlesAt(pos)
                 evaluatePostPlayOverlayVisibility(
                     positionMs = pos,
                     durationMs = playerDuration.coerceAtLeast(0L)
@@ -807,6 +815,9 @@ internal fun PlayerRuntimeController.handleNaturalPlaybackEnded() {
     }
 
     saveWatchProgress()
+    if (stopAtEndForSleep()) return
+    // Held for the viewer's own switch: the timer lets nothing start by itself meanwhile.
+    if (sleepTimer.endsWithThisTitle(sleepTarget)) return
     resetPostPlayStateAfterPlaybackEnded()
 }
 
@@ -849,19 +860,21 @@ internal fun PlayerRuntimeController.saveWatchProgressInternal(position: Long, d
         progressPercent = fallbackPercent
     )
 
+    // Decided here, with the position and episode above: the launch can be queued (Main.immediate inside
+    // another coroutine's resume) and run after an episode switch cleared the flag for the next episode.
+    val action = watchProgressSaveAction(
+        isCompleted = progress.isCompleted(),
+        alreadyMarkedCompleted = hasMarkedCurrentEpisodeCompleted
+    )
+    if (action == WatchProgressSaveAction.MARK_COMPLETED) hasMarkedCurrentEpisodeCompleted = true
+
     scope.launch(kotlinx.coroutines.NonCancellable) {
-        when (
-            watchProgressSaveAction(
-                isCompleted = progress.isCompleted(),
-                alreadyMarkedCompleted = hasMarkedCurrentEpisodeCompleted
-            )
-        ) {
+        when (action) {
             WatchProgressSaveAction.MARK_COMPLETED -> {
-                hasMarkedCurrentEpisodeCompleted = true
                 // The repository also prunes this episode's (or movie's) Watch Next row. Not sent to trackers as a
                 // mark: the play's own scrobble reports it (Spec 104 S2b).
                 watchProgressRepository.markAsCompleted(progress, broadcastToTrackers = false)
-                // Once per stream (the flag above): Library's "Watched 2×" (Spec 27e).
+                // Once per viewing (the flag above): Library's "Watched 2×" (Spec 27e).
                 watchCountDataStore.recordCompletedPlay(parentContentId, parentContentType)
             }
             WatchProgressSaveAction.REPRUNE_COMPLETED -> {
@@ -903,6 +916,7 @@ internal fun watchProgressSaveAction(
 }
 
 internal fun PlayerRuntimeController.flushPlaybackSnapshotForSwitchOrExit() {
+    flushSubtitleDelaySave()
     saveWatchProgress()
 }
 
@@ -920,7 +934,7 @@ fun PlayerRuntimeController.scheduleHideControls() {
         delay(8000)
         if (_uiState.value.isPlaying && !_uiState.value.showAudioOverlay &&
             !_uiState.value.showSubtitleOverlay &&
-            !_uiState.value.showSpeedPanel && !_uiState.value.showChaptersPanel && !_uiState.value.showMoreDialog &&
+            !_uiState.value.showSpeedPanel && !_uiState.value.showSleepPanel && !_uiState.value.showChaptersPanel && !_uiState.value.showMoreDialog &&
             !_uiState.value.showSubtitleDelayOverlay &&
             !_uiState.value.showSubtitleTimingDialog &&
             !_uiState.value.showEpisodesPanel && !_uiState.value.showSourcesPanel) {
@@ -939,6 +953,7 @@ internal fun PlayerRuntimeController.showSubtitleDelayOverlay() {
             showSubtitleOverlay = false,
             showSubtitleTimingDialog = false,
             showSpeedPanel = false,
+            showSleepPanel = false,
             showChaptersPanel = false
         )
     }
@@ -963,7 +978,8 @@ internal fun PlayerRuntimeController.resetSubtitleDelay(showOverlay: Boolean = t
     setSubtitleDelayMs(targetMs = 0, showOverlay = showOverlay)
 }
 
-internal fun PlayerRuntimeController.setSubtitleDelayMs(targetMs: Int, showOverlay: Boolean = true) {
+/** [remember] false: AutoSync's reset, which changes the delay in use and leaves the viewer's saved one. */
+internal fun PlayerRuntimeController.setSubtitleDelayMs(targetMs: Int, showOverlay: Boolean = true, remember: Boolean = true) {
     val newDelayMs = targetMs.coerceIn(
         minimumValue = SUBTITLE_DELAY_MIN_MS,
         maximumValue = SUBTITLE_DELAY_MAX_MS
@@ -984,19 +1000,22 @@ internal fun PlayerRuntimeController.setSubtitleDelayMs(targetMs: Int, showOverl
             )
         }
     } else {
-        // Silent change (AutoSync's delay reset): the controls stay as they are (upstream daad73db5).
+        // Silent change (AutoSync's delay reset, Manual sync's apply and Reset): the controls stay as they are
+        // (upstream daad73db5). Manual sync's "Sync applied" line no longer matches the new delay (Spec 133);
+        // its apply sets the line again after this call.
         hideSubtitleDelayOverlayJob?.cancel()
         _uiState.update {
             it.copy(
                 subtitleDelayMs = newDelayMs,
-                showSubtitleDelayOverlay = false
+                showSubtitleDelayOverlay = false,
+                subtitleManualSyncStatus = null
             )
         }
     }
 
     refreshActiveSubtitleTrackAfterTimingChange()
     // Remember the delay so it survives to the next session (issue #1063).
-    persistTrackPreference()
+    if (remember) persistSubtitleDelaySoon(newDelayMs)
 
     if (!showOverlay || keepInlineInSubtitleOverlay) {
         hideSubtitleDelayOverlayJob?.cancel()
@@ -1030,7 +1049,7 @@ internal fun PlayerRuntimeController.schedulePauseOverlay() {
         delay(pauseOverlayDelayMs)
         val s = _uiState.value
         val anyPanelOpen = s.showSubtitleOverlay ||
-            s.showSpeedPanel || s.showChaptersPanel || s.showMoreDialog || s.showEpisodesPanel ||
+            s.showSpeedPanel || s.showSleepPanel || s.showChaptersPanel || s.showMoreDialog || s.showEpisodesPanel ||
             s.showSourcesPanel || s.showAudioOverlay ||
             s.showSubtitleTimingDialog || s.showSubtitleDelayOverlay
         if (!s.isPlaying && s.pauseOverlayEnabled && s.error == null && !anyPanelOpen) {
@@ -1100,6 +1119,8 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
                     setPlaybackPaused(true)
                     stopProgressUpdates()
                     stopWatchProgressSaving()
+                    // Spec 164 P5 (A8 N6-2): as Exo's pause; a paused player left alone can be killed.
+                    saveWatchProgress()
                     schedulePauseOverlay()
                 } else {
                     userPausedManually = false
@@ -1154,6 +1175,7 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
             } else {
                 SeekParameters.NEXT_SYNC
             }
+            updateRewindSubtitles(fromMs = current, targetMs = target, mayStart = false)
             seekPlaybackTo(target, seekParameters)
             updatePlaybackTimeline(currentPosition = target)
             scheduleProgressSyncAfterSeek()
@@ -1192,6 +1214,9 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
             val target = pendingPreviewSeekPosition
             if (target != null) {
                 pendingPreviewSeekExpiryJob?.cancel()
+                _uiState.value.previewSeekOriginMs?.let { origin ->
+                    updateRewindSubtitles(fromMs = origin, targetMs = target, mayStart = !_uiState.value.showControls)
+                }
                 seekPlaybackTo(target, SeekParameters.CLOSEST_SYNC)
                 updatePlaybackTimeline(currentPosition = target)
                 pendingPreviewSeekPosition = null
@@ -1207,6 +1232,11 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
         is PlayerEvent.OnSeekTo -> {
             pendingPreviewSeekPosition = null
             _uiState.update { it.copy(pendingPreviewSeekPosition = null, previewThumbPositionMs = null) }
+            updateRewindSubtitles(
+                fromMs = currentPlaybackPositionMs() ?: 0L,
+                targetMs = event.position,
+                mayStart = false
+            )
             seekPlaybackTo(event.position, SeekParameters.CLOSEST_SYNC)
             updatePlaybackTimeline(currentPosition = event.position)
             scheduleProgressSyncAfterSeek()
@@ -1273,33 +1303,18 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
             }
         }
         is PlayerEvent.OnSelectSubtitleTrack -> {
-            trackSelection.autoSubtitleSelected = true
-            pendingAddonSubtitleLanguage = null
-            pendingAddonSubtitleTrackId = null
-            pendingAudioSelectionAfterSubtitleRefresh = null
-            resetSubtitleManualSyncState()
-            cancelAutomaticSubtitleSync() // Spec 108
-            rememberInternalSubtitleSelection(event.index)
-            selectSubtitleTrack(event.index)
+            pickInternalSubtitle(event.index)
             _uiState.update {
                 it.copy(
                     showSubtitleOverlay = true,
                     showSubtitleTimingDialog = false,
                     showSubtitleDelayOverlay = false,
-                    showControls = true,
-                    selectedAddonSubtitle = null
+                    showControls = true
                 )
             }
         }
         PlayerEvent.OnDisableSubtitles -> {
-            trackSelection.autoSubtitleSelected = true
-            pendingAddonSubtitleLanguage = null
-            pendingAddonSubtitleTrackId = null
-            pendingAudioSelectionAfterSubtitleRefresh = null
-            resetSubtitleManualSyncState()
-            cancelAutomaticSubtitleSync() // Spec 108
-            rememberSubtitleDisabled()
-            disableSubtitles()
+            turnSubtitlesOff()
             _uiState.update {
                 it.copy(
                     showSubtitleOverlay = true,
@@ -1311,11 +1326,10 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
                 )
             }
         }
+        PlayerEvent.OnHoldSubtitles -> toggleSubtitlesByHold()
+        PlayerEvent.OnSubtitleHoldNoticeShown -> _uiState.update { it.copy(subtitleHoldNotice = null) }
         is PlayerEvent.OnSelectAddonSubtitle -> {
-            trackSelection.autoSubtitleSelected = true
-            rememberAddonSubtitleSelection(event.subtitle)
-            selectAddonSubtitle(event.subtitle)
-            runSelectedAutomaticSubtitleSync(event.subtitle) // Spec 108
+            pickAddonSubtitle(event.subtitle)
             _uiState.update {
                 it.copy(
                     showSubtitleOverlay = true,
@@ -1325,6 +1339,7 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
                 )
             }
         }
+        is PlayerEvent.OnSelectSecondSubtitle -> pickSecondSubtitle(event.subtitle)
         is PlayerEvent.OnSetPlaybackSpeed -> {
             if (isUsingMpvEngine()) {
                 setPlaybackSpeedInternal(event.speed)
@@ -1340,6 +1355,7 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
                 it.copy(
                     playbackSpeed = event.speed,
                     showSpeedPanel = false,
+                    showSleepPanel = false,
                     showChaptersPanel = false,
                     showSubtitleTimingDialog = false,
                     showSubtitleDelayOverlay = false
@@ -1395,9 +1411,6 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
         PlayerEvent.OnDismissSubtitleTimingDialog -> {
             dismissSubtitleTimingDialog()
         }
-        PlayerEvent.OnCaptureSubtitleManualSyncTime -> {
-            captureSubtitleManualSyncTime()
-        }
         is PlayerEvent.OnApplySubtitleManualSyncCue -> {
             applySubtitleManualSyncCue(event.cueStartTimeMs)
         }
@@ -1405,6 +1418,8 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
         PlayerEvent.OnReloadSubtitleManualSyncCues -> {
             reloadSubtitleManualSyncCues()
         }
+        PlayerEvent.OnToggleManualSyncPlayback -> toggleManualSyncPlayback()
+        PlayerEvent.OnReplayManualSync -> replayManualSync()
         PlayerEvent.OnShowSubtitleDelayOverlay -> {
             showSubtitleDelayOverlay()
         }
@@ -1423,7 +1438,7 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
                 _uiState.update {
                     it.copy(
                         showAspectRatioIndicator = true,
-                        aspectRatioIndicatorText = context.getString(R.string.player_aspect_tunneling_unavailable)
+                        aspectRatioIndicatorText = textContext.getString(R.string.player_aspect_tunneling_unavailable)
                     )
                 }
                 hideAspectRatioIndicatorJob?.cancel()
@@ -1436,6 +1451,7 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
             _uiState.update {
                 it.copy(
                     showSpeedPanel = true,
+                    showSleepPanel = false,
                     showChaptersPanel = false,
                     showAudioOverlay = false,
                     showSubtitleOverlay = false,
@@ -1446,11 +1462,28 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
                 )
             }
         }
+        PlayerEvent.OnShowSleepPanel -> {
+            _uiState.update {
+                it.copy(
+                    showSleepPanel = true,
+                    showSpeedPanel = false,
+                    showChaptersPanel = false,
+                    showAudioOverlay = false,
+                    showSubtitleOverlay = false,
+                    showMoreDialog = false,
+                    showSubtitleTimingDialog = false,
+                    showSubtitleDelayOverlay = false,
+                    showControls = true
+                )
+            }
+        }
+        is PlayerEvent.OnSetSleepTimer -> setSleepTimer(event.choice)
         PlayerEvent.OnShowChaptersPanel -> {
             _uiState.update {
                 it.copy(
                     showChaptersPanel = true,
                     showSpeedPanel = false,
+                    showSleepPanel = false,
                     showAudioOverlay = false,
                     showSubtitleOverlay = false,
                     showMoreDialog = false,
@@ -1469,6 +1502,7 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
                     showSubtitleTimingDialog = false,
                     showSubtitleDelayOverlay = false,
                     showSpeedPanel = false,
+                    showSleepPanel = false,
                     showChaptersPanel = false,
                     showControls = true
                 )
@@ -1483,6 +1517,7 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
         }
         PlayerEvent.OnDismissEpisodesPanel -> {
             dismissEpisodesPanel()
+            leaveHeldEndForSleep()
         }
         PlayerEvent.OnBackFromEpisodeStreams -> {
             _uiState.update {
@@ -1508,13 +1543,14 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
             filterEpisodeList(event.filter)
         }
         is PlayerEvent.OnEpisodeStreamSelected -> {
-            switchToEpisodeStream(event.stream, handPicked = true)
+            switchToEpisodeStream(event.stream, handPicked = true, fromPanel = true)
         }
         PlayerEvent.OnShowSourcesPanel -> {
             showSourcesPanel()
         }
         PlayerEvent.OnDismissSourcesPanel -> {
             dismissSourcesPanel()
+            leaveHeldEndForSleep()
         }
         PlayerEvent.OnReloadSourceStreams -> {
             loadSourceStreams(forceRefresh = true)
@@ -1526,7 +1562,7 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
             filterSourceList(event.filter)
         }
         is PlayerEvent.OnSourceStreamSelected -> {
-            switchToSourceStream(event.stream, handPicked = true)
+            switchToSourceStream(event.stream, handPicked = true, fromPanel = true)
         }
         is PlayerEvent.OnPreferSource -> {
             preferSource(event.stream)
@@ -1538,6 +1574,7 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
                     showSubtitleOverlay = false,
                     showSubtitleTimingDialog = false,
                     showSpeedPanel = false,
+                    showSleepPanel = false,
                     showChaptersPanel = false,
                     showSubtitleDelayOverlay = false,
                     showMoreDialog = false
@@ -1592,6 +1629,7 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
                     postPlayDismissedForCurrentEpisode = true,
                 )
             }
+            leaveHeldEndForSleep()
         }
         PlayerEvent.OnStillWatchingContinue -> onStillWatchingContinue()
         PlayerEvent.OnDismissStillWatchingPrompt -> onDismissStillWatchingPrompt()
@@ -1614,11 +1652,26 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
         is PlayerEvent.OnSetSubtitleBold -> {
             scope.launch { playerSettingsDataStore.setSubtitleBold(event.bold) }
         }
+        is PlayerEvent.OnSetSubtitlePreset -> {
+            scope.launch { playerSettingsDataStore.setSubtitlePreset(event.preset) }
+        }
+        is PlayerEvent.OnSetSubtitleBoxCorners -> {
+            scope.launch { playerSettingsDataStore.setSubtitleBoxCorners(event.corners) }
+        }
         is PlayerEvent.OnSetSubtitleEdgeStyle -> {
             scope.launch { playerSettingsDataStore.setSubtitleEdgeStyle(event.style) }
         }
         is PlayerEvent.OnSetSubtitleOutlineColor -> {
             scope.launch { playerSettingsDataStore.setSubtitleOutlineColor(event.color) }
+        }
+        is PlayerEvent.OnSetSubtitleOutlineWidth -> {
+            scope.launch { playerSettingsDataStore.setSubtitleOutlineWidth(event.width) }
+        }
+        is PlayerEvent.OnSetSubtitleFont -> {
+            scope.launch { playerSettingsDataStore.setSubtitleFont(event.id, event.family) }
+        }
+        is PlayerEvent.OnSetSubtitleBackgroundColor -> {
+            scope.launch { playerSettingsDataStore.setSubtitleBackgroundColor(event.color) }
         }
         is PlayerEvent.OnSetSubtitleVerticalOffset -> {
             scope.launch { playerSettingsDataStore.setSubtitleVerticalOffset(event.offset) }
@@ -1626,21 +1679,24 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
         is PlayerEvent.OnResetSubtitleDefaults -> {
             // Spec 62 H2c: the target is the style the view showed, carried in the event; on the
             // HDR style its colour rows are the HDR ones, so those reset.
+            // Off HDR, Standard (Spec 172 S2, the defaults) writes the six look fields in one edit. The HDR view
+            // cannot use it: Standard would reset the normal text colour, which that view does not show.
             scope.launch {
                 val defaults = SubtitleStyleSettings()
-                playerSettingsDataStore.setSubtitleSize(defaults.size)
                 if (event.hdr) {
+                    playerSettingsDataStore.setSubtitleSize(defaults.size)
                     playerSettingsDataStore.setSubtitleHdrTextColor(defaults.hdrTextColor)
                     playerSettingsDataStore.setSubtitleHdrBrightnessPercent(defaults.hdrBrightnessPercent)
+                    playerSettingsDataStore.setSubtitleBold(defaults.bold)
+                    playerSettingsDataStore.setSubtitleEdgeStyle(defaults.edgeStyle)
+                    playerSettingsDataStore.setSubtitleOutlineColor(defaults.outlineColor)
+                    playerSettingsDataStore.setSubtitleBackgroundColor(defaults.backgroundColor)
                 } else {
-                    playerSettingsDataStore.setSubtitleTextColor(defaults.textColor)
+                    playerSettingsDataStore.setSubtitlePreset(SubtitleStylePreset.STANDARD)
                 }
-                playerSettingsDataStore.setSubtitleBold(defaults.bold)
-                playerSettingsDataStore.setSubtitleEdgeStyle(defaults.edgeStyle)
-                playerSettingsDataStore.setSubtitleOutlineColor(defaults.outlineColor)
                 playerSettingsDataStore.setSubtitleOutlineWidth(defaults.outlineWidth)
+                playerSettingsDataStore.setSubtitleBoxCorners(defaults.boxCorners)
                 playerSettingsDataStore.setSubtitleVerticalOffset(defaults.verticalOffset)
-                playerSettingsDataStore.setSubtitleBackgroundColor(defaults.backgroundColor)
             }
         }
         PlayerEvent.OnToggleAspectRatio -> {
@@ -1649,7 +1705,7 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
                 _uiState.update {
                     it.copy(
                         showAspectRatioIndicator = true,
-                        aspectRatioIndicatorText = context.getString(R.string.player_aspect_tunneling_unavailable)
+                        aspectRatioIndicatorText = textContext.getString(R.string.player_aspect_tunneling_unavailable)
                     )
                 }
                 hideAspectRatioIndicatorJob?.cancel()
@@ -1660,7 +1716,7 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
                 return
             }
             val newMode = nextAspectMode(state.aspectMode)
-            val label = aspectModeLabel(newMode, context::getString)
+            val label = aspectModeLabel(newMode, textContext::getString)
             Log.d(PlayerRuntimeController.TAG, "Aspect mode toggled by user: ${state.aspectMode} -> $newMode ($label)")
             _uiState.update {
                 it.copy(

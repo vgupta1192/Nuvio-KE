@@ -16,11 +16,14 @@ import com.nuvio.tv.domain.model.LibrarySyncKey
 import com.nuvio.tv.domain.model.LibrarySyncReducer
 import com.nuvio.tv.domain.model.LibrarySyncState
 import com.nuvio.tv.domain.model.SavedLibraryItem
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.serialization.KSerializer
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -49,12 +52,28 @@ class LibraryPreferences @Inject constructor(
         }
     }
 
+    /** The three raw sets the visible items depend on (sanitize drops pending deletes). */
+    private data class RawItemSets(val items: Set<String>?, val upserts: Set<String>?, val deletes: Set<String>?)
+
+    private val decodeItems = LastDecoded<RawItemSets, List<SavedLibraryItem>> { raw ->
+        LibrarySyncReducer.sanitize(
+            LibrarySyncState(
+                items = decodeSet(raw.items, SavedLibraryItem.serializer()),
+                pendingUpsertKeys = decodeSet(raw.upserts, LibrarySyncKey.serializer()),
+                pendingDeleteKeys = decodeSet(raw.deletes, LibrarySyncKey.serializer())
+            )
+        ).items
+    }
+
+    // Spec 180 S4: decoded off Main, only when one of the three sets changed (not on a sort or cursor
+    // edit), and once per change for every collector (isInLibrary included).
     val libraryItems: Flow<List<SavedLibraryItem>> =
         profileManager.activeProfileId.flatMapLatest { profileId ->
-            factory.get(profileId, FEATURE).data.map { preferences ->
-                preferences.toLibrarySyncState().items
-            }
-        }
+            factory.get(profileId, FEATURE).data
+                .map { RawItemSets(it[libraryItemsKey], it[pendingUpsertKeysKey], it[pendingDeleteKeysKey]) }
+                .distinctUntilChanged()
+                .map { decodeItems(it) }
+        }.flowOn(Dispatchers.Default)
 
     suspend fun setSortOption(key: String) {
         store().edit { preferences ->
@@ -79,7 +98,7 @@ class LibraryPreferences @Inject constructor(
             items.any { item ->
                 item.id == itemId && item.type.equals(itemType, ignoreCase = true)
             }
-        }
+        }.distinctUntilChanged()
     }
 
     suspend fun containsItem(
@@ -143,19 +162,27 @@ class LibraryPreferences @Inject constructor(
         return getSyncState(profileId).items
     }
 
-    suspend fun updateLogo(
-        id: String,
-        type: String,
-        logo: String,
+    /** A clear-logo found for the library item [id] of [type] (matched ignoring case). */
+    data class LogoUpdate(val id: String, val type: String, val logo: String)
+
+    /**
+     * Sets every logo in [updates] in one edit (Spec 180 S5: one store rewrite per hydration pass, not
+     * one per logo). Applied in order, so the result equals one edit per update.
+     */
+    suspend fun updateLogos(
+        updates: List<LogoUpdate>,
         profileId: Int = profileManager.activeProfileId.value
     ) {
+        if (updates.isEmpty()) return
         store(profileId).edit { preferences ->
             val state = preferences.toLibrarySyncState()
-            val updatedItems = state.items.map { item ->
-                if (item.id == id && item.type.equals(type, ignoreCase = true)) {
-                    item.copy(logo = logo)
-                } else {
-                    item
+            val updatedItems = updates.fold(state.items) { items, update ->
+                items.map { item ->
+                    if (item.id == update.id && item.type.equals(update.type, ignoreCase = true)) {
+                        item.copy(logo = update.logo)
+                    } else {
+                        item
+                    }
                 }
             }
             preferences.writeLibrarySyncState(state.copy(items = updatedItems))
@@ -230,11 +257,11 @@ class LibraryPreferences @Inject constructor(
     private fun Preferences.toLibrarySyncState(): LibrarySyncState {
         return LibrarySyncReducer.sanitize(
             LibrarySyncState(
-                items = decodeSet(libraryItemsKey, SavedLibraryItem.serializer()),
+                items = decodeSet(this[libraryItemsKey], SavedLibraryItem.serializer()),
                 deltaCursorEventId = this[deltaCursorKey] ?: 0L,
                 deltaInitialized = this[deltaInitializedKey] ?: false,
-                pendingUpsertKeys = decodeSet(pendingUpsertKeysKey, LibrarySyncKey.serializer()),
-                pendingDeleteKeys = decodeSet(pendingDeleteKeysKey, LibrarySyncKey.serializer()),
+                pendingUpsertKeys = decodeSet(this[pendingUpsertKeysKey], LibrarySyncKey.serializer()),
+                pendingDeleteKeys = decodeSet(this[pendingDeleteKeysKey], LibrarySyncKey.serializer()),
                 mutationRevision = this[mutationRevisionKey] ?: 0L
             )
         )
@@ -253,11 +280,8 @@ class LibraryPreferences @Inject constructor(
     private fun <T> encodeSet(values: List<T>, serializer: KSerializer<T>): Set<String> =
         values.map { localStoreJson.encodeToString(serializer, it) }.toSet()
 
-    private fun <T> Preferences.decodeSet(
-        key: Preferences.Key<Set<String>>,
-        serializer: KSerializer<T>
-    ): List<T> {
-        return this[key].orEmpty().mapNotNull { value ->
+    private fun <T> decodeSet(raw: Set<String>?, serializer: KSerializer<T>): List<T> {
+        return raw.orEmpty().mapNotNull { value ->
             runCatching { localStoreJson.decodeFromString(serializer, value) }.getOrNull()
         }
     }

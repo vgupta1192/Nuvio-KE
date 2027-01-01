@@ -126,6 +126,56 @@ class ContentFilterTest {
     }
 
     @Test
+    fun `a row's keyword names match pack keywords by name, words inside them and whole-tag words`() {
+        val religionNamed = religion.copy(keywordNamesById = mapOf(186 to "Christianity"))
+        val own = FilterPack("own:x", keywordIds = setOf(9663), keywordNamesById = mapOf(9663 to "sequel"))
+        val rowFilter = ContentFilter(listOf(religionNamed, war, scary, crime, own))
+        fun row(vararg names: String) = rowFilter.hits(FilterSubject("x", rowKeywordNames = names.toList()))
+        assertEquals(listOf("religion"), row("christianity")) // by the pack keyword's name, any case
+        assertEquals(listOf("own:x"), row(" Sequel ")) // an own pack's tag, by its name
+        assertEquals(listOf("war", "crime"), row("civil war", "murder investigation")) // words inside names
+        assertEquals(listOf("scary_kids"), row("Monster")) // a whole-tag-only word
+        assertEquals(emptyList<String>(), row("giant monster", "friendship", "", " "))
+        // Tags, when known, are what is judged; the row's names are not.
+        assertEquals(emptyList<String>(), rowFilter.hits(FilterSubject("x", tags = tags(), rowKeywordNames = listOf("christianity"))))
+    }
+
+    @Test
+    fun `a row's animation-only keyword hits only with Animation among its genre ids`() {
+        val adultAnimation = FilterPack(
+            "adult_animation", animationKeywordIds = setOf(155722), keywordNamesById = mapOf(155722 to "crude humor")
+        )
+        val rowFilter = ContentFilter(listOf(adultAnimation))
+        assertEquals(emptyList<String>(), rowFilter.hits(FilterSubject("x", rowKeywordNames = listOf("crude humor"))))
+        assertEquals(
+            listOf("adult_animation"),
+            rowFilter.hits(FilterSubject("x", genreIds = setOf(16), rowKeywordNames = listOf("Crude Humor")))
+        )
+        // The same raw name, cached by its first (Animation) use, still hits only with Animation.
+        assertEquals(emptyList<String>(), rowFilter.hits(FilterSubject("x", rowKeywordNames = listOf("Crude Humor"))))
+        // An allowlisted title is exempt however the cached name was first judged.
+        val allowed = ContentFilter(listOf(crime.copy(keywordNamesById = mapOf(9826 to "murder"), keywordIds = setOf(9826))))
+        assertEquals(listOf("crime"), allowed.hits(FilterSubject("x", rowKeywordNames = listOf("murder"), tmdbKey = "movie:1")))
+        assertEquals(emptyList<String>(), allowed.hits(FilterSubject("x", rowKeywordNames = listOf("murder"), tmdbKey = "movie:8587")))
+    }
+
+    @Test
+    fun `a raw name cached by a use that misses still hits where it should (fail-open order)`() {
+        val adultAnimation = FilterPack(
+            "adult_animation", animationKeywordIds = setOf(155722), keywordNamesById = mapOf(155722 to "crude humor")
+        )
+        val rowFilter = ContentFilter(listOf(adultAnimation))
+        assertEquals(emptyList<String>(), rowFilter.hits(FilterSubject("x", rowKeywordNames = listOf("crude humor"))))
+        assertEquals(
+            listOf("adult_animation"),
+            rowFilter.hits(FilterSubject("x", genreIds = setOf(16), rowKeywordNames = listOf("crude humor")))
+        )
+        val allowed = ContentFilter(listOf(crime.copy(keywordNamesById = mapOf(9826 to "murder"), keywordIds = setOf(9826))))
+        assertEquals(emptyList<String>(), allowed.hits(FilterSubject("x", rowKeywordNames = listOf("murder"), tmdbKey = "movie:8587")))
+        assertEquals(listOf("crime"), allowed.hits(FilterSubject("x", rowKeywordNames = listOf("murder"), tmdbKey = "movie:1")))
+    }
+
+    @Test
     fun `my words are a pack like any other`() {
         val mine = ContentFilter(listOf(FilterPack("my_words", words = listOf(PackWord("dragon ball"), PackWord("wwe")))))
         assertEquals("my_words", mine.firstHit(FilterSubject("Dragon Ball Super: Broly")))

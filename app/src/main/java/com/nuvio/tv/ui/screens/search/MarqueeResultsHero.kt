@@ -20,6 +20,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.nuvio.tv.ui.artwork.LocalArtworkPicks
+import com.nuvio.tv.ui.artwork.pickedBackdrop
 import com.nuvio.tv.ui.components.marquee.BACKDROP_FOCAL
 import com.nuvio.tv.ui.components.marquee.MarqueeBackdropImage
 import com.nuvio.tv.ui.components.marquee.MarqueeScrims
@@ -28,6 +30,7 @@ import com.nuvio.tv.ui.screens.home.MODERN_HERO_FOCUS_DEBOUNCE_MS
 import com.nuvio.tv.ui.screens.home.MarqueeHeroBlock
 import com.nuvio.tv.ui.screens.home.MarqueeHeroContent
 import com.nuvio.tv.ui.screens.home.ModernCarouselItem
+import com.nuvio.tv.ui.screens.home.backdropArtOf
 import com.nuvio.tv.ui.screens.home.heroBackdropOf
 import com.nuvio.tv.ui.screens.home.heroSettleDelayMs
 import com.nuvio.tv.ui.theme.NuvioPrimitives
@@ -93,6 +96,8 @@ internal fun rememberMarqueeHeroSettle(seedIndex: Int, scrollState: ScrollableSt
 @Stable
 internal class ResultsHeroState(
     val backdropUrl: String?,
+    /** The viewer's picked backdrop, drawn over [backdropUrl] (Spec 211). */
+    val pickedBackdropUrl: String?,
     val content: MarqueeHeroContent?,
     val accent: () -> Color
 )
@@ -104,10 +109,14 @@ internal class ResultsHeroState(
  */
 @Composable
 internal fun rememberResultsHeroState(settledItem: ModernCarouselItem?, eyebrow: String? = null): ResultsHeroState {
-    val candidateBackdrop = heroBackdropOf(settledItem?.heroPreview)
+    val picks = LocalArtworkPicks.current
+    val candidateBackdrop = remember(settledItem, picks) {
+        backdropArtOf(settledItem, heroBackdropOf(settledItem?.heroPreview), picks)
+    }
     var displayedBackdrop by remember { mutableStateOf(candidateBackdrop) }
     if (candidateBackdrop != null && candidateBackdrop != displayedBackdrop) displayedBackdrop = candidateBackdrop
-    val accent = rememberAmbientAccentProvider(displayedBackdrop)
+    val pickedBackdrop = remember(displayedBackdrop, picks) { picks.pickedBackdrop(displayedBackdrop) }
+    val accent = rememberAmbientAccentProvider(displayedBackdrop?.url, pickedBackdrop)
     val content = remember(settledItem, eyebrow) {
         settledItem?.let {
             MarqueeHeroContent(
@@ -117,7 +126,9 @@ internal fun rememberResultsHeroState(settledItem: ModernCarouselItem?, eyebrow:
             )
         }
     }
-    return remember(displayedBackdrop, content, accent) { ResultsHeroState(displayedBackdrop, content, accent) }
+    return remember(displayedBackdrop, pickedBackdrop, content, accent) {
+        ResultsHeroState(displayedBackdrop?.url, pickedBackdrop, content, accent)
+    }
 }
 
 /**
@@ -145,7 +156,12 @@ internal fun MarqueeResultsHero(
     val search = marquee.search
     val content = hero.content
     Box(modifier = modifier.fillMaxSize()) {
-        MarqueeBackdropImage(url = hero.backdropUrl, focal = BACKDROP_FOCAL, modifier = Modifier.fillMaxSize())
+        MarqueeBackdropImage(
+            url = hero.backdropUrl,
+            pickedUrl = hero.pickedBackdropUrl,
+            focal = BACKDROP_FOCAL,
+            modifier = Modifier.fillMaxSize()
+        )
         if (compact) {
             val scrim = remember(search.compactScrimStops) {
                 Brush.verticalGradient(

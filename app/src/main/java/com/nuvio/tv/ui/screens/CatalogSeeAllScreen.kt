@@ -21,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
+import com.nuvio.tv.domain.model.isPlaceholderItemId
 import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.catalogRowLegacyKey
@@ -78,9 +79,13 @@ fun CatalogSeeAllScreen(
     BackHandler { onBackPress() }
 
     val catalogKey = catalogRowLegacyKey(addonId, type, catalogId)
+    // A restored search first publishes placeholder rows: no row yet, so the skeleton shows.
     val catalogRow = seeAllRow(searchUiState.catalogRows, addonId, type, catalogId)
+        ?.takeUnless { it.items.firstOrNull()?.id.isPlaceholderItemId() }
     val hasItems = catalogRow?.items?.isNotEmpty() == true
-    val loading = catalogRow == null || catalogRow.isLoading
+    val searchFinished by searchViewModel.searchFinished.collectAsState()
+    // After a process restore the search runs again; a row it no longer returns, or no query to run, is the empty state.
+    val loading = catalogRow?.isLoading ?: (!searchFinished && searchUiState.submittedQuery.isNotBlank())
 
     val listState = rememberLazyListState()
     val band = rememberCatalogGridBand(

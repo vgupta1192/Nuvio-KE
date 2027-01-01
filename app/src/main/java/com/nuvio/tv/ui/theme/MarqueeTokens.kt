@@ -74,7 +74,57 @@ data class NuvioMarqueeTokens(
     val toast: NuvioMarqueeToastTokens,
     val welcome: NuvioMarqueeWelcomeTokens,
     val liveTv: NuvioMarqueeLiveTvTokens,
-    val tip: NuvioMarqueeTipTokens
+    val tip: NuvioMarqueeTipTokens,
+    val artwork: NuvioMarqueeArtworkTokens
+)
+
+/**
+ * Artwork panel on Details (sandbox `spec-211-artwork-picker` v3 direction A), dp on 960x540. The shelf (`.shelf`):
+ * from [shelfTop] down, [shelfFill], top corners [shelfRadius]; inside it the tabs at [tabsTop], [tabGap] apart, the
+ * filters at [filtersTop], the pictures at [gridTop] ([bareGridTop] with no filters). Tiles (`.t`): [columns] or, for
+ * posters, [posterColumns] in a line, [tileGap] apart, [tileHeight] / [posterTileHeight] tall, `cardRadius`; the
+ * caption [captionGap] under them, [captionFocusShift] lower in focus. [tileFill] behind a picture, [logoFill] behind a
+ * logo (mid grey: white and black ones both show), a logo at most [logoWidthFraction] x [logoHeightFraction] of it;
+ * [skeletonFill] while loading, [brokenFill] with a [brokenIcon] icon when it does not load. The tick (`.tick`):
+ * [tickSize], [tickInset] in, its icon [tickIcon]. The line at the end (`.end`): parts [endGap] apart, icons [endIcon].
+ * Message (`.msg`): [messageGap] after the tiles, [messageTop], [messageWidth], its button [messageButtonHeight].
+ * "On Home" card (`.pv`): centred on [homeCardCentre] from the top, its label [homeLabelGap] above it.
+ */
+@Immutable
+data class NuvioMarqueeArtworkTokens(
+    val shelfTop: Dp,
+    val shelfFill: Color,
+    val shelfRadius: Dp,
+    val tabsTop: Dp,
+    val tabGap: Dp,
+    val filtersTop: Dp,
+    val gridTop: Dp,
+    val bareGridTop: Dp,
+    val columns: Int,
+    val posterColumns: Int,
+    val tileGap: Dp,
+    val tileHeight: Dp,
+    val posterTileHeight: Dp,
+    val captionGap: Dp,
+    val captionFocusShift: Dp,
+    val tileFill: Color,
+    val logoFill: Color,
+    val logoWidthFraction: Float,
+    val logoHeightFraction: Float,
+    val skeletonFill: Color,
+    val brokenFill: Color,
+    val brokenIcon: Dp,
+    val tickSize: Dp,
+    val tickInset: Dp,
+    val tickIcon: Dp,
+    val endGap: Dp,
+    val endIcon: Dp,
+    val messageGap: Dp,
+    val messageTop: Dp,
+    val messageWidth: Dp,
+    val messageButtonHeight: Dp,
+    val homeCardCentre: Dp,
+    val homeLabelGap: Dp
 )
 
 /**
@@ -332,7 +382,7 @@ data class NuvioMarqueeLiveTvTokens(
  * than the row's gap. Thank-you: a
  * [thanksHeart] heart in [heartGradient], [thanksTitleSize] / [thanksTitleLineHeight] title,
  * [thanksLineWidth] line, the signature in [signature], gaps [thanksHeartGap], [thanksLineTop],
- * [thanksSignatureTop], [thanksDoneTop]; sparks in [sparkColors]. Spec 124's subreddit card (sandbox
+ * [thanksSignatureTop], [thanksDoneTop]; sparks in [sparkColors]. Spec 124's Community card (sandbox
  * spec-124-community-row v1, `.s124c`) reuses the card: parts [communityCardGap] apart, the QR tile
  * [communityQrMargin] more above and below, Done [communityDoneTop] more below the link.
  */
@@ -428,7 +478,9 @@ data class NuvioMarqueeToastTokens(
     val successIconGap: Dp,
     val successPaddingStart: Dp,
     val successPaddingEnd: Dp,
-    val successPaddingVertical: Dp
+    val successPaddingVertical: Dp,
+    /** The pill's height with a detail part (Spec 222). */
+    val detailHeight: Dp
 )
 
 /**
@@ -941,6 +993,12 @@ data class NuvioMarqueePlayerPanelTokens(
     val stepperSize: Dp,
     val stepperIconSize: Dp,
     val valueMinWidth: Dp,
+    /** Spec 172 S3 `.fname`: the Subtitles Style view's Font name between its ‹ ›, [fontValueMinWidth] to
+     *  [fontValueMaxWidth] wide (a longer family name ends in an ellipsis), [fontValueSize] on [fontValueLineHeight]. */
+    val fontValueMinWidth: Dp,
+    val fontValueMaxWidth: Dp,
+    val fontValueSize: TextUnit,
+    val fontValueLineHeight: TextUnit,
     val helperTop: Dp,
     /** A stepper at its limit, or a whole row that does not apply (passthrough). */
     val disabledAlpha: Float,
@@ -960,6 +1018,11 @@ data class NuvioMarqueePlayerPanelTokens(
     val dotRingWidth: Dp,
     val dotSelectedRing: Color,
     val dotFocusScale: Float,
+    /** Spec 172 S3 `.dot.none`: the None dot, an empty ring [noneDotStroke] wide crossed by a [noneDotSlash] slash,
+     *  both [noneDotMark]. */
+    val noneDotMark: Color,
+    val noneDotStroke: Dp,
+    val noneDotSlash: Dp,
     /** Pills (stage 7 `.tgl` / `.seg`): [pillHeight] high; the toggle padded [togglePaddingHorizontal]
      *  in `glassFill`; segments padded [segmentPaddingHorizontal], [segmentGap] apart, unselected in
      *  [segmentFill] with `onImage3` text, selected in `glassFill`. Focused = white, black text. */
@@ -970,8 +1033,8 @@ data class NuvioMarqueePlayerPanelTokens(
     val segmentFill: Color,
     /** Centred compact shells (stages 8-9, 16, `.cpc`): padded [centredPaddingHorizontal] /
      *  [centredPaddingVertical]; their text starts [contentInset] in. The delay strip is [stripWidth]
-     *  wide, [stripTop] from the top; the Sync line [syncWidth] wide, [syncTop] down, over a flat
-     *  [syncScrim]. */
+     *  wide, [stripTop] from the top; Manual sync (Spec 133 timeline) [syncWidth] wide, [syncTop] down, with no
+     *  scrim (the subtitle under the panel must stay readable). */
     val centredPaddingHorizontal: Dp,
     val centredPaddingVertical: Dp,
     val contentInset: Dp,
@@ -979,7 +1042,6 @@ data class NuvioMarqueePlayerPanelTokens(
     val stripTop: Dp,
     val syncWidth: Dp,
     val syncTop: Dp,
-    val syncScrim: Color,
     /** Delay slider (`.sld`): [sliderHeight] box ([sliderTop] / [sliderBottom] around it), an
      *  [sliderTrackHeight] [sliderTrack] track, a [zeroMarkWidth] x [zeroMarkHeight] [zeroMark] at
      *  0 ms; the knob is the OSD seek playhead (osd.seekThumb*). */
@@ -996,10 +1058,6 @@ data class NuvioMarqueePlayerPanelTokens(
     val smallButtonHeight: Dp,
     val smallButtonPadding: Dp,
     val smallButtonGap: Dp,
-    /** Sync line cue rows: the time column [cueTimeWidth]; [cueListMaxHeight] = six rows of 34 dp (bodyCompact's
-     *  20 sp line + CueRow's 7 dp vertical padding each side): change those and this together. */
-    val cueTimeWidth: Dp,
-    val cueListMaxHeight: Dp,
     /** Pause overlay (stages 11-11c, `.pscrim` / `.pscrimB` / `.pblk`): start and bottom scrims as
      *  (fraction, black alpha); the block bottom-start [pauseBlockBottom] up, its lines
      *  [pauseBlockWidth] wide at most and [pauseBlockGap] apart, the plot [pausePlotWidth]. */
@@ -1405,6 +1463,14 @@ data class NuvioMarqueeOsdTokens(
     val badgeGap: Dp,
     val titleEndGap: Dp,
     val titleMinFontSize: TextUnit,
+    /** Title logo (Spec 173): fitted inside [titleLogoMaxWidth] x [titleLogoMaxHeight] and sized to
+     *  the image, the episode / year line [titleLogoGap] under it. */
+    val titleLogoMaxWidth: Dp,
+    val titleLogoMaxHeight: Dp,
+    val titleLogoGap: Dp,
+    /** Spec 222 X3-11: the second subtitle's top edge without the controls, and its gap under their top band. */
+    val secondSubtitleTop: Dp,
+    val secondSubtitleGap: Dp,
     /** Transport row: [iconButtonSize] circles with [iconSize] icons, [rowGap] apart; play/pause
      *  in a [playPauseSize] slot: unfocused a bare [playPauseIconSize] icon, focused a white circle
      *  with a [playPauseFocusedIconSize] icon (Spec 45 Q5). The row's bottom sits [bottomInset]
@@ -1532,7 +1598,24 @@ data class NuvioMarqueeOsdTokens(
     val toastPaddingEnd: Dp,
     val toastPaddingVertical: Dp,
     val toastIconSize: Dp,
-    val toastIconGap: Dp
+    val toastIconGap: Dp,
+    /** Minimal layout (Spec 173 D3, D8-D11; sandbox `spec-173-player-controls` v2/v3, 960 dp): the
+     *  times' bottom [minimalBottomInset] above the screen bottom; the title line (episode line, then
+     *  the logo inside [minimalLogoMaxWidth] x [minimalLogoMaxHeight] or the text title) and the icon
+     *  row [minimalRowToBar] above the bar's box; a [minimalDividerHeight] hairline in
+     *  [minimalDivider] between Previous / Next and the rest. With controls, the skip pill's bottom
+     *  sits [minimalSkipBottomControls] up (top y 320), the post-play card's
+     *  [minimalPostPlayBottomControls] (bottom y 384) and the scrub preview's
+     *  [minimalPreviewBottomControls] (over the bar, as Centred). */
+    val minimalBottomInset: Dp,
+    val minimalRowToBar: Dp,
+    val minimalLogoMaxWidth: Dp,
+    val minimalLogoMaxHeight: Dp,
+    val minimalDividerHeight: Dp,
+    val minimalDivider: Color,
+    val minimalSkipBottomControls: Dp,
+    val minimalPostPlayBottomControls: Dp,
+    val minimalPreviewBottomControls: Dp
 )
 
 /** Glass icon button (Marquee spec §Components): a [size] circle in `glassFill`; focus = white. */
@@ -1874,7 +1957,7 @@ object NuvioMarquee {
         topBar = NuvioTopBarTokens(
             top = 24.dp,
             height = 32.dp,
-            itemGap = 28.dp,
+            itemGap = 25.dp,
             trailingGap = 14.dp,
             avatarSize = 30.dp,
             underlineOffset = 6.dp,
@@ -1946,7 +2029,7 @@ object NuvioMarquee {
             aboutLeftWidth = 420.dp,
             aboutColumnGap = 44.dp,
             aboutBlockGap = 14.dp,
-            aboutLabelWidth = 108.dp,
+            aboutLabelWidth = 110.dp,
             aboutLabelGap = 12.dp,
             aboutRowPadding = 5.dp,
             aboutRule = NuvioPrimitives.white.copy(alpha = 0.07f),
@@ -2022,7 +2105,7 @@ object NuvioMarquee {
             sheetWidth = 640.dp,
             sheetGap = 12.dp,
             sheetFactsTop = 6.dp,
-            sheetLabelWidth = 120.dp
+            sheetLabelWidth = 122.dp
         ),
         entity = NuvioMarqueeEntityTokens(
             veil = NuvioPrimitives.black.copy(alpha = 0.62f),
@@ -2083,6 +2166,11 @@ object NuvioMarquee {
             badgeGap = 6.dp,
             titleEndGap = 24.dp,
             titleMinFontSize = 14.sp,
+            titleLogoMaxWidth = 240.dp,
+            titleLogoMaxHeight = 48.dp,
+            titleLogoGap = 6.dp,
+            secondSubtitleTop = 30.dp,
+            secondSubtitleGap = 18.dp,
             iconButtonSize = 44.dp,
             iconSize = 24.dp,
             playPauseSize = 64.dp,
@@ -2165,7 +2253,16 @@ object NuvioMarquee {
             toastPaddingEnd = 16.dp,
             toastPaddingVertical = 9.dp,
             toastIconSize = 18.dp,
-            toastIconGap = 10.dp
+            toastIconGap = 10.dp,
+            minimalBottomInset = 36.dp,
+            minimalRowToBar = 18.dp,
+            minimalLogoMaxWidth = 320.dp,
+            minimalLogoMaxHeight = 56.dp,
+            minimalDividerHeight = 24.dp,
+            minimalDivider = NuvioPrimitives.white.copy(alpha = 0.22f),
+            minimalSkipBottomControls = 184.dp,
+            minimalPostPlayBottomControls = 156.dp,
+            minimalPreviewBottomControls = 74.dp
         ),
         search = NuvioMarqueeSearchTokens(
             filterPillHeight = 36.dp,
@@ -2358,6 +2455,10 @@ object NuvioMarquee {
             stepperSize = 28.dp,
             stepperIconSize = 16.dp,
             valueMinWidth = 64.dp,
+            fontValueMinWidth = 118.dp,
+            fontValueMaxWidth = 150.dp,
+            fontValueSize = 15.sp,
+            fontValueLineHeight = 20.sp,
             helperTop = 3.dp,
             disabledAlpha = 0.35f,
             actionTop = 4.dp,
@@ -2371,6 +2472,9 @@ object NuvioMarquee {
             dotRingWidth = 2.dp,
             dotSelectedRing = Color.White.copy(alpha = 0.7f),
             dotFocusScale = 1.1f,
+            noneDotMark = Color.White.copy(alpha = 0.55f),
+            noneDotStroke = 1.5.dp,
+            noneDotSlash = 2.dp,
             pillHeight = 26.dp,
             togglePaddingHorizontal = 12.dp,
             segmentPaddingHorizontal = 8.dp,
@@ -2381,9 +2485,8 @@ object NuvioMarquee {
             contentInset = 10.dp,
             stripWidth = 576.dp,
             stripTop = 44.dp,
-            syncWidth = 560.dp,
-            syncTop = 72.dp,
-            syncScrim = Color.Black.copy(alpha = 0.45f),
+            syncWidth = 864.dp,
+            syncTop = 32.dp,
             sliderHeight = 16.dp,
             sliderTop = 6.dp,
             sliderBottom = 14.dp,
@@ -2395,8 +2498,6 @@ object NuvioMarquee {
             smallButtonHeight = 36.dp,
             smallButtonPadding = 16.dp,
             smallButtonGap = 10.dp,
-            cueTimeWidth = 64.dp,
-            cueListMaxHeight = 204.dp,
             pauseScrimStartStops = listOf(0f to 0.88f, 0.40f to 0.60f, 0.70f to 0.15f, 1f to 0f),
             pauseScrimBottomStops = listOf(0f to 0.35f, 0.30f to 0f, 0.60f to 0.20f, 1f to 0.75f),
             pauseBlockWidth = 500.dp,
@@ -2665,7 +2766,7 @@ object NuvioMarquee {
             switchOffKnob = NuvioPrimitives.white.copy(alpha = 0.75f)
         ),
         settings = NuvioMarqueeSettingsTokens(
-            railWidth = 196.dp,
+            railWidth = 204.dp,
             topInset = 12.dp,
             railItemHeight = 38.dp,
             railItemGap = 2.dp,
@@ -2677,7 +2778,7 @@ object NuvioMarquee {
             railDotSize = 7.dp,
             // The mockup's 12 px gap less the dot's 4 px pull-back.
             railDotGap = 8.dp,
-            railToPane = 40.dp,
+            railToPane = 32.dp,
             rowGap = 6.dp,
             rowMinHeight = 48.dp,
             fadeHeight = 64.dp,
@@ -2686,13 +2787,13 @@ object NuvioMarquee {
             sectionBottomPadding = 2.dp,
             notePadding = 4.dp,
             chipHeight = 28.dp,
-            chipPaddingHorizontal = 12.dp,
+            chipPaddingHorizontal = 10.dp,
             chipGap = 6.dp,
             chipFill = NuvioPrimitives.white.copy(alpha = 0.08f),
             chipsBottomPadding = 6.dp,
             selectedRingWidth = 1.5.dp,
             segmentHeight = 28.dp,
-            segmentPaddingHorizontal = 12.dp,
+            segmentPaddingHorizontal = 10.dp,
             segmentGap = 4.dp,
             segmentFill = NuvioPrimitives.white.copy(alpha = 0.06f),
             stepperTrackWidth = 92.dp,
@@ -2798,7 +2899,8 @@ object NuvioMarquee {
             successIconGap = 10.dp,
             successPaddingStart = 12.dp,
             successPaddingEnd = 16.dp,
-            successPaddingVertical = 9.dp
+            successPaddingVertical = 9.dp,
+            detailHeight = 42.dp
         ),
         welcome = NuvioMarqueeWelcomeTokens(
             veil = NuvioPrimitives.black.copy(alpha = 0.88f),
@@ -3029,6 +3131,41 @@ object NuvioMarquee {
             communityCardGap = 10.dp,
             communityQrMargin = 4.dp,
             communityDoneTop = 10.dp
+        ),
+        artwork = NuvioMarqueeArtworkTokens(
+            shelfTop = 232.dp,
+            shelfFill = NuvioPrimitives.black.copy(alpha = 0.85f),
+            shelfRadius = 20.dp,
+            tabsTop = 18.dp,
+            tabGap = 25.dp,
+            filtersTop = 52.dp,
+            gridTop = 102.dp,
+            bareGridTop = 64.dp,
+            columns = 5,
+            posterColumns = 9,
+            tileGap = 12.dp,
+            tileHeight = 92.dp,
+            posterTileHeight = 128.dp,
+            captionGap = 6.dp,
+            captionFocusShift = 3.dp,
+            tileFill = NuvioPrimitives.neutral900,
+            logoFill = Color(0xFF70757B),
+            logoWidthFraction = 0.78f,
+            logoHeightFraction = 0.62f,
+            skeletonFill = NuvioPrimitives.white.copy(alpha = 0.06f),
+            brokenFill = NuvioPrimitives.white.copy(alpha = 0.08f),
+            brokenIcon = 24.dp,
+            tickSize = 20.dp,
+            tickInset = 10.dp,
+            tickIcon = 14.dp,
+            endGap = 7.dp,
+            endIcon = 15.dp,
+            messageGap = 41.dp,
+            messageTop = 68.dp,
+            messageWidth = 520.dp,
+            messageButtonHeight = 36.dp,
+            homeCardCentre = 129.dp,
+            homeLabelGap = 6.dp
         )
     )
 }

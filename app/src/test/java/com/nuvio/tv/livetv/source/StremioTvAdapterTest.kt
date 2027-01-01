@@ -13,6 +13,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -20,6 +21,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.kxml2.io.KXmlParser
+import java.io.File
 
 /** Real addon responses captured 2026-10-17 (derisk run 05): RTVE (unofficial) and Israeli TV. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -59,9 +61,9 @@ class StremioTvAdapterTest {
         server.shutdown()
     }
 
-    private fun manager() = LiveSourceManager(
+    private fun manager(channels: ChannelRepository = ChannelRepository(tmp.root, { 1L }, io)) = LiveSourceManager(
         SourceStore(tmp.root, io),
-        ChannelRepository(tmp.root, { 1L }, io),
+        channels,
         GuideRepository(tmp.root, io),
         IptvMetadataRepository(tmp.root, fetcher, { 1L }, io, "http://127.0.0.1:1/"),
         fetcher,
@@ -129,6 +131,51 @@ class StremioTvAdapterTest {
         // Two direct URLs (one with unfilled [DEVICE_ID] placeholders, kept: D10); the externalUrl is skipped.
         assertEquals(2, streams.size)
         assertTrue(streams.all { it.headers.isEmpty() })
+    }
+
+    private fun addPlutoRoutes() {
+        routes["/pluto/manifest.json"] =
+            """{"id":"pluto","name":"Pluto","version":"1","types":["tv"],"resources":["catalog"],"catalogs":[{"type":"tv","id":"all","name":"All"}]}"""
+        routes["/pluto/catalog/tv/all.json"] = metas("pbs-nature")
+        routes["/pluto/stream/tv/pbs-nature.json"] =
+            """{"streams":[{"url":"https://ipv4.pluto.tv/api/tn/video/playout/v2/stitch/hls/channel/5ddbf866b1862a0009a0648e/master.m3u8"}]}"""
+    }
+
+    @Test
+    fun `a tuned addon channel keeps the provider ids its resolved streams carry`() = runTest {
+        // Spec 176 G1: the Pluto TV addon's playout URLs name the id its i.mjh.nz guide keys channels by.
+        addPlutoRoutes()
+        val repo = ChannelRepository(tmp.root, { 1L }, io)
+        val manager = manager(repo)
+        manager.addUrl(server.url("/pluto/manifest.json").toString())
+        val channel = repo.also { it.load() }.channels.value.single()
+        assertNull(channel.learnedProviderIds)
+
+        manager.streamsFor(channel)
+        assertEquals(listOf("plu-5ddbf866b1862a0009a0648e"), repo.channels.value.single().learnedProviderIds)
+        // Kept in their own file: the next start has them before the next tune.
+        assertEquals(
+            listOf("plu-5ddbf866b1862a0009a0648e"),
+            ChannelRepository(tmp.root, { 1L }, io).also { it.load() }.channels.value.single().learnedProviderIds
+        )
+    }
+
+    @Test
+    fun `a failed learned-ids write never fails the tune`() = runTest {
+        addPlutoRoutes()
+        // A non-empty directory at the target makes JsonFile.write fail on both rename and copy fallback.
+        File(tmp.root, "learned-provider-ids.json").also { it.mkdirs() }.resolve("blocker").writeText("x")
+        val repo = ChannelRepository(tmp.root, { 1L }, io)
+        val manager = manager(repo)
+        manager.addUrl(server.url("/pluto/manifest.json").toString())
+        val channel = repo.also { it.load() }.channels.value.single()
+
+        val streams = manager.streamsFor(channel)
+        assertEquals(
+            listOf("https://ipv4.pluto.tv/api/tn/video/playout/v2/stitch/hls/channel/5ddbf866b1862a0009a0648e/master.m3u8"),
+            streams.map { it.url }
+        )
+        assertNull(repo.channels.value.single().learnedProviderIds)
     }
 
     private fun metas(vararg ids: String) =

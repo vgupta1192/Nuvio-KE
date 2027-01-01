@@ -19,6 +19,7 @@ import com.nuvio.tv.R
 import com.nuvio.tv.ui.components.marquee.MarqueeEyebrow
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 
 /**
  * Read more (Spec 29 stage 2: the person page's biography; stage 7: a studio's description): the
@@ -56,12 +57,12 @@ internal fun ReadMoreSheet(
             MarqueeEyebrow(text = stringResource(R.string.about_title), accent = accent)
             Text(
                 text = title,
-                style = styles.blockTitle,
+                style = styles.blockTitle.forContent(),
                 color = NuvioPrimitives.white,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
-            body?.let { Text(text = it, style = styles.bodyLong, color = marquee.onImageBody) }
+            body?.let { Text(text = it, style = styles.bodyLong.forContent(), color = marquee.onImageBody) }
             if (facts.isNotEmpty()) {
                 Column(modifier = Modifier.padding(top = person.sheetFactsTop)) {
                     facts.forEach { (label, value) ->

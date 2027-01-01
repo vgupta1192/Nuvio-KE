@@ -38,8 +38,8 @@ class SafeApiCallTest {
     @Test
     fun `sanitized message never carries the embedded snippet`() {
         val e = SerializationException("path \$.id value HOSTILE_PAYLOAD")
-        assertEquals("Malformed response from source", e.sanitizedFetchMessage())
-        assertFalse(e.sanitizedFetchMessage().contains("HOSTILE_PAYLOAD"))
+        assertEquals("str-from-res", e.sanitizedFetchMessage(context))
+        assertFalse(e.sanitizedFetchMessage(context).contains("HOSTILE_PAYLOAD"))
     }
 
     @Test

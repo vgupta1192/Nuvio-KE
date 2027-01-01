@@ -253,4 +253,17 @@ class AutoSyncSubtitleTextRetimerTest {
         alignmentScale = scale,
         alignmentInterceptMs = interceptMs,
     )
+
+    // A8 N7-10 (NM 80b1b33db): a Format whose Start and End resolve to one column is left alone.
+    @Test
+    fun malformedAssFormatWithCollidingStartAndDefaultEndDoesNotCrash() {
+        val malformed = """
+            [Events]
+            Format: Layer, Name, Start, Text
+            Dialogue: 0,Actor,0:00:01.00,Hello
+        """.trimIndent()
+        val delayOnly = timeline(cues = emptyList(), interceptMs = 1_000.0)
+
+        assertNull(AutoSyncSubtitleTextRetimer.retime(malformed, delayOnly))
+    }
 }

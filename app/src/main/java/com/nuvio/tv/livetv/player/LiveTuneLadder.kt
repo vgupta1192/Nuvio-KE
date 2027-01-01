@@ -48,6 +48,39 @@ sealed interface LadderAction {
     data object None : LadderAction
 }
 
+/**
+ * Spec 220 L13-03: a watched channel whose provider failed for longer than the ladder lasts (a server
+ * restart) is tuned again by itself, on [LiveNetwork.retryDelayMs] and at most [MAX_ATTEMPTS] times (about
+ * seven minutes of waits), so a panel with a connection limit is not asked forever.
+ */
+internal object LiveRetune {
+    const val MAX_ATTEMPTS = 10
+
+    /**
+     * The re-tune (0-based) to make after a tune gave up with [failure], or null to leave the channel
+     * unavailable. [sustained] = it had played ([LiveTuneLadder.sustainedPlay]) and starts the count again;
+     * [last] = the re-tune that just gave up, null for a tune the viewer made. [outage] = some stream
+     * failed as an outage does ([isOutage], [LiveTuneLadder.sawOutage]): a dead or blocked backup stream
+     * says nothing about the watched one. Without that only a missing or odd playlist goes on (404, a
+     * half-written file), and only once re-tuning: a server that is starting up answers so.
+     */
+    fun next(sustained: Boolean, last: Int?, outage: Boolean, failure: LiveFailure): Int? {
+        val starting = last != null && (failure.kind == FailureKind.DEAD || failure.kind == FailureKind.PARSE)
+        val attempt = if (sustained) 0 else (last ?: return null) + 1
+        return attempt.takeIf { (outage || starting) && it < MAX_ATTEMPTS }
+    }
+
+    /**
+     * No answer, a 5xx or a stall. Not a panel's 401/403, which arrives as NETWORK (Spec 90 L5): the account
+     * may be lapsed, or its one connection in use elsewhere.
+     */
+    fun isOutage(failure: LiveFailure): Boolean = when (failure.kind) {
+        FailureKind.NETWORK -> failure.httpCode != 401 && failure.httpCode != 403
+        FailureKind.STALL -> true
+        FailureKind.DEAD, FailureKind.PARSE, FailureKind.BLOCKED, FailureKind.DRM -> false
+    }
+}
+
 /** One decision; [abandoned] is the stream index given up on (record its health), if any. */
 data class LadderStep(val action: LadderAction, val abandoned: Int? = null, val failure: LiveFailure? = null)
 
@@ -103,6 +136,14 @@ class LiveTuneLadder(private val streamCount: Int, tuneStartMs: Long) {
 
     /** When the current (re)prepare reached READY; null until it does. */
     private var playingSinceMs: Long? = null
+
+    /** A stream of this tune played for [MIN_SUSTAINED_PLAY_MS] before it failed: the channel was being watched ([LiveRetune]). */
+    var sustainedPlay = false
+        private set
+
+    /** Some stream failed as an outage does ([LiveRetune.isOutage]) since the last sustained play, whatever the others answered. */
+    var sawOutage = false
+        private set
 
     val isDone: Boolean get() = phase == Phase.DONE
 
@@ -183,6 +224,9 @@ class LiveTuneLadder(private val streamCount: Int, tuneStartMs: Long) {
         budgetStartMs = nowMs
         val sustained = nowMs - since >= MIN_SUSTAINED_PLAY_MS
         if (sustained) {
+            sustainedPlay = true
+            // A stall it recovered from says nothing about the failure that ends this play.
+            sawOutage = false
             reloadUsed = false
             blwFixes = 0
         }
@@ -190,6 +234,7 @@ class LiveTuneLadder(private val streamCount: Int, tuneStartMs: Long) {
     }
 
     private fun fail(failure: LiveFailure, nowMs: Long, startupTimeout: Boolean, sustained: Boolean): LadderStep {
+        if (LiveRetune.isOutage(failure)) sawOutage = true
         if (nowMs >= budgetStartMs + BUDGET_MS) return giveUp(failure, abandoned = index)
         val staleToken = cachedResolve && failure.httpCode in STALE_TOKEN_CODES
         val reloadable = !reloadUsed && !startupTimeout && (sustained || !failure.kind.isPermanent() || staleToken)

@@ -103,6 +103,13 @@ object StreamPrefetchCache {
      */
     private var lateRankJob: Job? = null
 
+    /**
+     * Moves on when a running prefetch's result must no longer be kept: the sources changed, or its
+     * title was refreshed. A cancelled job can still finish a non-suspending rank and store its pool,
+     * so cancelling alone is not enough. Guarded by [lock].
+     */
+    private var generation = 0
+
     fun keyOf(type: String, videoId: String, season: Int?, episode: Int?): String {
         return type + "|" + videoId + "|" + (season ?: -1) + "|" + (episode ?: -1)
     }
@@ -117,9 +124,31 @@ object StreamPrefetchCache {
         return entry
     }
 
+    /**
+     * Drops every prefetched pool: the key names no source configuration, so Usenet's switch (Spec 163)
+     * and a changed profile or addon list (Spec 219 L15-01) call it. [keepRunning] leaves the job in
+     * flight alone.
+     */
+    fun invalidate(keepRunning: Boolean = false) {
+        if (keepRunning) synchronized(lock) { completed.clear() } else resetForTest()
+    }
+
+    /**
+     * Drops one title's pool, stored or still running: the repository calls it on every forced
+     * refresh, so the next open cannot bring back the list from before it (Spec 219 L15-02).
+     */
+    fun drop(type: String, videoId: String, season: Int?, episode: Int?) {
+        val key = keyOf(type, videoId, season, episode)
+        synchronized(lock) {
+            completed.remove(key)
+            if (inFlightKey == key) generation++
+        }
+    }
+
     /** Test seam: cancel any in-flight prefetch and drop all state. */
     internal fun resetForTest() {
         synchronized(lock) {
+            generation++
             inFlightJob?.cancel()
             inFlightJob = null
             inFlightKey = null
@@ -270,6 +299,7 @@ object StreamPrefetchCache {
             existing?.cancel()
             inFlightKey = key
             inFlightBackground = background
+            val startedIn = generation
             // LAZY so the body's cleanup can compare the slot against this exact
             // job; it is started below while still under the lock.
             lateinit var job: Deferred<List<AddonStreams>>
@@ -312,7 +342,7 @@ object StreamPrefetchCache {
                     )
                 }
                 synchronized(lock) {
-                    if (result.isNotEmpty()) putLocked(key, result, selection, capHit)
+                    if (result.isNotEmpty() && startedIn == generation) putLocked(key, result, selection, capHit)
                     // Identity, not key: a cancelled job still finishing a
                     // non-suspending rank must not clear a newer job's slot.
                     if (inFlightJob === job) {
@@ -495,7 +525,7 @@ object StreamPrefetchCache {
         // prefetch layer (hit/join below) AND the repository session cache
         // (forwarded via getStreamsFromAllAddons). Skipping the hit/join here
         // means a refresh always reaches a live scrape rather than replaying a
-        // warmed or in-flight prefetch.
+        // warmed or in-flight prefetch; the repository drops that one ([drop]).
         if (forceRefresh) {
             return repository.getStreamsFromAllAddons(type, videoId, season, episode, forceRefresh = true)
         }

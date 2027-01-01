@@ -35,7 +35,12 @@ import com.nuvio.tv.core.player.ExternalPlayerLauncher
 import com.nuvio.tv.core.stream.limitKey
 import com.nuvio.tv.core.streams.StreamBadgeSettings
 import com.nuvio.tv.core.util.TtffTrace
+import com.nuvio.tv.core.util.contextUiStrings
+import com.nuvio.tv.domain.artwork.ArtworkType
+import com.nuvio.tv.domain.artwork.artworkTitleKeys
 import com.nuvio.tv.domain.model.missingUpstreams
+import com.nuvio.tv.ui.artwork.LocalArtworkPicks
+import com.nuvio.tv.ui.artwork.pickedAddress
 import com.nuvio.tv.ui.components.P2pConsentDialog
 import com.nuvio.tv.ui.components.marquee.BACKDROP_FOCAL
 import com.nuvio.tv.ui.components.marquee.MarqueeBackdropImage
@@ -47,7 +52,6 @@ import com.nuvio.tv.ui.components.rememberAmbientAccentProvider
 import com.nuvio.tv.ui.components.sources.SavedFiltersQrDialog
 import com.nuvio.tv.ui.components.sources.SourceFailureMark
 import com.nuvio.tv.ui.components.sources.SourceFailureMarks
-import com.nuvio.tv.ui.screens.player.contextFailureStrings
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.ui.components.sources.SourceRowMarker
 import com.nuvio.tv.ui.components.sources.SourcesPanelSheet
@@ -55,6 +59,7 @@ import com.nuvio.tv.ui.components.sources.StreamSourcesPanel
 import com.nuvio.tv.ui.components.sources.lastPlayedIndex
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -201,7 +206,6 @@ fun StreamScreen(
         // Torrent streams have url == null but carry an infoHash; navigation
         // builds a torrent:// sentinel URL downstream.
         if (playbackInfo.hasTarget) {
-            viewModel.awaitStreamLinkCacheSave()
             routeAutoPlay(playbackInfo)
         } else {
             // A pick that opens nothing (a torrent whose hash cannot be read): show the list
@@ -260,7 +264,12 @@ fun StreamScreen(
     }
 
     val backdropUrl = uiState.backdrop ?: uiState.poster
-    val accent = rememberAmbientAccentProvider(backdropUrl)
+    // Spec 224: the viewer's picks, looked up when drawing. The route, the state and what is saved keep the original addresses.
+    val picks = LocalArtworkPicks.current
+    val titleKeys = remember(uiState.contentType, uiState.contentId) { artworkTitleKeys(uiState.contentType, uiState.contentId) }
+    val pickedBackdrop = remember(titleKeys, picks) { picks.pickedAddress(titleKeys, ArtworkType.BACKDROP) }
+    val pickedLogo = remember(titleKeys, picks) { picks.pickedAddress(titleKeys, ArtworkType.LOGO) }
+    val accent = rememberAmbientAccentProvider(backdropUrl, pickedBackdrop)
     val lastPlayedRow = remember(uiState.filteredStreams, uiState.lastPlayed) {
         lastPlayedIndex(uiState.filteredStreams, uiState.lastPlayed)
     }
@@ -271,7 +280,12 @@ fun StreamScreen(
             .background(NuvioPrimitives.black)
     ) {
         // Home's backdrop treatment (approved sandbox u5 stage 1): left, bottom and top scrims.
-        MarqueeBackdropImage(url = backdropUrl, focal = BACKDROP_FOCAL, modifier = Modifier.fillMaxSize())
+        MarqueeBackdropImage(
+            url = backdropUrl,
+            focal = BACKDROP_FOCAL,
+            modifier = Modifier.fillMaxSize(),
+            pickedUrl = pickedBackdrop
+        )
         MarqueeScrims(
             leftStops = marquee.scrimLeftStops,
             bottomStops = marquee.scrimBottomStops,
@@ -287,6 +301,7 @@ fun StreamScreen(
             MarqueeTitleBlock(
                 title = uiState.title,
                 logo = uiState.logo,
+                pickedLogo = pickedLogo,
                 contentType = uiState.contentType,
                 season = uiState.season,
                 episode = uiState.episode,
@@ -316,7 +331,7 @@ fun StreamScreen(
                 // Spec 75 S6: a source that failed in the last day says why (store marks, read on resume).
                 val recentFailures = uiState.recentFailures
                 val failureMarkFor = remember(recentFailures, context) {
-                    val strings = contextFailureStrings(context)
+                    val strings = contextUiStrings(context)
                     val markFor: (Stream) -> SourceFailureMark? = { stream ->
                         SourceFailureMarks.forRow(stream, recentFailures, emptySet(), strings)
                     }
@@ -393,17 +408,22 @@ fun StreamScreen(
         if (showP2pConsentDialog && pendingTorrentPlaybackInfo != null) {
             P2pConsentDialog(
                 onEnableP2p = {
-                    viewModel.enableP2p()
                     showP2pConsentDialog = false
                     val info = pendingTorrentPlaybackInfo!!
                     pendingTorrentPlaybackInfo = null
-                    routePlayback(info)
+                    // Not routePlayback: its P2P check still reads "off" in this click (L8-06).
+                    viewModel.enableP2p {
+                        // Not over whatever the viewer opened or left for meanwhile.
+                        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                            launchInternalPlayer(info)
+                        }
+                    }
                 },
                 onDismiss = {
                     showP2pConsentDialog = false
                     pendingTorrentPlaybackInfo = null
                     // Cancelled P2P consent — fall back to manual stream selection
-                    viewModel.onEvent(StreamScreenEvent.OnAutoPlayConsumed)
+                    viewModel.onEvent(StreamScreenEvent.OnP2pDeclined)
                 }
             )
         }
@@ -417,7 +437,7 @@ private fun StreamPlot(description: String?) {
     if (description.isNullOrBlank()) return
     Text(
         text = description,
-        style = NuvioTheme.textStyles.bodyHome,
+        style = NuvioTheme.textStyles.bodyHome.forContent(),
         color = NuvioTheme.marquee.onImageBody,
         maxLines = 2,
         overflow = TextOverflow.Ellipsis

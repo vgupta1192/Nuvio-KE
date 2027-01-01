@@ -215,6 +215,23 @@ class PlaybackRowRulesTest {
     }
 
     @Test
+    fun `background corners need ExoPlayer and a background, and the engine's reason wins`() {
+        fun settings(engine: InternalPlayerEngine, background: Int) =
+            PlayerSettings(internalPlayerEngine = engine, subtitleStyle = SubtitleStyleSettings(backgroundColor = background))
+        val black = 0xBF000000.toInt()
+        listOf(InternalPlayerEngine.EXOPLAYER, InternalPlayerEngine.AUTO).forEach { engine ->
+            assertNull("$engine", reason(PlaybackRow.SUBTITLE_BOX_CORNERS, settings(engine, black)))
+            assertEquals(R.string.playback_needs_sub_background, reason(PlaybackRow.SUBTITLE_BOX_CORNERS, settings(engine, 0)))
+        }
+        listOf(black, 0).forEach { background ->
+            assertEquals(
+                R.string.playback_corners_not_with_libmpv,
+                reason(PlaybackRow.SUBTITLE_BOX_CORNERS, settings(InternalPlayerEngine.MVP_PLAYER, background))
+            )
+        }
+    }
+
+    @Test
     fun `target buffer rows dim under the managed budget`() {
         assertEquals(
             R.string.playback_not_with_managed_budget,

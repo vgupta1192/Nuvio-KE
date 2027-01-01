@@ -6,6 +6,7 @@ import com.nuvio.tv.livetv.data.EpgMatcher
 import com.nuvio.tv.livetv.data.EpgSource
 import com.nuvio.tv.livetv.data.GuideShift
 import com.nuvio.tv.livetv.data.IptvMetadata
+import com.nuvio.tv.livetv.data.LiveChannelLimit
 import com.nuvio.tv.livetv.model.Channel
 import com.nuvio.tv.livetv.model.EpgOverride
 import com.nuvio.tv.livetv.model.EpgRef
@@ -144,20 +145,22 @@ data class Pickers(val country: Picker, val category: Picker, val language: Pick
  * The listable channels in number order ([channels]), the same plus lost channels ([withLost],
  * number order; Favorites and Recents list those, L8-D4), every channel's number (Q6), the picker
  * values of every [withLost] channel by key ([tags]), and each category key's label as first
- * written ([categoryLabels]: an iptv-org id capitalised, a playlist group as written).
+ * written ([categoryLabels]: an iptv-org id capitalised, a playlist group as written). Only what
+ * [limit] allows is in any of them but [numbers] (Spec 220 D10).
  */
 data class Lineup(
     val channels: List<Channel>,
     val numbers: Map<String, String>,
     val withLost: List<Channel>,
     val tags: Map<String, ChannelTags>,
-    val categoryLabels: Map<String, String>
+    val categoryLabels: Map<String, String>,
+    val limit: LiveChannelLimit = LiveChannelLimit.None
 ) {
     /** Channel [key], listable or lost, if any (linear: per focus move, not per row). */
     fun channel(key: String): Channel? = withLost.firstOrNull { it.key == key }
 }
 
-/** The profile's lists resolved against a lineup (L8-D5): Favorites in number order, Recents newest first. */
+/** The profile's lists resolved against a lineup (L8-D5): Favorites in number order or the viewer's own (Spec 225 D2), Recents newest first. */
 data class UserLists(val favorites: List<Channel>, val recents: List<Channel>) {
     val favoriteKeys: Set<String> = favorites.mapTo(HashSet()) { it.key }
 
@@ -180,7 +183,9 @@ data class LiveRow(
     val progress: Float?,
     val favorite: Boolean = false,
     /** No guide yet because the guides are still being read and matched (Spec 115 D5): "Loading the guide", not "No guide". */
-    val guideLoading: Boolean = false
+    val guideLoading: Boolean = false,
+    /** [channel]'s [shownName], worked out once per row rather than per composition (Spec 179 P212). */
+    val shownName: String = channel.shownName
 ) {
     /** The LIVE badge: the current programme is broadcast live (XMLTV `<live/>`). */
     val live: Boolean get() = now?.live == true
@@ -201,6 +206,94 @@ data class LiveRow(
 /** The name rows, preview, info and OSD show ([LiveTvModel.displayName]); matching keeps [Channel.name]. */
 internal val Channel.shownName: String get() = LiveTvModel.displayName(name)
 
+/**
+ * The shown channels with a key -> position index made once per list (Spec 179 P202), so a D-pad move, a
+ * focus lookup or the minute tick finds a row without scanning up to 41k of them. A repeated key keeps its
+ * first position, as `indexOfFirst` did.
+ */
+class ShownChannels(val list: List<Channel>) {
+    private val positions = HashMap<String, Int>(list.size * 2).apply {
+        list.forEachIndexed { i, ch -> putIfAbsent(ch.key, i) }
+    }
+
+    fun indexOf(key: String?): Int = key?.let { positions[it] } ?: -1
+
+    operator fun get(key: String): Channel? = positions[key]?.let(list::get)
+}
+
+/**
+ * Rows for the shown channels at [nowMs], each derived when first read (Spec 179 P207): the minute tick makes a
+ * new one in O(1) and only the rows read (those on screen, a zap's neighbours) are worked out, where every
+ * shown row (up to 41k) used to be rebuilt each minute. [Base] holds what does not move with the minute, the
+ * shown names included (P212). Reads come from the main thread; a racing read at worst derives a row twice.
+ *
+ * Equality is by inputs, not elements: two [LiveRows] are equal when made from the same [Base] at the same
+ * minute, and never equal to other [KeyedRows] (state comparisons then never derive every row); against any
+ * other list it compares elements.
+ */
+class LiveRows internal constructor(private val base: Base, val nowMs: Long) : AbstractList<LiveRow>(), KeyedRows, RandomAccess {
+
+    internal class Base(
+        val channels: ShownChannels,
+        val numbers: Map<String, String>,
+        val refs: Map<String, EpgRef>,
+        val guides: Map<String, EpgSnapshot>,
+        val favorites: Set<String>,
+        val guideLoading: Boolean
+    ) {
+        val names = arrayOfNulls<String>(channels.list.size)
+    }
+
+    private val made = arrayOfNulls<LiveRow>(base.channels.list.size)
+
+    override val size: Int get() = made.size
+
+    override fun get(index: Int): LiveRow {
+        made[index]?.let { return it }
+        val name = base.names[index] ?: base.channels.list[index].shownName.also { base.names[index] = it }
+        return LiveTvModel.row(
+            base.channels.list[index], base.numbers, base.refs, base.guides, nowMs, base.favorites, base.guideLoading, name
+        ).also { made[index] = it }
+    }
+
+    override fun keyAt(index: Int): String = base.channels.list[index].key
+
+    override fun indexOfKey(key: String?): Int = base.channels.indexOf(key)
+
+    override fun equals(other: Any?): Boolean =
+        when (other) {
+            is LiveRows -> other.base === base && other.nowMs == nowMs
+            is KeyedRows -> false
+            else -> super.equals(other)
+        }
+
+    override fun hashCode(): Int = 31 * System.identityHashCode(base) + nowMs.hashCode()
+
+    override fun toString(): String = "LiveRows(size=$size, nowMs=$nowMs)"
+}
+
+/** Rows that know their keys without deriving a row. */
+interface KeyedRows {
+    /** The key of row [index]. */
+    fun keyAt(index: Int): String
+
+    /** The row of [key]'s position; -1 when not shown. */
+    fun indexOfKey(key: String?): Int
+}
+
+/**
+ * Row [index]'s key, for a lazy list: it asks for the keys of some 100 rows around the screen at each change,
+ * which must not derive them (Spec 220 L13-07).
+ */
+fun List<LiveRow>.keyAt(index: Int): String = if (this is KeyedRows) keyAt(index) else this[index].channel.key
+
+/** The position of [key]'s row; -1 when not shown. Without deriving rows on [KeyedRows] (O(1) on [LiveRows], Spec 179 P202), a scan on any other list. */
+fun List<LiveRow>.indexOfKey(key: String?): Int =
+    if (this is KeyedRows) indexOfKey(key) else indexOfFirst { it.channel.key == key }
+
+/** [key]'s row; null when not shown. */
+fun List<LiveRow>.rowOf(key: String?): LiveRow? = indexOfKey(key).takeIf { it >= 0 }?.let(::get)
+
 /** Pure Live TV screen rules (Spec 34 L7a): numbering, filters, guide matching, rows. */
 object LiveTvModel {
 
@@ -210,14 +303,16 @@ object LiveTvModel {
      * so numbers do not change with the filter, hiding or NSFW. The listable channels (enriched,
      * not lost, not NSFW, not hidden) keep that order, and so do lost ones ([Lineup.withLost]).
      * Each channel carries its guide shift ([Channel.guideShiftMs]: its own `tvg-shift`, else its
-     * source's from [headerShifts], by source id).
+     * source's from [headerShifts], by source id). A channel the profile's [limit] does not allow is
+     * left out once tagged (Spec 220 D10), so nothing derived from the lineup holds it.
      */
     fun lineup(
         all: List<Channel>,
         sourceIds: List<String>,
         meta: IptvMetadata?,
         hidden: Set<String>,
-        headerShifts: Map<String, Long> = emptyMap()
+        headerShifts: Map<String, Long> = emptyMap(),
+        limit: LiveChannelLimit = LiveChannelLimit.None
     ): Lineup {
         val sourceOrder = (listOf(LiveSourceManager.PRESET_ID) + sourceIds)
             .distinct()
@@ -232,22 +327,30 @@ object LiveTvModel {
             val shift = GuideShift.of(ch, headerShifts[ch.sourceId] ?: 0L)
             if (shift == 0L) ch else ch.copy(guideShiftMs = shift)
         }
-        val withLost = ChannelEnricher.enrich(shifted, meta).filter { !it.nsfw && it.key !in hidden }
-        val listable = ChannelEnricher.listable(withLost)
-        val tagsByKey = HashMap<String, ChannelTags>(withLost.size * 2)
+        val shown = ChannelEnricher.enrich(shifted, meta).filter { !it.nsfw && it.key !in hidden }
+        val withLost = ArrayList<Channel>(if (limit.limited) 0 else shown.size)
+        val tagsByKey = HashMap<String, ChannelTags>(if (limit.limited) 0 else shown.size * 2)
         // Spec 143 P2: equal tags share one instance (most channels repeat a few country/category/language sets).
         // Keyed in order: Set equality ignores it, and the pickers' "Your channels" read the sets' order.
         val tagPool = HashMap<Triple<String, List<String>, List<String>>, ChannelTags>()
         val labels = HashMap<String, String>()
-        for (ch in withLost) {
+        for (ch in shown) {
             val names = categoryNames(ch)
-            tagsByKey[ch.key] = tags(ch, names).let { t ->
-                tagPool.getOrPut(Triple(t.country, t.categories.toList(), t.languages.toList())) { t }
-            }
+            val tags = tags(ch, names)
+            if (!limit.allows(ch.key, tickCategories(ch, tags, metaLoaded = meta != null))) continue
+            withLost += ch
+            tagsByKey[ch.key] = tagPool.getOrPut(Triple(tags.country, tags.categories.toList(), tags.languages.toList())) { tags }
             for (c in names) labels.putIfAbsent(c.lowercase(Locale.ROOT), c)
         }
-        return Lineup(listable, numbers, withLost, tagsByKey, labels)
+        return Lineup(ChannelEnricher.listable(withLost), numbers, withLost, tagsByKey, labels, limit)
     }
+
+    /**
+     * The category keys of [ch] a channel limit's category tick may go by; null while iptv-org's data, which could
+     * still change them, is not loaded (Spec 220 D10). That data never touches a channel without a tvg-id.
+     */
+    fun tickCategories(ch: Channel, tags: ChannelTags, metaLoaded: Boolean): Set<String>? =
+        tags.categories.takeIf { metaLoaded || ChannelIdentity.normalizeTvgId(ch.tvgId) == null }
 
     /** [ch]'s picker values (enriched input); [names] = its [categoryNames]. */
     fun tags(ch: Channel, names: List<String> = categoryNames(ch)): ChannelTags = ChannelTags(
@@ -322,13 +425,14 @@ object LiveTvModel {
 
     /**
      * The profile's [favorites] and [recents] (keys, newest first) that [lineup] still holds, lost
-     * channels included (hidden and pruned ones drop out; L8-D4/D5).
+     * channels included (hidden and pruned ones drop out; L8-D4/D5). [ordered]: [favorites] are in the viewer's
+     * own order (Spec 225 D2), else they are listed by number.
      */
-    fun userLists(lineup: Lineup, favorites: Collection<String>, recents: List<String>): UserLists {
-        val favoriteKeys = favorites.toHashSet()
+    fun userLists(lineup: Lineup, favorites: List<String>, recents: List<String>, ordered: Boolean = false): UserLists {
         val byKey = lineup.withLost.associateBy { it.key }
+        val favoriteKeys = favorites.toHashSet()
         return UserLists(
-            favorites = lineup.withLost.filter { it.key in favoriteKeys },
+            favorites = if (ordered) favorites.mapNotNull(byKey::get) else lineup.withLost.filter { it.key in favoriteKeys },
             recents = recents.distinct().mapNotNull(byKey::get)
         )
     }
@@ -388,7 +492,7 @@ object LiveTvModel {
      */
     fun zapRow(rows: List<LiveRow>, key: String?, step: Int, skip: (Channel) -> Boolean = { false }): LiveRow? {
         val n = rows.size
-        val from = rows.indexOfFirst { it.channel.key == key }
+        val from = rows.indexOfKey(key)
         // Not listed: start just outside the list, so the first step lands on its first (or last) row.
         val start = if (from >= 0) from else if (step > 0) -1 else n
         val candidates = if (from >= 0) n - 1 else n
@@ -422,27 +526,54 @@ object LiveTvModel {
 
     private val NON_WORD = Regex("[^\\p{L}\\p{N}]+")
 
-    /** An iptv-org country code in English ("in" -> "India"; its `uk` is ISO `GB`); unknown codes as given, upper-cased. */
+    /**
+     * An iptv-org country code in the app language ("in" -> "India"; its `uk` is ISO `GB`); unknown codes as given,
+     * upper-cased. `Locale.getDefault()` is the app language (`MainActivity.attachBaseContext`), as in
+     * `languageCodeToName` (Spec 192 T1b.1).
+     */
     fun countryName(code: String): String {
-        val iso = if (code.equals("uk", ignoreCase = true)) "GB" else code.uppercase(Locale.ROOT)
-        val locale = runCatching { Locale.Builder().setRegion(iso).build() }.getOrNull() ?: return iso
-        return locale.getDisplayCountry(Locale.ENGLISH).ifBlank { iso }
+        val display = Locale.getDefault()
+        val tag = display.toLanguageTag()
+        // An in-app language switch starts the memo over, so it never keeps the old names.
+        if (countryNamesTag != tag) {
+            countryNames.clear()
+            countryNamesTag = tag
+        }
+        countryNames[code]?.let { return it }
+        val name = displayCountry(code, display)
+        if (countryNames.size < MAX_COUNTRY_NAMES) countryNames[code] = name
+        return name
     }
 
+    /** [code]'s country in English, for names stored in `sources.json` (stored data stays language-free). */
+    fun englishCountryName(code: String): String = displayCountry(code, Locale.ENGLISH)
+
+    private fun displayCountry(code: String, display: Locale): String {
+        val iso = if (code.equals("uk", ignoreCase = true)) "GB" else code.uppercase(Locale.ROOT)
+        val locale = runCatching { Locale.Builder().setRegion(iso).build() }.getOrNull()
+        return locale?.getDisplayCountry(display)?.ifBlank { iso } ?: iso
+    }
+
+    // Spec 179 P212: guide-less rows ask on every recomposition. Codes come from playlists, so the memo is bounded.
+    private val countryNames = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile private var countryNamesTag: String? = null
+    private const val MAX_COUNTRY_NAMES = 1024
+
     /**
-     * An ISO 639-3 code in English ("ben" -> "Bengali", "fra" -> "French"); unknown codes as given.
-     * Goes through the two-letter code where one exists: the JVM names `fra` or `zho` only that way.
+     * An ISO 639-3 code in the app language ("ben" -> "Bengali", "fra" -> "French" in English); unknown codes as
+     * given. Goes through the two-letter code where one exists: the JVM names `fra` or `zho` only that way.
      */
     fun languageName(code: String): String {
         val lower = code.lowercase(Locale.ROOT)
         val tag = ISO3_TO_ISO2[lower] ?: lower
-        DISPLAY_OVERRIDES[tag]?.let { return it }
+        val display = Locale.getDefault()
+        if (display.language == Locale.ENGLISH.language) ENGLISH_OVERRIDES[tag]?.let { return it }
         val locale = runCatching { Locale.Builder().setLanguage(tag).build() }.getOrNull() ?: return code
-        return locale.getDisplayLanguage(Locale.ENGLISH).takeIf { it.isNotBlank() && it != tag } ?: code
+        return locale.getDisplayLanguage(display).takeIf { it.isNotBlank() && it != tag } ?: code
     }
 
-    // CLDR says "Bangla"; the approved mockup and the retired pill say Bengali.
-    private val DISPLAY_OVERRIDES = mapOf("bn" to "Bengali")
+    // English only: CLDR says "Bangla"; the approved mockup and the retired pill say Bengali.
+    private val ENGLISH_OVERRIDES = mapOf("bn" to "Bengali")
 
     private val ISO3_TO_ISO2: Map<String, String> by lazy {
         Locale.getISOLanguages().mapNotNull { two ->
@@ -463,19 +594,33 @@ object LiveTvModel {
         nowMs: Long,
         favorites: Set<String> = emptySet(),
         guideLoading: Boolean = false
-    ): List<LiveRow> = channels.map { listed ->
+    ): LiveRows = LiveRows(LiveRows.Base(ShownChannels(channels), numbers, refs, guides, favorites, guideLoading), nowMs)
+
+    /** One of [rows]' rows: [listed] at [nowMs]; [shownName] is [listed]'s. */
+    internal fun row(
+        listed: Channel,
+        numbers: Map<String, String>,
+        refs: Map<String, EpgRef>,
+        guides: Map<String, EpgSnapshot>,
+        nowMs: Long,
+        favorites: Set<String>,
+        guideLoading: Boolean,
+        shownName: String
+    ): LiveRow {
         val ref = refs[listed.key]
         val ch = withGuideLogo(listed, ref, guides)
         val snapshot = ref?.let { guides[it.epgSourceId] }
-        val (now, next) = snapshot?.nowNext(ref.epgChannelId, nowMs, ch.guideShiftMs) ?: (null to null)
+        val (now, next) = snapshot?.nowNext(ref.epgChannelId, nowMs, GuideShift.forGuide(ch, snapshot, ref.epgChannelId))
+            ?: (null to null)
         val progress = now?.let { p ->
             ((nowMs - p.startMs).toFloat() / (p.stopMs - p.startMs).coerceAtLeast(1)).coerceIn(0f, 1f)
         }
-        LiveRow(
+        return LiveRow(
             ch, numbers[ch.key].orEmpty(), now, next,
             hasGuide = snapshot != null, progress = progress, favorite = ch.key in favorites,
             // Lost channels are never matched: they never wait for a guide.
-            guideLoading = guideLoading && snapshot == null && !ch.lost
+            guideLoading = guideLoading && snapshot == null && !ch.lost,
+            shownName = shownName
         )
     }
 

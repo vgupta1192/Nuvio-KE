@@ -22,8 +22,9 @@ import kotlinx.serialization.builtins.ListSerializer
  *
  * Automatic runs (app start, resume, profile switch) skip within [AUTOMATIC_FLOOR_MS] of the last successful one
  * (Simkl's 15-30 min advice for TV apps); a run the user asked for, or one after a write, always goes. Nothing is sent
- * while the profile's daily allowance is spent. Marks kept while it was spent ([replayPending], S2b) go first, every
- * run, so the sync that follows reads them back.
+ * while the profile's daily allowance is spent. Marks kept while it was spent or the write lock was on ([replayPending], S2b) go
+ * first, every run, so the sync that follows reads them back; a [TrackingRefreshIntent.HELD_MARKS] run sends them and stops (Spec
+ * 166 D21).
  */
 class SimklSync(
     private val session: SimklSession,
@@ -51,8 +52,8 @@ class SimklSync(
 
     /**
      * True when the snapshot now holds Simkl's state as of this call (synced, or nothing had moved) and every kept mark
-     * went; false when it was skipped (signed out, allowance spent, the automatic floor), the account changed meanwhile,
-     * or kept marks are still unsent. Simkl failures of the pull throw.
+     * went; false when it was skipped (signed out, allowance spent, the automatic floor, a HELD_MARKS run), the account
+     * changed meanwhile, or kept marks are still unsent. Simkl failures of the pull throw.
      */
     suspend fun refresh(profileId: Int, intent: TrackingRefreshIntent): Boolean {
         val startedAt = nowEpochMs()
@@ -74,6 +75,8 @@ class SimklSync(
             Log.w(TAG, "Simkl pending marks not sent: ${failure.javaClass.simpleName}")
             false
         }
+        // Spec 166 D21: Simkl is not in use, so nothing reads a fresh snapshot; the kept marks were the run's work.
+        if (intent == TrackingRefreshIntent.HELD_MARKS) return false
         return pull(profileId, intent) && replayed
     }
 
@@ -167,6 +170,18 @@ class SimklSync(
             }
         }
         firstFailure?.let { throw it }
+    }
+
+    /**
+     * Edits [profileId]'s stored snapshot under its sync lock, as [removePlayback] does: a pull already running saves
+     * first and the edit lands on top of it; a later pull reads the edit. Nothing is saved when the profile was cleared
+     * since [generation] was read (an account change) or there is no snapshot. Spec 139 C2 (review ff408921).
+     */
+    internal suspend fun editSnapshot(profileId: Int, generation: Long, edit: (SimklSnapshot) -> SimklSnapshot) {
+        lockFor(profileId).withLock {
+            val snapshot = store.get(profileId) ?: return@withLock
+            store.saveIf(profileId, generation, edit(snapshot))
+        }
     }
 
     private suspend fun fullPull(profileId: Int): SimklSnapshot {
@@ -263,12 +278,13 @@ private fun String.isEmptyReply(): Boolean = trim().let { it.isEmpty() || it == 
 
 /**
  * The ratings delta (`/sync/ratings?date_from=`: every title whose rating changed) sets the rating of the stored entry
- * with the same Simkl id; its rows carry no episodes, so they never replace one. A removed rating (`user_rating` null)
- * is not cleared: the decoder cannot tell it from a row missing the field, and a rating kept too long only refuses a
- * Library removal (S3a), while one cleared wrongly would let a removal wipe it. The next full pull settles it.
+ * with the same Simkl id; its rows carry no episodes, so they never replace one. A row with `user_rating` null is a
+ * removed rating and clears it (Simkl's sync guide: each row is the title's full entry, and null means no rating now;
+ * the request leaves the rating segment off so removals come through). Spec 139 D3 (Arshad, Q3): a kept stale rating
+ * would go on steering Picked for you and refusing Library removals that lose nothing.
  */
 internal fun applySimklRatings(current: List<SimklEntry>, rated: List<SimklEntry>): List<SimklEntry> {
-    val ratings = rated.mapNotNull { row -> row.media?.simklId?.let { id -> row.userRating?.let { id to it } } }.toMap()
+    val ratings = rated.mapNotNull { row -> row.media?.simklId?.let { id -> id to row.userRating } }.toMap()
     if (ratings.isEmpty()) return current
     return current.map { entry ->
         val id = entry.media?.simklId

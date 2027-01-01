@@ -121,12 +121,16 @@ internal fun resolveAspectScale(mode: AspectMode, viewAspect: Float, videoAspect
     }
 }
 
-internal fun applyExoAspectMode(playerView: PlayerView, mode: AspectMode) {
+/** [videoAspect]: the shape of the picture on screen; the player's own size is unknown between two streams. */
+internal fun applyExoAspectMode(
+    playerView: PlayerView,
+    mode: AspectMode,
+    videoAspect: Float? = readExoVideoAspectRatio(playerView)
+) {
     val contentFrame = playerView.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame)
     val surfaceView = resolveVideoSurfaceView(playerView)
     val targetView = contentFrame ?: surfaceView ?: playerView
     val viewAspect = readViewAspectRatio(playerView.width, playerView.height)
-    val videoAspect = readExoVideoAspectRatio(playerView)
 
     resetAspectTransform(playerView)
     contentFrame?.let(::resetAspectTransform)

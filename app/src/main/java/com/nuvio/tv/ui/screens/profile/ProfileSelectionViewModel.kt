@@ -1,5 +1,6 @@
 package com.nuvio.tv.ui.screens.profile
 
+import com.nuvio.tv.core.auth.AuthManager
 import com.nuvio.tv.core.util.StartupLatencyTrace
 
 import android.util.Log
@@ -24,17 +25,24 @@ import com.nuvio.tv.data.local.ProfileLockStateDataStore
 import com.nuvio.tv.data.local.ProfileLookStore
 import com.nuvio.tv.data.local.ProfileContentFilterStore
 import com.nuvio.tv.data.local.ProfileRatingCapStore
+import com.nuvio.tv.data.local.ThemeDataStore
 import com.nuvio.tv.data.remote.supabase.AvatarCatalogItem
 import com.nuvio.tv.data.remote.supabase.AvatarRepository
 import com.nuvio.tv.data.remote.supabase.ProfileBackgroundCatalogItem
 import com.nuvio.tv.data.remote.supabase.ProfileBackgroundRepository
 import com.nuvio.tv.domain.contentfilter.ContentFilterSettings
 import com.nuvio.tv.domain.contentfilter.FilterPack
+import com.nuvio.tv.domain.model.AuthState
 import com.nuvio.tv.domain.model.ContentRatingCap
 import com.nuvio.tv.domain.model.ProfileLookEntry
 import com.nuvio.tv.domain.model.ProfileLookPick
 import com.nuvio.tv.domain.model.UserProfile
+import com.nuvio.tv.livetv.data.LiveChannelChoice
+import com.nuvio.tv.livetv.data.LiveChannelLimit
 import com.nuvio.tv.livetv.data.LiveTvUserStore
+import com.nuvio.tv.livetv.data.ProfileLiveChannelsStore
+import com.nuvio.tv.livetv.ui.LiveChannelCatalog
+import com.nuvio.tv.livetv.ui.LiveChannelCatalogSource
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
@@ -44,8 +52,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -68,10 +78,16 @@ class ProfileSelectionViewModel @Inject constructor(
     private val myPhotosStore: MyPhotosStore,
     private val ratingCapStore: ProfileRatingCapStore,
     private val contentFilterStore: ProfileContentFilterStore,
+    private val liveChannelsStore: ProfileLiveChannelsStore,
+    private val themeDataStore: ThemeDataStore,
+    // Lazy: this ViewModel also serves the startup picker, which never needs the channel stores.
+    channelCatalog: dagger.Lazy<LiveChannelCatalogSource>,
     activeContentFilter: ActiveContentFilter,
     private val ownTagSearch: OwnTagSearch,
-    photoUploadStarter: PhotoUploadStarter
+    photoUploadStarter: PhotoUploadStarter,
+    authManager: AuthManager
 ) : ViewModel() {
+    val authState: StateFlow<AuthState> = authManager.authState
     val activeProfileId: StateFlow<Int> = profileManager.activeProfileId
     /** The stored active id, null until loaded: the Live TV switch's primary check fails closed on it. */
     val storedActiveProfileId: StateFlow<Int?> = profileManager.storedActiveProfileId
@@ -123,6 +139,17 @@ class ProfileSelectionViewModel @Inject constructor(
     val contentFiltersById: StateFlow<Map<Int, ContentFilterRead>?> = perProfile(contentFilterStore::settingsFor)
         .stateIn<Map<Int, ContentFilterRead>?>(viewModelScope, SharingStarted.Eagerly, null)
 
+    /**
+     * Profile id -> its Live TV channel limit (Spec 220 D10; `Unreadable` counts as a limit). Null until loaded, and
+     * a profile is missing until its own read lands: Edit, Add and Delete wait for it as for [ratingCapById].
+     */
+    val liveChannelLimitsById: StateFlow<Map<Int, LiveChannelLimit>?> = perProfile(liveChannelsStore::limitFor)
+        .stateIn<Map<Int, LiveChannelLimit>?>(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** The home's channels for the editor's Live TV channels; read only while collected, and let go soon after. Null while loading. */
+    val liveChannelCatalog: StateFlow<LiveChannelCatalog?> = flow<LiveChannelCatalog?> { emitAll(channelCatalog.get().catalog) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(CATALOG_KEEP_MS, replayExpirationMillis = 0), null)
+
     private val _builtInPacks = MutableStateFlow<List<FilterPack>?>(null)
 
     /**
@@ -173,6 +200,15 @@ class ProfileSelectionViewModel @Inject constructor(
         viewModelScope.launch { onResult(contentFilterStore.setPreview(profileId)) }
     }
 
+    /**
+     * Spec 167 C, the editor's Hidden titles: shows again on [profileId] every hidden title sharing a key
+     * with [keys], written at once ([ProfileContentFilterStore.unhideTitle]). The pane drops the chip at
+     * once; a failed write leaves the title stored, listed again the next time the pane opens.
+     */
+    fun unhideTitle(profileId: Int, keys: Collection<String>) {
+        viewModelScope.launch { contentFilterStore.unhideTitle(profileId, keys) }
+    }
+
     /** Removes My photo [id] (hold panel, D5); [onResult] false when the file could not be deleted. */
     fun removePhoto(id: String, onResult: (Boolean) -> Unit) {
         viewModelScope.launch { onResult(myPhotosStore.remove(id)) }
@@ -203,10 +239,11 @@ class ProfileSelectionViewModel @Inject constructor(
         profileBackgroundRepository.preloadImages()
     }
 
+    /** [onComplete] opens the profile. Not called when it was removed meanwhile (Spec 220 D13): the picker stays. */
     fun selectProfile(id: Int, onComplete: () -> Unit) {
         StartupLatencyTrace.begin("profile_tap")
         viewModelScope.launch {
-            profileManager.setActiveProfile(id)
+            if (!profileManager.setActiveProfile(id)) return@launch
             StartupLatencyTrace.mark("profile_active_set")
             onComplete()
         }
@@ -224,6 +261,8 @@ class ProfileSelectionViewModel @Inject constructor(
      * [onRatingCapNotSaved], and the profile keeps whatever the file held (none for a fresh id).
      * The content filters (Spec 117 P9) likewise: [contentFilters] always written for the new id
      * (empty clears a reused id's stale file), before [onResult]; a failure calls [onContentFiltersNotSaved].
+     * The Live TV channel limit (Spec 220 D10) likewise: [liveChannels], a failure calls [onLiveChannelsNotSaved].
+     * A reused id's own app language (Spec 222) is cleared too, before [onResult].
      */
     fun createProfile(
         name: String,
@@ -237,6 +276,8 @@ class ProfileSelectionViewModel @Inject constructor(
         onRatingCapNotSaved: () -> Unit = {},
         contentFilters: ContentFilterSettings = ContentFilterSettings(),
         onContentFiltersNotSaved: () -> Unit = {},
+        liveChannels: LiveChannelChoice = LiveChannelChoice(limited = false),
+        onLiveChannelsNotSaved: () -> Unit = {},
         onResult: (Boolean) -> Unit = {}
     ) {
         // NonCancellable: the first saved non-primary makes MainActivity show Who's watching in place
@@ -252,16 +293,27 @@ class ProfileSelectionViewModel @Inject constructor(
                     profileLookStore.write(created.id, ProfileLookEntry.of(created, localAvatar, null))
                 val capSaved = created == null || ratingCapStore.write(created.id, ratingCap)
                 val filtersSaved = created == null || contentFilterStore.write(created.id, contentFilters)
+                val channelsSaved = created == null || liveChannelsStore.write(created.id, liveChannels)
+                if (created != null) clearLanguage(created.id)
                 onResult(created != null)
                 if (!lookSaved) onLookNotSaved()
                 if (!capSaved) onRatingCapNotSaved()
                 if (!filtersSaved) onContentFiltersNotSaved()
+                if (!channelsSaved) onLiveChannelsNotSaved()
                 if (created != null && !liveTvUserStore.setEnabled(created.id, liveTvEnabled)) onLiveTvNotSaved()
                 if (created != null) {
                     profileSyncService.pushToRemote()
                     refreshProfilePinStates()
                 }
             }
+        }
+    }
+
+    private suspend fun clearLanguage(profileId: Int) {
+        try {
+            themeDataStore.setProfileLanguageTag(null, profileId)
+        } catch (e: IOException) {
+            Log.w(TAG, "Old app language not cleared: ${e.javaClass.simpleName}")
         }
     }
 
@@ -275,7 +327,8 @@ class ProfileSelectionViewModel @Inject constructor(
      * also before [onResult]; a failed write calls [onRatingCapNotSaved]. [contentFilters] non-null
      * (the editor passes them only when changed and editable, [contentFilterEditFor]) are written
      * likewise, keeping the stored preview choice ([ProfileContentFilterStore.writeEdited]); a failed
-     * write calls [onContentFiltersNotSaved].
+     * write calls [onContentFiltersNotSaved]. [liveChannels] non-null (the editor passes them on every save where
+     * they are editable, [liveChannelEditFor]) are written likewise; a failed write calls [onLiveChannelsNotSaved].
      */
     fun updateProfile(
         profile: UserProfile,
@@ -288,6 +341,8 @@ class ProfileSelectionViewModel @Inject constructor(
         onRatingCapNotSaved: () -> Unit = {},
         contentFilters: ContentFilterSettings? = null,
         onContentFiltersNotSaved: () -> Unit = {},
+        liveChannels: LiveChannelChoice? = null,
+        onLiveChannelsNotSaved: () -> Unit = {},
         onResult: (Boolean) -> Unit = {}
     ) {
         viewModelScope.launch {
@@ -296,10 +351,12 @@ class ProfileSelectionViewModel @Inject constructor(
                 profileLookStore.write(profile.id, ProfileLookEntry.of(profile, localAvatar, localBackground))
             val capSaved = !success || ratingCap == null || ratingCapStore.write(profile.id, ratingCap.cap)
             val filtersSaved = !success || contentFilters == null || contentFilterStore.writeEdited(profile.id, contentFilters)
+            val channelsSaved = !success || liveChannels == null || liveChannelsStore.write(profile.id, liveChannels)
             onResult(success)
             if (!lookSaved) onLookNotSaved()
             if (!capSaved) onRatingCapNotSaved()
             if (!filtersSaved) onContentFiltersNotSaved()
+            if (!channelsSaved) onLiveChannelsNotSaved()
             if (success && liveTvEnabled != null && !liveTvUserStore.setEnabled(profile.id, liveTvEnabled)) {
                 onLiveTvNotSaved()
             }
@@ -341,27 +398,42 @@ class ProfileSelectionViewModel @Inject constructor(
         if (_isPinOperationInProgress.value) return
         viewModelScope.launch {
             _isPinOperationInProgress.value = true
-            val result = profileSyncService.setProfilePin(profileId, pin, currentPin)
-            // Server reporting CurrentPinRequired means a PIN exists remotely —
-            // reconcile local cache so we never forget it again.
-            if (result is SetProfilePinResult.Success || result is SetProfilePinResult.CurrentPinRequired) {
-                profileLockStateDataStore.setPinEnabled(profileId, true)
+            // Leaving the screen must not drop this TV's lock once the server has the PIN (Spec 202 L9-07).
+            val result = withContext(NonCancellable) {
+                profileSyncService.setProfilePin(profileId, pin, currentPin).also {
+                    // Server reporting CurrentPinRequired means a PIN exists remotely —
+                    // reconcile local cache so we never forget it again.
+                    if (it is SetProfilePinResult.Success || it is SetProfilePinResult.CurrentPinRequired) {
+                        profileLockStateDataStore.setPinEnabled(profileId, true)
+                    }
+                }
             }
             _isPinOperationInProgress.value = false
             onComplete(result)
         }
     }
 
-    fun clearProfilePin(profileId: Int, currentPin: String? = null, onComplete: (Boolean) -> Unit) {
+    /**
+     * Removes the PIN once [pin] checks out ([verifyProfilePin]'s outcomes, so a lost connection is never
+     * reported as a wrong PIN); Unlocked = removed, Failed also when the removal itself failed.
+     */
+    fun removeProfilePin(profileId: Int, pin: String, onComplete: (PinVerifyOutcome) -> Unit) {
         if (_isPinOperationInProgress.value) return
         viewModelScope.launch {
             _isPinOperationInProgress.value = true
-            val success = profileSyncService.clearProfilePin(profileId, currentPin).isSuccess
-            if (success) {
-                profileLockStateDataStore.setPinEnabled(profileId, false)
+            val outcome = withContext(NonCancellable) {
+                val verified = pinLockouts.record(profileId, profileSyncService.verifyProfilePin(profileId, pin))
+                when {
+                    verified != PinVerifyOutcome.Unlocked -> verified
+                    profileSyncService.clearProfilePin(profileId, pin).isSuccess -> {
+                        profileLockStateDataStore.setPinEnabled(profileId, false)
+                        PinVerifyOutcome.Unlocked
+                    }
+                    else -> PinVerifyOutcome.Failed
+                }
             }
             _isPinOperationInProgress.value = false
-            onComplete(success)
+            onComplete(outcome)
         }
     }
 
@@ -415,5 +487,6 @@ class ProfileSelectionViewModel @Inject constructor(
 
     private companion object {
         const val TAG = "ProfileSelectionVM"
+        const val CATALOG_KEEP_MS = 5_000L
     }
 }

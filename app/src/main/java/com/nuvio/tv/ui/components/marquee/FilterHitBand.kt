@@ -53,6 +53,7 @@ private val BUILT_IN_PACK_STRINGS = mapOf(
     "romance" to PackStrings(R.string.content_filter_pack_romance, R.string.content_filter_pack_romance_desc),
     "reality_tv" to PackStrings(R.string.content_filter_pack_reality_tv, R.string.content_filter_pack_reality_tv_desc),
     "anime" to PackStrings(R.string.content_filter_pack_anime, R.string.content_filter_pack_anime_desc),
+    "adult_animation" to PackStrings(R.string.content_filter_pack_adult_animation, R.string.content_filter_pack_adult_animation_desc),
     "sports_awards" to PackStrings(R.string.content_filter_pack_sports_awards, R.string.content_filter_pack_sports_awards_desc),
     "gambling" to PackStrings(R.string.content_filter_pack_gambling, R.string.content_filter_pack_gambling_desc),
     "scary_kids" to PackStrings(R.string.content_filter_pack_scary_kids, R.string.content_filter_pack_scary_kids_desc)
@@ -71,18 +72,20 @@ internal data class FilterBadgeLabel(val name: String, val more: Int)
 
 /**
  * The label for [hits] (pack ids in pack order), or null when nothing hit. The first id is named by
- * [builtInName], else "My words" ([myWords]) for its id, else [ownPackNames]; an id none of them
- * names reads [unknown] (Spec 122 N4, e.g. a pack since deleted).
+ * [builtInName], else "My words" ([myWords]) or "Hidden titles" ([hiddenTitles], Spec 167 C) for
+ * their ids, else [ownPackNames]; an id none of them names reads [unknown] (Spec 122 N4, e.g. a pack
+ * since deleted).
  */
 internal fun filterBadgeLabel(
     hits: List<String>,
     builtInName: (String) -> String?,
     ownPackNames: Map<String, String>,
     myWords: String,
-    unknown: String
+    unknown: String,
+    hiddenTitles: String
 ): FilterBadgeLabel? {
     val first = hits.firstOrNull() ?: return null
-    return FilterBadgeLabel(filterPackName(first, builtInName, ownPackNames, myWords, unknown), hits.size - 1)
+    return FilterBadgeLabel(filterPackName(first, builtInName, ownPackNames, myWords, unknown, hiddenTitles), hits.size - 1)
 }
 
 /** A pack's name by id, by [filterBadgeLabel]'s rule (Detail's block names every hitting pack, 117/P8). */
@@ -91,9 +94,11 @@ internal fun filterPackName(
     builtInName: (String) -> String?,
     ownPackNames: Map<String, String>,
     myWords: String,
-    unknown: String
+    unknown: String,
+    hiddenTitles: String
 ): String = builtInName(id)
     ?: myWords.takeIf { id == ContentFilterSettings.MY_WORDS_ID }
+    ?: hiddenTitles.takeIf { id == ContentFilterSettings.HIDDEN_TITLES_ID }
     ?: ownPackNames[id]
     ?: unknown
 
@@ -112,7 +117,8 @@ internal fun FilterHitBandRow(hits: List<String>, modifier: Modifier = Modifier)
         builtInName = { id -> builtInPackNameRes(id)?.let(resources::getString) },
         ownPackNames = ownPackNames,
         myWords = stringResource(R.string.content_filter_my_words),
-        unknown = stringResource(R.string.content_filter_badge_unknown)
+        unknown = stringResource(R.string.content_filter_badge_unknown),
+        hiddenTitles = stringResource(R.string.content_filters_hidden_titles)
     ) ?: return
     val style = NuvioTheme.textStyles.chip.copy(fontSize = 10.5.sp, lineHeight = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.sp)
     Row(

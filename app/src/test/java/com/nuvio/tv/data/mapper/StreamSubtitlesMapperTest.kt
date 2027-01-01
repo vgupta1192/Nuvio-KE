@@ -2,6 +2,7 @@ package com.nuvio.tv.data.mapper
 
 import com.nuvio.tv.data.remote.dto.StreamDto
 import com.nuvio.tv.data.remote.dto.SubtitleDto
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -66,13 +67,15 @@ class StreamSubtitlesMapperTest {
         val stream = StreamDto(
             url = "https://cdn.example/movie.mkv",
             subtitles = listOf(
-                SubtitleDto(id = "a", url = "https://subs.example/a.srt", lang = "eng"),
+                SubtitleDto(id = "a", url = "https://subs.example/a.srt", lang = "eng", label = JsonPrimitive("SDH · Netflix")),
                 SubtitleDto(id = "b", url = "file:///b.srt", lang = "eng")
             )
         ).toDomain(addonName = "Torrentio", addonLogo = null)
 
         assertEquals(listOf("a"), stream.subtitles.map { it.id })
         assertEquals("Torrentio", stream.subtitles.single().addonName)
+        // Spec 162 S10 (A8 N3-16): the Stremio label rides along.
+        assertEquals("SDH · Netflix", stream.subtitles.single().label)
         assertTrue(StreamDto(url = "https://cdn.example/m.mkv").toDomain("A", null).subtitles.isEmpty())
     }
 }

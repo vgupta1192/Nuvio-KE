@@ -20,23 +20,82 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 
 /**
  * The detail page's MDBList scores (Spec 105 S4, D1/D3/D7; mockup v3 B2, C1): one `GET /{imdb|tmdb}/{movie|show}/{id}/`
  * per title with the profile's one key, through [MdbListSession] (the daily pause refuses it unsent, D5). Scores are the
- * same for every user, so answers are kept app-wide in [MdbListRatingsCache] for [MdbListRatingsCache.TTL_MS]. A title
- * with no IMDb or TMDB id, a failure, or an answer with no score gives null and nothing is kept.
+ * same for every user, so answers are kept app-wide in [MdbListRatingsCache] for [MdbListRatingsCache.TTL_MS], with the
+ * same reply's `age_rating` (Spec 190). Every answer is kept, one with no score or age too, so a title MDBList knows
+ * little about costs one call per [MdbListRatingsCache.TTL_MS]. A title with no IMDb or TMDB id, or a failure, gives
+ * null and nothing is kept.
  */
 class MdbListRatings(private val session: MdbListSession, private val cache: MdbListRatingsCache) {
 
     /** Cached scores (served while paused too), else one call. Throws what the session throws (signed out, paused, unreachable). */
-    suspend fun scores(profileId: Int, itemId: String, itemType: String): MdbListScores? {
+    suspend fun scores(profileId: Int, itemId: String, itemType: String): MdbListScores? =
+        title(profileId, itemId, itemType)?.scores?.takeIf { it.values.isNotEmpty() }
+
+    /**
+     * Spec 190: the title's `age_rating`, only for a profile with its own key (D4): without one nothing is read, the
+     * app-wide cache included. Throws what the session throws.
+     */
+    suspend fun ageRating(profileId: Int, itemId: String, itemType: String): Int? {
+        if (!ageTyped(itemType) || session.currentKey(profileId) == null) return null
+        return title(profileId, itemId, itemType)?.ageRating
+    }
+
+    /** One title's answer in [cachedAgeRatings]: a fresh cached reply's age (null = none), nothing fresh cached, or never askable. */
+    sealed interface CachedAge {
+        data class Known(val age: Int?) : CachedAge
+        data object Miss : CachedAge
+        /** An id or type MDBList cannot look up: a call would not help. */
+        data object Unavailable : CachedAge
+    }
+
+    /**
+     * Spec 190 D5: [ageRating] of each of [titles] (id to type) from the cache only, never a call. The key is read once
+     * for all of them (Spec 217 X1-05) and again at the end: null when the profile has none (D4) or it changed meanwhile.
+     */
+    suspend fun cachedAgeRatings(
+        profileId: Int,
+        titles: Collection<Pair<String, String>>
+    ): Map<Pair<String, String>, CachedAge>? {
+        val key = session.currentKey(profileId) ?: return null
+        val ages = titles.associateWith { (itemId, itemType) -> cachedAge(itemId, itemType) }
+        return ages.takeIf { session.currentKey(profileId) == key }
+    }
+
+    private suspend fun cachedAge(itemId: String, itemType: String): CachedAge {
+        if (!ageTyped(itemType)) return CachedAge.Unavailable
+        val title = lookup(itemId, itemType) ?: return CachedAge.Unavailable
+        return cache.get(title.cacheKey)?.let { CachedAge.Known(it.ageRating) } ?: CachedAge.Miss
+    }
+
+    private suspend fun title(profileId: Int, itemId: String, itemType: String): MdbListTitleRatings? {
         val title = lookup(itemId, itemType) ?: return null
         cache.get(title.cacheKey)?.let { return it }
-        val reply = session.call(profileId, MdbListRequest(MdbListHttpMethod.GET, title.path)).body
-        val scores = parseMdbListScores(reply)?.takeIf { it.values.isNotEmpty() } ?: return null
-        cache.put(title.cacheKey, scores)
-        return scores
+        val reply = try {
+            session.call(profileId, MdbListRequest(MdbListHttpMethod.GET, title.path)).body
+        } catch (e: MdbListApiException) {
+            // A title MDBList does not know is an answer too (no score, no age): kept, so it costs one call per TTL.
+            if (e.status != 404) throw e
+            cache.put(title.cacheKey, NOT_FOUND)
+            return NOT_FOUND
+        }
+        val parsed = parseMdbListTitle(reply) ?: return null
+        cache.put(title.cacheKey, parsed)
+        return parsed
+    }
+
+    private companion object {
+        val NOT_FOUND = MdbListTitleRatings(MdbListScores(emptyMap()))
+
+        /**
+         * Ages decide visibility, so only a plain `movie` or `series` asks: [lookup] sends any other type (`anime`, `tv`)
+         * to `/show/`, and a `tmdb:` id there may name a different title (TMDB film and TV ids are separate).
+         */
+        fun ageTyped(itemType: String): Boolean = itemType.trim().lowercase() in setOf("movie", "series")
     }
 
     /** A title's cache key (`movie:tt...` / `show:tmdb:...`) and request path: by IMDb id, else TMDB id, else none. */
@@ -72,19 +131,29 @@ enum class MdbListRatingSource(val max: Double, val panelName: String, val lineL
 @Serializable
 data class MdbListScores(val values: Map<MdbListRatingSource, Double>)
 
+/** One title's MDBList answer as cached: its [scores] (possibly none) and its `age_rating` (Spec 190; null = none). */
+@Serializable
+data class MdbListTitleRatings(val scores: MdbListScores, val ageRating: Int? = null)
+
 /**
  * `ratings[]` {source, value, score} as upstream NuvioTV reads it (`MDBListRatingDtos.toRatings`): popcorn/audience is
  * the Popcornmeter, myanimelist/mal MyAnimeList; Letterboxd from `score` / 20 when present (its 0-100 form), else
- * `value`. The first row per source wins; an unknown source or an out-of-range value is left out. Null for a reply
- * that is not an object with a `ratings` array.
+ * `value`. The first row per source wins; an unknown source or an out-of-range value is left out; no `ratings` array
+ * is no score. `age_rating` only as a JSON integer (a string, fraction or null is none). Null for a reply that is not
+ * an object.
  */
-internal fun parseMdbListScores(reply: String): MdbListScores? {
+internal fun parseMdbListTitle(reply: String): MdbListTitleRatings? {
     val root = try {
         mdbListJson.parseToJsonElement(reply) as? JsonObject
     } catch (_: SerializationException) {
         null
     } ?: return null
-    val rows = root["ratings"] as? JsonArray ?: return null
+    val age = (root["age_rating"] as? JsonPrimitive)?.takeIf { !it.isString && it !is JsonNull }?.intOrNull
+    return MdbListTitleRatings(parseScores(root["ratings"] as? JsonArray), age)
+}
+
+private fun parseScores(rows: JsonArray?): MdbListScores {
+    rows ?: return MdbListScores(emptyMap())
     val values = linkedMapOf<MdbListRatingSource, Double>()
     rows.forEach { element ->
         val row = element as? JsonObject ?: return@forEach
@@ -112,7 +181,8 @@ private fun JsonElement?.number(): Double? = (this as? JsonPrimitive)?.takeIf { 
 /**
  * App-wide disk cache of scores (`filesDir/mdblist_sync/ratings.json`; excluded from backups with its folder), loaded
  * once, kept in memory, saved at most every [SAVE_DELAY_MS]. Entries older than [TTL_MS] are not served and are
- * dropped on save; at most [MAX_ENTRIES] are kept (newest first). An unreadable file starts empty.
+ * dropped on save; at most [MAX_ENTRIES] are kept (newest first). An unreadable file starts empty, a pre-Spec 190 file
+ * (entries without `title`) included, and is replaced on the next save.
  */
 class MdbListRatingsCache(
     private val file: File,
@@ -121,7 +191,7 @@ class MdbListRatingsCache(
     private val nowEpochMs: () -> Long = System::currentTimeMillis
 ) {
     @Serializable
-    internal data class Entry(val scores: MdbListScores, val storedAt: Long)
+    internal data class Entry(val title: MdbListTitleRatings, val storedAt: Long)
 
     private val lock = Mutex()
     private var entries: MutableMap<String, Entry>? = null
@@ -138,13 +208,13 @@ class MdbListRatingsCache(
         }
     }
 
-    suspend fun get(key: String): MdbListScores? = lock.withLock {
+    suspend fun get(key: String): MdbListTitleRatings? = lock.withLock {
         val entry = loaded()[key] ?: return@withLock null
-        entry.scores.takeIf { entry.isFresh(nowEpochMs()) }
+        entry.title.takeIf { entry.isFresh(nowEpochMs()) }
     }
 
-    suspend fun put(key: String, scores: MdbListScores) {
-        lock.withLock { loaded()[key] = Entry(scores, nowEpochMs()) }
+    suspend fun put(key: String, title: MdbListTitleRatings) {
+        lock.withLock { loaded()[key] = Entry(title, nowEpochMs()) }
         saves.trySend(Unit)
     }
 

@@ -17,7 +17,8 @@ internal const val LOCAL_LIBRARY_LIST_KEY = "local"
 
 enum class MoreLikeThisSource {
     TMDB,
-    SIMKL
+    SIMKL,
+    WETRAKR
 }
 
 data class MetaDetailsUiState(
@@ -47,10 +48,12 @@ data class MetaDetailsUiState(
     val pickerPending: Boolean = false,
     val pickerError: String? = null,
     val defaultLibraryTogglePending: Boolean = false,
-    /** Spec 106 F1-F2: the Simkl list picker (or its F1b confirm) while open. */
+    /** Spec 106 F1-F2: the Simkl or WeTrakr (Spec 166 W2b) list picker (or its F1b confirm) while open. */
     val simklPicker: SimklListPickerUi? = null,
     /** Spec 105 S3b: MDBList's chip, Lists button and panel (C1-C3). */
     val mdbList: DetailMdbListUi = DetailMdbListUi(),
+    /** Spec 166 W3d: WeTrakr's side of the Lists button and panel (F4/F5). */
+    val weTrakrLists: DetailWeTrakrListsUi = DetailWeTrakrListsUi(),
     /** Spec 105 S4: MDBList's ratings line (C1). */
     val mdbListRatings: DetailMdbListRatingsUi = DetailMdbListRatingsUi(),
     val isMovieWatched: Boolean = false,
@@ -71,13 +74,17 @@ data class MetaDetailsUiState(
     val episodeRatingsError: String? = null,
     val userMessage: String? = null,
     val userMessageIsError: Boolean = false,
+    /** Spec 166 F5: a refusal that changed nothing (a plan limit): the toast in amber. */
+    val userMessageIsWarning: Boolean = false,
     val about: DetailAboutExtras = DetailAboutExtras(),
     /** Spec 64: the active profile's rating limit, read at each load start; null = no limit. */
     val ratingLimit: ActiveRatingLimit? = null,
     /** Spec 64 D13: set instead of [meta] when the title is outside [ratingLimit]. */
     val ratingBlock: DetailRatingBlock? = null,
     /** Spec 117 P8: set instead of [meta] when the content filters hide the title or could not check it. */
-    val filterBlock: DetailFilterBlock? = null
+    val filterBlock: DetailFilterBlock? = null,
+    /** The content filters can still hide the title being loaded: from each load's start until they are read, and after that while they filter. */
+    val filterMayHide: Boolean = true
 )
 
 /** What the About sheet loads when it first opens (Spec 26g); [metaId] names the title it is for. */
@@ -116,13 +123,16 @@ sealed class MetaDetailsEvent {
     data object OnSimklRemoveConfirmed : MetaDetailsEvent()
     data object OnSimklRemoveCancelled : MetaDetailsEvent()
     data object OnSimklPickerDismiss : MetaDetailsEvent()
-    data object OnMdbListListsClick : MetaDetailsEvent()
+    data object OnListsClick : MetaDetailsEvent()
     data class OnMdbListRowToggled(val rowId: Long) : MetaDetailsEvent()
-    data object OnMdbListPanelDismiss : MetaDetailsEvent()
+    data class OnWeTrakrListToggled(val listId: Long) : MetaDetailsEvent()
+    data object OnListsPanelDismiss : MetaDetailsEvent()
     data object OnClearMessage : MetaDetailsEvent()
     data object OnLifecyclePause : MetaDetailsEvent()
     data object OnLifecycleResume : MetaDetailsEvent()
     data object OnAboutOpened : MetaDetailsEvent()
+    /** The artwork panel (Spec 211) opened or closed: no trailer starts under it. */
+    data class OnArtworkPanel(val open: Boolean) : MetaDetailsEvent()
     /** OK on a cast member or studio under a rating limit (Spec 64 D12): the toast, no page. */
     data object OnRatingLimitedLink : MetaDetailsEvent()
 }

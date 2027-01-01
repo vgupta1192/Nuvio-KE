@@ -27,10 +27,12 @@ data class ScoutRatingEntry(
     val tmdbId: Int? = null
 ) {
     /** This title's keys: its page id's, plus the stored IMDb and TMDB ids'. */
-    val keys: Set<String>
-        get() = scoutContentKeys(contentId, tv) + scoutContentKeys(imdbId.orEmpty(), tv) +
-            listOfNotNull(tmdbId?.let { scoutKey(it, tv) })
+    val keys: Set<String> get() = scoutTitleKeys(contentId, tv, imdbId, tmdbId)
 }
+
+/** The keys of one title known by [contentId], [imdbId] and [tmdbId]: each id's [scoutContentKeys], the TMDB one typed. */
+fun scoutTitleKeys(contentId: String, tv: Boolean, imdbId: String?, tmdbId: Int?): Set<String> =
+    scoutContentKeys(contentId, tv) + scoutContentKeys(imdbId.orEmpty(), tv) + listOfNotNull(tmdbId?.let { scoutKey(it, tv) })
 
 /**
  * What a content id says without a request: itself (per type: `tmdb:1` names a film and a show), an IMDb key
@@ -56,6 +58,16 @@ internal fun scoutBaseId(contentId: String): String =
 /** The rating whose keys meet [keys], or null; one title never holds two ratings ([scoutRatingsWith]). */
 fun List<ScoutRatingEntry>.ratingFor(keys: Set<String>): ScoutRatingEntry? =
     if (keys.isEmpty()) null else firstOrNull { entry -> entry.keys.any { it in keys } }
+
+/**
+ * [items] by every key of theirs, the first one of a key kept: a lookup per history title without a scan (a tracker
+ * can bring hundreds of ratings).
+ */
+internal fun <T> scoutKeyIndex(items: List<T>, keys: (T) -> Set<String>): Map<String, T> {
+    val index = HashMap<String, T>()
+    items.forEach { item -> keys(item).forEach { index.putIfAbsent(it, item) } }
+    return index
+}
 
 /**
  * [current] with the title of [keys] rated [entry], or unrated when [entry] is null: every stored rating meeting

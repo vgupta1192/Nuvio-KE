@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.media3.common.C
 import com.nuvio.tv.core.player.PlayerRuntimeController
+import com.nuvio.tv.core.player.PlayerSubtitleUtils
 import com.nuvio.tv.core.player.SubtitleSyncCue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -75,8 +76,6 @@ internal object AutomaticSubtitleSync {
 
     private const val LIVE_REFERENCE_WAIT_MS = 12_000L
     private const val SPARSE_LIVE_REFERENCE_WAIT_MS = 60_000L
-    private const val MIN_SPARSE_LIVE_REFERENCE_CUES = 8
-    private const val MIN_SPARSE_LIVE_REFERENCE_SPAN_MS = 30_000L
     private const val LIVE_REFERENCE_POLL_MS = 500L
     private const val MIN_LIVE_REFERENCE_CUES = 20
     private const val MIN_LIVE_REFERENCE_SPAN_RATIO = 0.80
@@ -207,7 +206,7 @@ internal object AutomaticSubtitleSync {
                     .filter { it.url.isNotBlank() && it.url != selectedSubtitleUrl }
                     .filter { candidate ->
                         language.isNullOrBlank() ||
-                            SubtitleLanguageMatching.matchesLanguageCode(
+                            PlayerSubtitleUtils.matchesLanguageCode(
                                 candidate.language,
                                 language,
                             )
@@ -318,7 +317,7 @@ internal object AutomaticSubtitleSync {
                     .filter { it.url.isNotBlank() && it.url != selectedSubtitleUrl }
                     .filter { candidate ->
                         language.isNullOrBlank() ||
-                            SubtitleLanguageMatching.matchesLanguageCode(
+                            PlayerSubtitleUtils.matchesLanguageCode(
                                 candidate.language,
                                 language,
                             )
@@ -1113,8 +1112,10 @@ internal object AutomaticSubtitleSync {
 
             val resolvedWinningFamily = winningFamily
             val resolvedWinningMatch = winningMatch
+            // Members share one timing: keep the subtitle the viewer or the picker chose when it is among them.
             val winningMember =
-                resolvedWinningFamily.members.minByOrNull { it.index }
+                resolvedWinningFamily.members.firstOrNull { it.candidate.url == selectedSubtitleUrl }
+                    ?: resolvedWinningFamily.members.minByOrNull { it.index }
                     ?: resolvedWinningFamily.representative
             val memberMatch =
                 if (winningMember === resolvedWinningFamily.representative) {
@@ -1570,10 +1571,7 @@ internal object AutomaticSubtitleSync {
             val sparseReady = if (allowSparseLiveReference) {
                 orderReferenceProfiles(
                     prepared.asSequence()
-                        .filter { track ->
-                            track.cues.size >= MIN_SPARSE_LIVE_REFERENCE_CUES &&
-                                referenceSpanMs(track.cues) >= MIN_SPARSE_LIVE_REFERENCE_SPAN_MS
-                        }
+                        .filter { track -> AutoSyncSampledReferenceAligner.isUsableReference(track.cues) }
                         .map { track -> buildReferenceProfile(track.copy(sampled = true)) }
                         .filter { profile -> profile.fullDialogue }
                         .toList(),
@@ -2023,7 +2021,7 @@ internal data class AutoSyncResolvedTimeline(
     val subtitleHeaders: Map<String, String>,
     val subtitleBody: String?,
     val timeline: AutoSyncTimelineRetimeResult,
-    /** Applied before on this stream: the viewer's own delay since then is kept, not reset. */
+    /** Applied before on this stream: a delay the viewer has set since then is kept, not reset. */
     val reused: Boolean = false,
 )
 

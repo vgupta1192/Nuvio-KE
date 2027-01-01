@@ -1,6 +1,8 @@
 package com.nuvio.tv.ui.screens.home
 
 import com.nuvio.tv.core.sync.HomeCatalogOrdering
+import com.nuvio.tv.data.mdblist.MDBLIST_HOME_ADDON_ID
+import com.nuvio.tv.data.wetrakr.WETRAKR_HOME_ADDON_ID
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.CatalogDescriptor
 import com.nuvio.tv.domain.model.CatalogRow
@@ -65,10 +67,10 @@ internal fun homeCatalogLoadSignature(addons: List<Addon>, disabledKeys: Set<Str
         }
         .sorted()
         .joinToString(separator = ",")
-    // MDBList rows (Spec 105 S5b1) are not addon catalogs: hiding one loads nothing.
+    // Tracker list rows (MDBList's, Spec 105 S5b1; WeTrakr's, Spec 166 W3e) are not addon catalogs: hiding one loads nothing.
     val disabledSignature = disabledKeys
         .asSequence()
-        .filterNot(HomeCatalogOrdering::isMdbListKey)
+        .filterNot(HomeCatalogOrdering::isTrackerListKey)
         .sorted()
         .joinToString(separator = ",")
     return "$addonCatalogSignature::$disabledSignature"
@@ -107,12 +109,12 @@ internal fun <T> splitEagerLazy(
 }
 
 /**
- * Catalog-row publish debounce: 150 ms for the first render (batches near-simultaneous arrivals
- * into one heavy pass), then by catalog loads still pending (placeholders are already visible, so
- * bulk loading batches harder), 80 ms when idle.
+ * Catalog-row publish debounce, by catalog loads still pending: while no loaded row was published yet
+ * ([noRowsYet]) 150 ms (batches near-simultaneous arrivals into one heavy pass), later longer
+ * (placeholders are already visible, so bulk loading batches harder), 80 ms when idle.
  */
-internal fun catalogUpdateDebounceMs(firstRender: Boolean, pending: Int): Long = when {
-    firstRender -> 150L
+internal fun catalogUpdateDebounceMs(noRowsYet: Boolean, pending: Int): Long = when {
+    noRowsYet && pending > 0 -> 150L
     pending > 8 -> 300L
     pending > 3 -> 250L
     pending > 0 -> 200L
@@ -204,9 +206,9 @@ internal fun HomeViewModel.relabelCatalogAddonNames(addons: List<Addon>): Boolea
         relabelAddonNames(catalogsMap, placeholderDescriptors, addonDisplayNames(addons))
     }
 
-/** Any addon catalog row loaded (MDBList rows, kept across loads, do not count: Spec 105 S5b1). */
+/** Any addon catalog row loaded (tracker list rows, kept across loads, do not count: Spec 105 S5b1). */
 internal fun HomeViewModel.hasAnyCatalogRows(): Boolean = synchronized(catalogStateLock) {
-    catalogsMap.keys.any { !HomeCatalogOrdering.isMdbListKey(it) }
+    catalogsMap.keys.any { !HomeCatalogOrdering.isTrackerListKey(it) }
 }
 
 internal fun HomeViewModel.isCatalogOrderEmpty(): Boolean = synchronized(catalogStateLock) {
@@ -249,15 +251,15 @@ internal inline fun HomeViewModel.updateCatalogRow(
     }
 }
 
-/** Clears the addon catalogs' data; MDBList rows stay (not loaded by catalog loads, see [pruneCatalogRows]). */
+/** Clears the addon catalogs' data; tracker list rows stay (not loaded by catalog loads, see [pruneCatalogRows]). */
 internal fun HomeViewModel.clearCatalogData() {
     synchronized(catalogStateLock) {
-        val mdbListRows = catalogsMap.filterKeys(HomeCatalogOrdering::isMdbListKey)
+        val trackerListRows = catalogsMap.filterKeys(HomeCatalogOrdering::isTrackerListKey)
         catalogsMap.clear()
         catalogItemKeyIndex.clear()
         pendingLazyCatalogs.clear()
         placeholderDescriptors.clear()
-        mdbListRows.forEach { (key, row) ->
+        trackerListRows.forEach { (key, row) ->
             catalogsMap[key] = row
             reindexCatalogRow(key, null, row)
         }
@@ -266,14 +268,14 @@ internal fun HomeViewModel.clearCatalogData() {
 }
 
 /**
- * Drops loaded rows whose key is not in [HomeViewModel.catalogOrder]. MDBList rows stay: their rows come and go with
- * MdbListHomeRows ([applyMdbListRowsPipeline]), and a hidden one must be there again when shown.
+ * Drops loaded rows whose key is not in [HomeViewModel.catalogOrder]. Tracker list rows stay: their rows come and go
+ * with their tracker's reader ([applyTrackerListRowsPipeline]), and a hidden one must be there again when shown.
  */
 internal fun HomeViewModel.pruneCatalogRows() {
     synchronized(catalogStateLock) {
         val orderedKeys = catalogOrder.toHashSet()
         catalogsMap.keys
-            .filter { it !in orderedKeys && !HomeCatalogOrdering.isMdbListKey(it) }
+            .filter { it !in orderedKeys && !HomeCatalogOrdering.isTrackerListKey(it) }
             .forEach { key -> reindexCatalogRow(key, catalogsMap.remove(key), null) }
     }
 }
@@ -327,7 +329,8 @@ internal fun HomeViewModel.rebuildCatalogOrder(addons: List<Addon>) {
     val order = resolveHomeCatalogOrder(
         defaultOrder = buildDefaultCatalogOrder(addons),
         collectionKeys = collectionsCache.map { "collection_${it.id}" },
-        mdbListKeys = mdbListKeys,
+        mdbListKeys = trackerListKeys[MDBLIST_HOME_ADDON_ID].orEmpty(),
+        weTrakrKeys = trackerListKeys[WETRAKR_HOME_ADDON_ID].orEmpty(),
         savedOrderKeys = homeCatalogOrderKeys,
         disabledKeys = disabledHomeCatalogKeys,
         followAddonsOrder = followAddonsOrderEnabled,
@@ -341,10 +344,12 @@ internal fun HomeViewModel.rebuildCatalogOrder(addons: List<Addon>) {
 
 /**
  * Home's row keys in order: addon catalogs ([defaultOrder], manifest order, disabled ones already out) and free rows
- * (collections, then MDBList's shown keys; Spec 105 S5b1). MDBList keys not saved yet are admitted first, those past 10
+ * (collections, then the tracker lists' shown keys; Spec 105 S5b1, Spec 166 W3e). MDBList keys not saved yet are admitted first, those past 10
  * at once hidden ([HomeCatalogOrdering.admitMdbListKeys]; the same rule MdbListHomeRows stores), so the order is right
- * before the stored admission lands and on a read-only profile, where it never does. Hidden MDBList keys are left out
- * like disabled catalogs; disabled collections stay and are skipped when drawn.
+ * before the stored admission lands and on a read-only profile, where it never does. WeTrakr's keys ([weTrakrKeys],
+ * Spec 166 W3e) are admitted after MDBList's, on their own (each tracker's first 10 show), so new WeTrakr keys go in
+ * front of new MDBList keys until the stored order (each tracker's admission as it lands) takes over. Hidden tracker list
+ * keys are left out like disabled catalogs; disabled collections stay and are skipped when drawn.
  *
  * Follow mode: addon catalogs keep manifest order, free rows their slot relative to the saved order, normalized so none
  * sits mid-block. Otherwise: the saved order, then unsaved catalogs, then unsaved free rows.
@@ -356,12 +361,17 @@ internal fun resolveHomeCatalogOrder(
     savedOrderKeys: List<String>,
     disabledKeys: Set<String>,
     followAddonsOrder: Boolean,
-    addonKeyToOwner: Map<String, String>
+    addonKeyToOwner: Map<String, String>,
+    weTrakrKeys: List<String> = emptyList()
 ): List<String> {
-    val admission = HomeCatalogOrdering.admitMdbListKeys(savedOrderKeys, disabledKeys, mdbListKeys)
-    val savedOrder = admission?.orderKeys ?: savedOrderKeys
-    val hidden = admission?.disabledKeys ?: disabledKeys
-    val freeKeys = collectionKeys + mdbListKeys.filterNot { it in hidden }
+    var savedOrder = savedOrderKeys
+    var hidden = disabledKeys
+    for (keys in listOf(mdbListKeys, weTrakrKeys)) {
+        val admission = HomeCatalogOrdering.admitMdbListKeys(savedOrder, hidden, keys) ?: continue
+        savedOrder = admission.orderKeys
+        hidden = admission.disabledKeys
+    }
+    val freeKeys = collectionKeys + (mdbListKeys + weTrakrKeys).filterNot { it in hidden }
     val allAvailable = (defaultOrder + freeKeys).toSet()
     val savedValid = savedOrder
         .asSequence()

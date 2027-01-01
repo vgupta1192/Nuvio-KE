@@ -388,4 +388,74 @@ class LiveTuneLadderTest {
             assertEquals(LiveFailure(FailureKind.DRM, drm = DrmFailure.NOT_ACCEPTED) to false, LiveTuneLadder.classify(playbackError(code)))
         }
     }
+
+    @Test
+    fun `a play of half a minute marks the tune as watched, a shorter one does not (Spec 220 L13-03)`() {
+        val ladder = LiveTuneLadder(1, 0L)
+        ladder.start(0L)
+        ladder.onReady(1 * s)
+        assertEquals(LadderAction.Reload, ladder.onError(network, false, 30 * s).action)
+        assertFalse(ladder.sustainedPlay)
+        ladder.onReady(31 * s)
+        // The provider goes away: a reload, then the channel gives up, still marked as watched.
+        assertEquals(LadderAction.Reload, ladder.onError(network, false, 100 * s).action)
+        assertEquals(LadderAction.Unavailable(network), ladder.onError(network, false, 102 * s).action)
+        assertTrue(ladder.sustainedPlay)
+    }
+
+    @Test
+    fun `a dead backup stream does not hide the watched one's outage (Spec 220 L13-03)`() {
+        val down = LiveFailure(FailureKind.NETWORK, 503)
+        val ladder = LiveTuneLadder(2, 0L)
+        ladder.start(0L)
+        ladder.onReady(1 * s)
+        assertEquals(LadderAction.Reload, ladder.onError(down, false, 100 * s).action)
+        assertEquals(LadderAction.Play(1), ladder.onError(down, false, 102 * s).action)
+        assertEquals(LadderAction.Unavailable(dead), ladder.onError(dead, false, 103 * s).action)
+        assertTrue(ladder.sawOutage)
+        assertEquals(0, LiveRetune.next(ladder.sustainedPlay, last = null, ladder.sawOutage, dead))
+
+        // Refusals alone never re-tune, also after a stall the channel recovered from.
+        val refusedOnly = LiveTuneLadder(1, 0L)
+        refusedOnly.start(0L)
+        refusedOnly.onReady(1 * s)
+        refusedOnly.onBuffering(40 * s)
+        assertEquals(LadderAction.Reload, refusedOnly.onTick(50 * s).action)
+        refusedOnly.onReady(51 * s)
+        val refusal = LiveFailure(FailureKind.NETWORK, 403) // an Xtream panel's, Spec 90 L5
+        refusedOnly.onError(refusal, false, 100 * s)
+        refusedOnly.onError(refusal, false, 102 * s)
+        assertTrue(refusedOnly.isDone)
+        assertNull(LiveRetune.next(refusedOnly.sustainedPlay, last = null, refusedOnly.sawOutage, refusal))
+    }
+
+    @Test
+    fun `a watched channel is tuned again a bounded number of times, a tune that never played is not (Spec 220 L13-03)`() {
+        assertEquals(0, LiveRetune.next(sustained = true, last = null, outage = true, network))
+        assertNull(LiveRetune.next(sustained = false, last = null, outage = true, network))
+        assertEquals(
+            (1 until LiveRetune.MAX_ATTEMPTS).toList(),
+            generateSequence(0) { LiveRetune.next(sustained = false, last = it, outage = true, network) }.drop(1).toList()
+        )
+        // Watched again after a re-tune: the count starts over.
+        assertEquals(0, LiveRetune.next(sustained = true, last = 7, outage = true, network))
+    }
+
+    @Test
+    fun `a refusal ends the re-tunes, a starting server's 404 does not (Spec 220 L13-03)`() {
+        assertTrue(LiveRetune.isOutage(network))
+        assertTrue(LiveRetune.isOutage(LiveFailure(FailureKind.NETWORK, 503)))
+        assertTrue(LiveRetune.isOutage(LiveFailure(FailureKind.STALL)))
+        for (refused in listOf(
+            LiveFailure(FailureKind.NETWORK, 403),
+            LiveFailure(FailureKind.BLOCKED, 403),
+            LiveFailure(FailureKind.DRM, drm = DrmFailure.REFUSED)
+        )) {
+            assertFalse(LiveRetune.isOutage(refused))
+            assertNull(LiveRetune.next(sustained = true, last = null, outage = false, refused))
+            assertNull(LiveRetune.next(sustained = false, last = 2, outage = false, refused))
+        }
+        assertNull(LiveRetune.next(sustained = true, last = null, outage = false, dead))
+        assertEquals(3, LiveRetune.next(sustained = false, last = 2, outage = false, dead))
+    }
 }

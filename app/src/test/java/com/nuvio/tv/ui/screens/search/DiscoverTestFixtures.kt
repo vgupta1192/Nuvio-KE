@@ -13,6 +13,7 @@ import com.nuvio.tv.domain.repository.CatalogRepository
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.sync.Semaphore
 
 /**
  * Fakes shared by DiscoverViewModelTest and SearchViewModelDiscoverTest. A non-null [addonsGate]
@@ -58,7 +59,8 @@ internal class RecordingCatalogRepository(
         skipStep: Int,
         extraArgs: Map<String, String>,
         supportsSkip: Boolean,
-        packGate: Boolean
+        packGate: Boolean,
+        networkLimit: Semaphore?
     ): Flow<NetworkResult<CatalogRow>> = flow {
         requests += DiscoverRequest(catalogId, skip, extraArgs)
         emit(NetworkResult.Loading)

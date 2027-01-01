@@ -4,7 +4,6 @@ import com.nuvio.tv.core.tracking.FakeScrobbler
 import com.nuvio.tv.core.tracking.FakeTrackingProvider
 import com.nuvio.tv.core.tracking.TrackingProviderId
 import com.nuvio.tv.core.tracking.TrackingProviderRegistry
-import com.nuvio.tv.core.tracking.TrackingScrobbleCoordinator
 import com.nuvio.tv.core.tracking.TrackingSeekScrobblePolicy
 import com.nuvio.tv.core.tracking.TRACKING_WRITE_TIMEOUT_MS
 import com.nuvio.tv.core.tracking.TrackingScrobbleAction
@@ -13,7 +12,9 @@ import com.nuvio.tv.core.tracking.TrackingScrobbleAction.START
 import com.nuvio.tv.core.tracking.TrackingScrobbleAction.STOP
 import com.nuvio.tv.core.tracking.TrackingScrobbleEvent
 import com.nuvio.tv.core.tracking.TrackingScrobbler
+import com.nuvio.tv.core.tracking.scrobbleCoordinator
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,6 +24,7 @@ import org.junit.Test
 
 /** Spec 104 S2e: the player scrobble hook's state machine, snapshot rules and send queue. */
 class PlayerTrackingScrobbleTest {
+    private val activeProfile = MutableStateFlow(1)
 
     private val minute = 60_000L
     private val hour = 60 * minute
@@ -228,7 +230,7 @@ class PlayerTrackingScrobbleTest {
             )
         )
         var clock = 0L
-        val session = PlayerTrackingScrobbleSession(PlayerScrobbleQueue(TrackingScrobbleCoordinator(registry), backgroundScope)) { clock }
+        val session = PlayerTrackingScrobbleSession(PlayerScrobbleQueue(scrobbleCoordinator(registry), activeProfile, backgroundScope)) { clock }
 
         session.observe(PlayerScrobbleInput(film(12 * minute), playing = true, playIntent = true, ended = false))
         clock += 1_000
@@ -254,7 +256,7 @@ class PlayerTrackingScrobbleTest {
                 FakeTrackingProvider(TrackingProviderId.MDBLIST, connected = true, scrobbler = hanging)
             )
         )
-        val session = PlayerTrackingScrobbleSession(PlayerScrobbleQueue(TrackingScrobbleCoordinator(registry), backgroundScope)) { 0L }
+        val session = PlayerTrackingScrobbleSession(PlayerScrobbleQueue(scrobbleCoordinator(registry), activeProfile, backgroundScope)) { 0L }
         session.observe(PlayerScrobbleInput(film(12 * minute), playing = true, playIntent = true, ended = false))
         session.observe(PlayerScrobbleInput(film(12 * minute), playing = false, playIntent = false, ended = false))
         testScheduler.runCurrent()
@@ -269,7 +271,7 @@ class PlayerTrackingScrobbleTest {
     fun `a closed screen's stop goes out before the next screen's start, even behind a hung tracker`() = runTest {
         val hanging = HangingScrobbler(TrackingProviderId.MDBLIST)
         val registry = TrackingProviderRegistry(setOf(FakeTrackingProvider(TrackingProviderId.MDBLIST, connected = true, scrobbler = hanging)))
-        val queue = PlayerScrobbleQueue(TrackingScrobbleCoordinator(registry), backgroundScope)
+        val queue = PlayerScrobbleQueue(scrobbleCoordinator(registry), activeProfile, backgroundScope)
         val first = PlayerTrackingScrobbleSession(queue) { 0L }
         first.observe(PlayerScrobbleInput(film(12 * minute), playing = true, playIntent = true, ended = false))
         testScheduler.runCurrent()
@@ -279,6 +281,23 @@ class PlayerTrackingScrobbleTest {
         testScheduler.advanceTimeBy(TRACKING_WRITE_TIMEOUT_MS + 1)
         testScheduler.runCurrent()
         assertEquals(listOf(START to 10, STOP to 10, START to 50), hanging.calls)
+    }
+
+    @Test
+    fun `a stop made or sent after the active profile changed goes to the profile that played`() = runTest {
+        // Its start hangs, so the stop waits in the queue until after the switch.
+        val hanging = HangingScrobbler(TrackingProviderId.MDBLIST)
+        val registry = TrackingProviderRegistry(setOf(FakeTrackingProvider(TrackingProviderId.MDBLIST, connected = true, scrobbler = hanging)))
+        val session = PlayerTrackingScrobbleSession(PlayerScrobbleQueue(scrobbleCoordinator(registry), activeProfile, backgroundScope)) { 0L }
+        session.observe(PlayerScrobbleInput(film(12 * minute), playing = true, playIntent = true, ended = false))
+        testScheduler.runCurrent()
+        // A sync removed the playing profile: another one is active before the screen closes.
+        activeProfile.value = 2
+        session.exit()
+        testScheduler.advanceTimeBy(TRACKING_WRITE_TIMEOUT_MS + 1)
+        testScheduler.runCurrent()
+        assertEquals(listOf(START to 10, STOP to 10), hanging.calls)
+        assertEquals(listOf(1, 1), hanging.profileIds)
     }
 
     @Test
@@ -350,11 +369,11 @@ class PlayerTrackingScrobbleTest {
     }
 
     @Test
-    fun `a build with no tracker gets no session`() {
+    fun `a build with no tracker gets no session`() = runTest {
         assertNull(
             PlayerTrackingScrobbleSession.createIfTrackers(
                 TrackingProviderRegistry(emptySet()),
-                PlayerScrobbleQueue(TrackingScrobbleCoordinator(TrackingProviderRegistry(emptySet())))
+                PlayerScrobbleQueue(scrobbleCoordinator(TrackingProviderRegistry(emptySet())), activeProfile, backgroundScope)
             )
         )
     }
@@ -365,9 +384,11 @@ private class HangingScrobbler(override val providerId: TrackingProviderId) : Tr
     override val seekScrobblePolicy = TrackingSeekScrobblePolicy.NONE
     override val stopsWhenLeftPaused = false
     val calls = mutableListOf<Pair<TrackingScrobbleAction, Int>>()
+    val profileIds = mutableListOf<Int>()
 
-    override suspend fun scrobble(action: TrackingScrobbleAction, event: TrackingScrobbleEvent) {
+    override suspend fun scrobble(profileId: Int, action: TrackingScrobbleAction, event: TrackingScrobbleEvent) {
         calls += action to event.progressPercent.toInt()
+        profileIds += profileId
         if (calls.size == 1) awaitCancellation()
     }
 }

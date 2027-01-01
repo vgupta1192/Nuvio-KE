@@ -5,6 +5,9 @@ import com.nuvio.tv.domain.model.ReleaseEncode
 import com.nuvio.tv.domain.model.ReleaseQuality
 import com.nuvio.tv.domain.model.ReleaseResolution
 import com.nuvio.tv.domain.model.Stream
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 
 /*
@@ -40,8 +43,9 @@ typealias StreamFacetValues = Map<FacetGroup, Set<String>>
  * [stream]'s keys per group, from [ReleaseFactsParser.factsFor]. A row naming no HDR format is SDR
  * (release names state HDR, never SDR), so HDR has no unknown key.
  */
-fun streamFacetValues(stream: Stream): StreamFacetValues {
-    val facts = ReleaseFactsParser.factsFor(stream)
+fun streamFacetValues(stream: Stream): StreamFacetValues = ReleaseFactsMemo.entryFor(stream).facets
+
+private fun facetValuesOf(facts: ReleaseFacts): StreamFacetValues {
     fun <E : Enum<E>> keysOf(values: Collection<E>, unknown: E): Set<String> =
         values.filter { it != unknown }.mapTo(LinkedHashSet()) { it.name }.ifEmpty { setOf(FacetKeys.UNKNOWN) }
     val hdr = buildSet {
@@ -58,21 +62,64 @@ fun streamFacetValues(stream: Stream): StreamFacetValues {
 }
 
 /**
- * [streamFacetValues] kept across derives (Spec 65 S7): under a filter every list update reads
- * each row's values again, and so does the filters sheet at each switch. Keyed by the stream
- * itself, so a row that a badge pass rewrites is read again; bounded, least recently used out
- * first. Read from the main thread (a derive) and a worker (the sheet).
+ * One parse per stream (Spec 169 P1): its [ReleaseFacts] and, on first read, its facet values,
+ * shared by the hidden set, filters, rows, auto-play rank and the filters sheet. Keyed by the
+ * stream without its badges (D1): the facts read every other field and no badge, and a badge
+ * pass rewrites only badges, so a badged row keeps its entry. Bounded, least recently used out
+ * first. Read from Main (a derive, a row) and workers (the warm, the sheet); a parse runs outside
+ * the lock, so two threads may parse one stream at once: the first entry stored is kept and both
+ * get it.
  */
-object StreamFacetMemo {
+object ReleaseFactsMemo {
     private const val CAPACITY = 2000
-    private val values = object : LinkedHashMap<Stream, StreamFacetValues>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Stream, StreamFacetValues>): Boolean =
-            size > CAPACITY
+    private const val WARM_WORKERS = 4
+
+    class Entry internal constructor(val facts: ReleaseFacts) {
+        val facets: StreamFacetValues by lazy(LazyThreadSafetyMode.PUBLICATION) { facetValuesOf(facts) }
     }
 
-    @Synchronized
-    fun valuesOf(stream: Stream): StreamFacetValues =
-        values[stream] ?: streamFacetValues(stream).also { values[stream] = it }
+    private val entries = object : LinkedHashMap<Stream, Entry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Stream, Entry>): Boolean = size > CAPACITY
+    }
+
+    private fun keyOf(stream: Stream): Stream = if (stream.badges.isEmpty()) stream else stream.copy(badges = emptyList())
+
+    fun entryFor(stream: Stream): Entry {
+        val key = keyOf(stream)
+        synchronized(this) { entries[key] }?.let { return it }
+        val parsed = Entry(ReleaseFactsParser.parseFacts(stream))
+        return synchronized(this) { entries.getOrPut(key) { parsed } }
+    }
+
+    /** The memoized facts, or null without parsing. */
+    fun cachedFacts(stream: Stream): ReleaseFacts? {
+        val key = keyOf(stream)
+        return synchronized(this) { entries[key] }?.facts
+    }
+
+    /**
+     * Parses every stream not memoized yet, split across up to [WARM_WORKERS] coroutines of the
+     * caller's dispatcher (the Stream screen's Default, D3); cancellable between streams. Split by
+     * stride, so every worker starts at the top of the list, the rows Main shows first.
+     */
+    suspend fun warm(streams: List<Stream>): Unit = coroutineScope {
+        val missing = streams.filter { cachedFacts(it) == null }
+        if (missing.isEmpty()) return@coroutineScope
+        val workers = Runtime.getRuntime().availableProcessors().coerceIn(1, WARM_WORKERS)
+        repeat(workers) { w ->
+            launch {
+                for (i in w until missing.size step workers) {
+                    ensureActive()
+                    entryFor(missing[i])
+                }
+            }
+        }
+    }
+}
+
+/** [streamFacetValues] under the name its callers use (Spec 65 S7). */
+object StreamFacetMemo {
+    fun valuesOf(stream: Stream): StreamFacetValues = streamFacetValues(stream)
 }
 
 /**

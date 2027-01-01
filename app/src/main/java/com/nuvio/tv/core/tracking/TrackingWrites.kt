@@ -12,9 +12,13 @@ enum class TrackingSeekScrobblePolicy {
     STOP_AND_RESTART
 }
 
-/** A tracker's own list a title can sit in (Simkl's statuses), in Simkl's order: the Library shelves them so (Spec 106 G1). */
+/**
+ * A tracker's own list a title can sit in (Simkl's statuses, Simkl's wire values), in Simkl's order with WeTrakr's Waiting
+ * after Watching: the Library shelves them so (Spec 106 G1, Spec 166 G1). Simkl has no Waiting: its picker never offers it.
+ */
 enum class TrackingListStatus(val wireValue: String) {
     WATCHING("watching"),
+    WAITING("waiting"),
     PLAN_TO_WATCH("plantowatch"),
     ON_HOLD("hold"),
     COMPLETED("completed"),
@@ -96,5 +100,6 @@ interface TrackingScrobbler {
     val stopsWhenLeftPaused: Boolean
         get() = false
 
-    suspend fun scrobble(action: TrackingScrobbleAction, event: TrackingScrobbleEvent)
+    /** [profileId]: who played it. A queued play may be sent after another profile became active (Spec 201 L16-09). */
+    suspend fun scrobble(profileId: Int, action: TrackingScrobbleAction, event: TrackingScrobbleEvent)
 }

@@ -35,6 +35,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.keepScreenOn
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -47,6 +48,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
@@ -63,7 +66,8 @@ import com.nuvio.tv.ui.theme.NuvioTheme
 /**
  * Manage from phone (Spec 31, Q6): the phone-QR session's overlays, shared by the Content &
  * Discovery pane and the Addon Manager. While [viewModel] serves the phone page it shows the QR,
- * with the pending-changes confirm on top; the server stops when the host leaves composition.
+ * with the pending-changes confirm on top; the server stops when the host leaves composition, on Home or sleep
+ * (ON_STOP) and at the session's time limit.
  * Start a session with [AddonManagerViewModel.startQrMode]; a failed start arrives as a transient
  * error message, which the caller shows.
  */
@@ -74,6 +78,7 @@ internal fun PhoneManageHost(viewModel: AddonManagerViewModel) {
     DisposableEffect(viewModel) {
         onDispose { viewModel.stopQrMode() }
     }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { viewModel.stopQrMode() }
 
     if (uiState.isQrModeActive) {
         val instruction = stringResource(
@@ -83,19 +88,28 @@ internal fun PhoneManageHost(viewModel: AddonManagerViewModel) {
                 R.string.addon_qr_scan_instruction
             }
         )
-        Popup(popupPositionProvider = WindowTopLeft, properties = PopupProperties(focusable = true)) {
+        Popup(
+            popupPositionProvider = WindowTopLeft,
+            onDismissRequest = viewModel::stopQrMode,
+            properties = PopupProperties(focusable = true)
+        ) {
             QrCodeOverlay(
                 qrBitmap = uiState.qrCodeBitmap,
                 serverUrl = uiState.serverUrl,
                 instruction = instruction,
                 onClose = viewModel::stopQrMode,
+                keepScreenOn = uiState.qrKeepsScreenOn,
                 hasPendingChange = uiState.pendingChange != null
             )
         }
     }
 
     uiState.pendingChange?.let { pending ->
-        Popup(popupPositionProvider = WindowTopLeft, properties = PopupProperties(focusable = true)) {
+        Popup(
+            popupPositionProvider = WindowTopLeft,
+            onDismissRequest = viewModel::rejectPendingChange,
+            properties = PopupProperties(focusable = true)
+        ) {
             ConfirmAddonChangesDialog(
                 pendingChange = pending,
                 onConfirm = viewModel::confirmPendingChange,
@@ -125,6 +139,7 @@ internal fun QrCodeOverlay(
     serverUrl: String?,
     instruction: String,
     onClose: () -> Unit,
+    keepScreenOn: Boolean,
     hasPendingChange: Boolean = false,
     qrSize: Dp = 220.dp
 ) {
@@ -136,12 +151,15 @@ internal fun QrCodeOverlay(
         }
     }
 
+    // For a host that shows this without a popup; a popup's Back goes to its onDismissRequest.
     BackHandler { onClose() }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.85f)),
+            .background(Color.Black.copy(alpha = 0.85f))
+            // The TV going to sleep ends the page and loses the phone's edits; the page's time limit bounds this.
+            .then(if (keepScreenOn) Modifier.keepScreenOn() else Modifier),
         contentAlignment = Alignment.Center
     ) {
         Column(
@@ -228,8 +246,6 @@ internal fun ConfirmAddonChangesDialog(
     LaunchedEffect(Unit) {
         focusRequester.requestFocus()
     }
-
-    BackHandler { onReject() }
 
     Box(
         modifier = Modifier

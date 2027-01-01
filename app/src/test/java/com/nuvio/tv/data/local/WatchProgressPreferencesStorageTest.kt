@@ -3,6 +3,8 @@ package com.nuvio.tv.data.local
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.domain.model.WatchProgress
 import io.mockk.every
@@ -22,7 +24,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.IOException
 
 class WatchProgressPreferencesStorageTest {
     // Authors the LEGACY persisted shape: the old Gson writer emitted every
@@ -153,12 +157,17 @@ class WatchProgressPreferencesStorageTest {
     }
 
     @Test
-    fun `removing an archived item does not rewrite the recent store`() = runTest {
+    fun `removing an archived item writes the unsent list once, then only the archive`() = runTest {
         val harness = harness(legacyEntries())
         harness.preferences.getAllRawEntries()
         harness.resetUpdateCounts()
 
-        harness.preferences.removeProgress("item0")
+        harness.preferences.removeProgress("item0", recordDeletes = false)
+        assertEquals(1, harness.recent.updateCount)
+        harness.resetUpdateCounts()
+        harness.preferences.markSent(harness.preferences.unsentEntries())
+        harness.resetUpdateCounts()
+        harness.preferences.removeProgress("item1", recordDeletes = false)
 
         assertEquals(0, harness.recent.updateCount)
         assertEquals(1, harness.archive.updateCount)
@@ -170,6 +179,7 @@ class WatchProgressPreferencesStorageTest {
         val entries = legacyEntries()
         val harness = harness(entries)
         harness.preferences.getAllRawEntries()
+        harness.preferences.markSent(harness.preferences.unsentEntries())
         harness.resetUpdateCounts()
         val updates = (0 until 5).map { index ->
             entries.getValue("item$index").copy(lastWatched = 2_000L + index)
@@ -182,6 +192,7 @@ class WatchProgressPreferencesStorageTest {
         updates.forEach { update ->
             assertTrue(update.contentId in harness.recent.keys())
         }
+        assertTrue(harness.preferences.unsentEntries().keys.containsAll(updates.map { it.contentId }))
         assertEquals(1, harness.recent.updateCount)
         assertEquals(1, harness.archive.updateCount)
     }
@@ -194,8 +205,8 @@ class WatchProgressPreferencesStorageTest {
         val remote = progress("remote", lastWatched = 2_000L)
 
         harness.preferences.mergeRemoteEntries(
-            remoteEntries = mapOf("remote" to remote),
-            removeMissingRemoteEntries = false
+            // item0 (time 0) is the one legacy entry the first unsent list leaves out: the server has it.
+            remoteEntries = mapOf("remote" to remote, "item0" to progress("item0", lastWatched = 0L))
         )
 
         val result = harness.preferences.getAllRawEntries()
@@ -209,24 +220,335 @@ class WatchProgressPreferencesStorageTest {
     }
 
     @Test
-    fun `remote merge removes only missing entries already pushed`() = runTest {
+    fun `a snapshot removes missing entries the server had and keeps unsent ones`() = runTest {
         val harness = harness(emptyMap())
-        harness.preferences.saveProgress(progress("pushed", lastWatched = 100L))
-        harness.preferences.saveProgress(progress("unpushed", lastWatched = 300L))
-        val remote = progress("remote", lastWatched = 150L)
+        harness.preferences.saveProgress(progress("sent", lastWatched = 300L))
+        harness.preferences.markSent(harness.preferences.unsentEntries())
+        harness.preferences.saveProgress(progress("unsent", lastWatched = 100L))
 
-        val preserved = harness.preferences.mergeRemoteEntries(
-            remoteEntries = mapOf("remote" to remote),
-            lastSuccessfulPushMs = 200L,
-            removeMissingRemoteEntries = true
+        harness.preferences.mergeRemoteEntries(mapOf("remote" to progress("remote", lastWatched = 200L)))
+
+        assertEquals(setOf("unsent", "remote"), harness.preferences.getAllRawEntries().keys)
+        assertEquals(setOf("unsent"), harness.preferences.unsentEntries().keys)
+    }
+
+    @Test
+    fun `a pulled entry another device removes later goes at the next snapshot`() = runTest {
+        val harness = harness(emptyMap())
+        harness.preferences.mergeRemoteEntries(mapOf("a" to progress("a", 1L), "b" to progress("b", 900L)))
+        // A new process: the list is stored, empty, not rebuilt from the watermark.
+        val next = WatchProgressPreferences(harness.factory, harness.profileManager)
+
+        next.mergeRemoteEntries(mapOf("a" to progress("a", 1L)))
+
+        assertEquals(setOf("a"), next.getAllRawEntries().keys)
+    }
+
+    @Test
+    fun `an unsent entry leaves the list when the server has it as new, and yields to a newer one`() = runTest {
+        val harness = harness(emptyMap())
+        listOf("same", "newer", "older").forEach { harness.preferences.saveProgress(progress(it, lastWatched = 100L)) }
+
+        harness.preferences.mergeRemoteEntries(
+            mapOf(
+                "same" to progress("same", 100L),
+                "newer" to progress("newer", 200L).copy(position = 7_000L),
+                "older" to progress("older", 50L).copy(position = 7_000L)
+            )
         )
 
-        val result = harness.preferences.getAllRawEntries()
-        assertTrue(preserved)
-        assertFalse("pushed" in result)
-        assertEquals(300L, result.getValue("unpushed").lastWatched)
-        assertEquals(remote, result["remote"])
-        assertEquals(2, result.size)
+        assertEquals(setOf("older"), harness.preferences.unsentEntries().keys)
+        val stored = harness.preferences.getAllRawEntries()
+        assertEquals(7_000L, stored.getValue("newer").position)
+        assertEquals(1_000L, stored.getValue("older").position)
+    }
+
+    @Test
+    fun `a delete event removes a sent entry and keeps an unsent later play`() = runTest {
+        val harness = harness(emptyMap())
+        harness.preferences.saveProgress(progress("sent", lastWatched = 100L))
+        harness.preferences.markSent(harness.preferences.unsentEntries())
+        harness.preferences.saveProgress(progress("played-again", lastWatched = 100L))
+
+        harness.preferences.applyRemoteChanges(emptyMap(), deletes = listOf("sent", "played-again"))
+
+        assertEquals(setOf("played-again"), harness.preferences.unsentEntries().keys)
+        assertEquals(setOf("played-again"), harness.preferences.getAllRawEntries().keys)
+    }
+
+    @Test
+    fun `a delete event wins when the same page shows the entry had been uploaded`() = runTest {
+        val harness = harness(emptyMap())
+        harness.preferences.saveProgress(progress("a", lastWatched = 100L))
+
+        harness.preferences.applyRemoteChanges(emptyMap(), deletes = listOf("a"), uploadedAt = mapOf("a" to 100L))
+
+        assertTrue(harness.preferences.getAllRawEntries().isEmpty())
+    }
+
+    @Test
+    fun `a mirror row follows the server and goes with its deleted episode`() = runTest {
+        val harness = harness(emptyMap())
+        val first = episode(1, lastWatched = 10L)
+        val second = episode(2, lastWatched = 20L)
+        harness.preferences.mergeRemoteEntries(mapOf("show_s1e1" to first, "show_s1e2" to second, "show" to second))
+
+        harness.preferences.mergeRemoteEntries(mapOf("show_s1e1" to first, "show" to first))
+        assertEquals(1, harness.preferences.getAllRawEntries().getValue("show").episode)
+        assertEquals(1, harness.preferences.allProgress.first().single().episode)
+
+        harness.preferences.applyRemoteChanges(emptyMap(), deletes = listOf("show_s1e1"))
+        assertTrue(harness.preferences.getAllRawEntries().isEmpty())
+    }
+
+    @Test
+    fun `an entry saved again while it was being sent stays unsent`() = runTest {
+        val harness = harness(emptyMap())
+        harness.preferences.saveProgress(progress("a", lastWatched = 100L))
+        val read = harness.preferences.unsentEntries()
+        harness.preferences.saveProgress(progress("a", lastWatched = 200L))
+
+        harness.preferences.markSent(read)
+        assertEquals(200L, harness.preferences.unsentEntries().getValue("a").lastWatched)
+
+        harness.preferences.markSent(harness.preferences.unsentEntries())
+        assertTrue(harness.preferences.unsentEntries().isEmpty())
+    }
+
+    @Test
+    fun `a removed entry and a placeholder mark are not unsent`() = runTest {
+        val harness = harness(emptyMap())
+        harness.preferences.saveProgress(progress("removed", lastWatched = 1L))
+        harness.preferences.removeProgress("removed", recordDeletes = false)
+        assertEquals(emptySet<String>(), harness.recent.value[stringSetPreferencesKey("watch_progress_unsent")])
+        harness.preferences.saveProgress(progress("mark", lastWatched = 2L).copy(position = 1_000L, duration = 0L))
+        assertEquals(setOf("mark"), harness.preferences.unsentEntries().keys)
+
+        harness.preferences.saveProgress(progress("mark", lastWatched = 3L).copy(position = 1L, duration = 1L))
+
+        assertTrue(harness.preferences.unsentEntries().isEmpty())
+    }
+
+    @Test
+    fun `the first run after the update lists what is newer than the old watermark`() = runTest {
+        val latest = episode(1, lastWatched = 300L)
+        val harness = harness(
+            legacyEntries() + mapOf(
+                "show_s1e1" to latest,
+                "show" to latest, // its mirror
+                "mark" to progress("mark", lastWatched = 301L).copy(position = 1L, duration = 1L)
+            )
+        )
+        harness.preferences.getAllRawEntries()
+        harness.metadata.updateData { current ->
+            current.toMutablePreferences().apply { this[longPreferencesKey("last_successful_push_ms")] = 247L }
+        }
+
+        assertEquals(setOf("item248", "item249", "show_s1e1"), harness.preferences.unsentEntries().keys)
+        // The first snapshot stores the list: what the server lacks and was sent goes, the rest stays.
+        harness.preferences.mergeRemoteEntries(mapOf("item248" to progress("item248", 248L)))
+        assertEquals(setOf("item248", "item249", "show_s1e1"), harness.preferences.getAllRawEntries().keys)
+        assertEquals(setOf("item249", "show_s1e1"), harness.preferences.unsentEntries().keys)
+    }
+
+    @Test
+    fun `a removed entry is skipped until another device plays it later`() = runTest {
+        val harness = harness(emptyMap())
+        harness.preferences.saveProgress(progress("a", lastWatched = 100L))
+        harness.preferences.removeProgress("a", recordDeletes = true)
+        val removedAt = harness.preferences.pendingDeletes().getValue("a")
+
+        harness.preferences.applyRemoteChanges(mapOf("a" to progress("a", removedAt)), deletes = emptyList())
+        assertTrue(harness.preferences.getAllRawEntries().isEmpty())
+        assertEquals(setOf("a"), harness.preferences.pendingDeletes().keys)
+
+        harness.preferences.applyRemoteChanges(mapOf("a" to progress("a", removedAt + 1)), deletes = emptyList())
+        assertEquals(setOf("a"), harness.preferences.getAllRawEntries().keys)
+        assertTrue(harness.preferences.pendingDeletes().isEmpty())
+        assertTrue(harness.preferences.unsentEntries().isEmpty())
+    }
+
+    @Test
+    fun `a removal takes the time of a row from a clock that runs ahead`() = runTest {
+        val harness = harness(emptyMap())
+        val ahead = System.currentTimeMillis() + 3_600_000L
+        harness.preferences.saveProgress(progress("a", lastWatched = ahead))
+
+        harness.preferences.removeProgress("a", recordDeletes = true)
+        harness.preferences.mergeRemoteEntries(mapOf("a" to progress("a", ahead)))
+
+        assertEquals(mapOf("a" to ahead), harness.preferences.pendingDeletes())
+        assertTrue(harness.preferences.getAllRawEntries().isEmpty())
+    }
+
+    @Test
+    fun `one episode from a clock that runs ahead does not stretch the removal of the others`() = runTest {
+        val harness = harness(emptyMap())
+        val ahead = System.currentTimeMillis() + 3_600_000L
+        harness.preferences.saveProgressBatch(listOf(episode(1, ahead), episode(2, 10L)))
+        harness.preferences.removeProgress("show", recordDeletes = true)
+        val later = ahead - 1_000L
+
+        // Another device plays episode 2 and a new one after the removal; the old mirror row of episode 1 comes along.
+        harness.preferences.mergeRemoteEntries(
+            mapOf("show_s1e1" to episode(1, ahead), "show_s1e2" to episode(2, later), "show_s1e3" to episode(3, later), "show" to episode(1, ahead))
+        )
+
+        assertEquals(setOf("show_s1e2", "show_s1e3"), harness.preferences.getAllRawEntries().keys)
+        assertEquals(setOf("show_s1e1", "show"), harness.preferences.pendingDeletes().keys)
+    }
+
+    @Test
+    fun `a batch removal queues its episodes and the title row, not the whole title`() = runTest {
+        val harness = harness(emptyMap())
+        harness.preferences.saveProgressBatch(listOf(episode(1, 10L), episode(2, 20L), episode(3, 30L)))
+
+        val keys = harness.preferences.removeProgressBatch("show", listOf(1 to 1, 1 to 2), recordDeletes = true)
+
+        assertEquals(setOf("show_s1e1", "show_s1e2", "show"), keys)
+        assertEquals(keys, harness.preferences.pendingDeletes().keys)
+        assertTrue(harness.preferences.titleRemovals().isEmpty())
+        assertEquals(setOf("show_s1e3"), harness.preferences.getAllRawEntries().keys)
+    }
+
+    @Test
+    fun `a play cancels its queued delete, a placeholder mark does not and stays`() = runTest {
+        val harness = harness(emptyMap())
+        listOf("played", "marked").forEach {
+            harness.preferences.saveProgress(progress(it, lastWatched = 100L))
+            harness.preferences.removeProgress(it, recordDeletes = true)
+        }
+        val now = System.currentTimeMillis() + 1_000L
+        val mark = progress("marked", now).copy(position = 1L, duration = 1L)
+        harness.preferences.saveProgress(progress("played", now))
+        harness.preferences.saveProgress(mark)
+
+        assertEquals(setOf("marked"), harness.preferences.pendingDeletes().keys)
+        assertEquals(setOf("played"), harness.preferences.unsentEntries().keys)
+        harness.preferences.mergeRemoteEntries(mapOf("marked" to progress("marked", 100L), "played" to progress("played", 100L)))
+        val stored = harness.preferences.getAllRawEntries()
+        assertEquals(1L, stored.getValue("marked").duration)
+        assertEquals(now, stored.getValue("played").lastWatched)
+        assertEquals(setOf("played"), harness.preferences.unsentEntries().keys)
+    }
+
+    @Test
+    fun `removing a title queues its own rows only, and later removals of it count`() = runTest {
+        val harness = harness(emptyMap())
+        val other = progress("show_special", lastWatched = 10L).copy(season = 1, episode = 1)
+        harness.preferences.saveProgressBatch(listOf(episode(1, 10L), episode(2, 20L), other))
+        harness.preferences.removeProgress("show", season = 1, episode = 1, recordDeletes = true)
+        val firstRemoval = harness.preferences.pendingDeletes().getValue("show_s1e1")
+        Thread.sleep(5)
+
+        val keys = harness.preferences.removeProgress("show", recordDeletes = true)
+
+        assertEquals(setOf("show", "show_s1e2"), keys)
+        assertEquals(setOf("show_special_s1e1"), harness.preferences.getAllRawEntries().keys)
+        val titleRemoval = harness.preferences.titleRemovals().values.single()
+        // Played elsewhere between the two removals: the second one covers it.
+        harness.preferences.applyRemoteChanges(mapOf("show_s1e1" to episode(1, firstRemoval + 1)), deletes = emptyList())
+        assertEquals(setOf("show_special_s1e1"), harness.preferences.getAllRawEntries().keys)
+        assertEquals(titleRemoval, harness.preferences.pendingDeletes().getValue("show_s1e1"))
+    }
+
+    @Test
+    fun `a title removal covers unknown episodes, never one played here or elsewhere since`() = runTest {
+        val harness = harness(emptyMap())
+        harness.preferences.saveProgress(episode(1, lastWatched = 10L))
+        harness.preferences.removeProgress("show", recordDeletes = true)
+        val removedAt = harness.preferences.titleRemovals().values.single()
+        // Played here again, with a clock set back since.
+        harness.preferences.saveProgress(episode(1, lastWatched = 50L))
+
+        harness.preferences.applyRemoteChanges(
+            mapOf("show_s1e1" to episode(1, 40L), "show_s1e2" to episode(2, removedAt), "show_s1e3" to episode(3, removedAt + 1)),
+            deletes = emptyList()
+        )
+        harness.preferences.applyRemoteChanges(mapOf("show_s1e4" to episode(4, removedAt - 1)), deletes = emptyList())
+
+        assertEquals(setOf("show_s1e1", "show_s1e3"), harness.preferences.getAllRawEntries().keys)
+        assertEquals(50L, harness.preferences.unsentEntries().getValue("show_s1e1").lastWatched)
+        assertEquals(setOf("show", "show_s1e2", "show_s1e4"), harness.preferences.pendingDeletes().keys)
+    }
+
+    @Test
+    fun `a removed series does not come back through its mirror row`() = runTest {
+        val harness = harness(emptyMap())
+        val latest = episode(2, lastWatched = 20L)
+        harness.preferences.mergeRemoteEntries(mapOf("show_s1e2" to latest, "show" to latest))
+        harness.preferences.removeProgress("show", recordDeletes = true)
+
+        val unknown = episode(3, lastWatched = 30L)
+        harness.preferences.mergeRemoteEntries(mapOf("show_s1e3" to unknown, "show_s1e2" to latest, "show" to unknown, "x" to progress("x", 1L)))
+
+        assertEquals(setOf("x"), harness.preferences.getAllRawEntries().keys)
+    }
+
+    @Test
+    fun `a settled delete leaves the queue unless removed again since`() = runTest {
+        val harness = harness(emptyMap())
+        harness.preferences.removeProgress("a", recordDeletes = true)
+        val sent = harness.preferences.pendingDeletes()
+        Thread.sleep(5)
+        harness.preferences.removeProgress("a", recordDeletes = true)
+
+        harness.preferences.settleDeletes(sent)
+        assertEquals(setOf("a"), harness.preferences.pendingDeletes().keys)
+        harness.preferences.settleDeletes(harness.preferences.pendingDeletes())
+        assertTrue(harness.preferences.pendingDeletes().isEmpty())
+        assertEquals(1, harness.preferences.titleRemovals().size)
+    }
+
+    @Test
+    fun `a removal is on disk before its archived row goes, and is finished by the next process`() = runTest {
+        val harness = harness(legacyEntries())
+        harness.preferences.getAllRawEntries()
+        harness.archive.failWrites = true
+        try {
+            harness.preferences.removeProgress("item0", recordDeletes = true)
+            fail("the archive write must fail")
+        } catch (_: IOException) {
+        }
+        assertTrue("item0" in harness.archive.keys())
+
+        // Still failing: the store can be read all the same.
+        assertEquals(250, WatchProgressPreferences(harness.factory, harness.profileManager).getAllRawEntries().size)
+        harness.archive.failWrites = false
+        val next = WatchProgressPreferences(harness.factory, harness.profileManager)
+
+        assertFalse("item0" in next.getAllRawEntries())
+        assertEquals(49, harness.archive.keys().size)
+        assertEquals(setOf("item0"), next.pendingDeletes().keys)
+    }
+
+    @Test
+    fun `a removal of an entry without a local row is queued`() = runTest {
+        val harness = harness(emptyMap())
+
+        assertEquals(setOf("unknown"), harness.preferences.removeProgress("unknown", recordDeletes = true))
+        assertEquals(setOf("unknown"), harness.preferences.pendingDeletes().keys)
+    }
+
+    @Test
+    fun `an unreadable queued delete is skipped, and a wipe drops the queue`() = runTest {
+        val harness = harness(emptyMap())
+        val key = stringSetPreferencesKey("watch_progress_pending_deletes")
+        harness.recent.updateData { it.toMutablePreferences().apply { this[key] = setOf("garbage", "x|b", "7|a") } }
+
+        assertEquals(mapOf("a" to 7L), harness.preferences.pendingDeletes())
+        harness.preferences.clearAll()
+        assertNull(harness.recent.value[key])
+    }
+
+    @Test
+    fun `an empty reply changes nothing while local entries exist`() = runTest {
+        val harness = harness(emptyMap())
+        assertTrue(harness.preferences.mergeRemoteEntries(emptyMap()))
+        harness.preferences.saveProgress(progress("a", lastWatched = 1L))
+
+        assertFalse(harness.preferences.mergeRemoteEntries(emptyMap()))
+        assertEquals(setOf("a"), harness.preferences.getAllRawEntries().keys)
     }
 
     @Test
@@ -282,7 +604,7 @@ class WatchProgressPreferencesStorageTest {
         val harness = harness(emptyMap())
         val snapshot = progress("item", lastWatched = 1L)
         harness.preferences.saveProgress(snapshot)
-        harness.preferences.removeProgress("item")
+        harness.preferences.removeProgress("item", recordDeletes = false)
 
         val merged = harness.preferences.mergeHydratedArtwork(
             snapshot = snapshot,
@@ -381,19 +703,6 @@ class WatchProgressPreferencesStorageTest {
         assertEquals(remote, result["remote"])
         assertTrue("remote" in harness.recent.keys())
         assertEquals(WATCH_PROGRESS_RECENT_LIMIT, harness.recent.keys().size)
-    }
-
-    @Test
-    fun `empty remote replacement preserves local progress`() = runTest {
-        val harness = harness(legacyEntries())
-        harness.preferences.getAllRawEntries()
-        harness.resetUpdateCounts()
-
-        harness.preferences.replaceWithRemoteEntries(emptyMap())
-
-        assertEquals(250, harness.preferences.getAllRawEntries().size)
-        assertEquals(0, harness.recent.updateCount)
-        assertEquals(0, harness.archive.updateCount)
     }
 
     @Test
@@ -543,7 +852,7 @@ class WatchProgressPreferencesStorageTest {
         val harness = harness(emptyMap())
         val snapshot = progress("item", lastWatched = 1L)
         harness.preferences.saveProgress(snapshot)
-        harness.preferences.removeProgress("item")
+        harness.preferences.removeProgress("item", recordDeletes = false)
 
         val updated = harness.preferences.mergeContinueWatchingMetadata(
             listOf(snapshot.copy(poster = "poster"))
@@ -559,6 +868,7 @@ class WatchProgressPreferencesStorageTest {
         val harness = harness(entries)
         harness.preferences.getAllRawEntries()
         assertTrue("item0" in harness.archive.keys())
+        harness.preferences.markSent(emptyMap()) // stores the first unsent list
         harness.resetUpdateCounts()
 
         harness.preferences.mergeContinueWatchingMetadata(
@@ -609,8 +919,10 @@ class WatchProgressPreferencesStorageTest {
     ) : TestPreferencesDataStore(initial) {
         var updateCount: Int = 0
             private set
+        var failWrites = false
 
         override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+            if (failWrites) throw IOException("disk full")
             val next = super.updateData(transform)
             updateCount += 1
             return next
@@ -636,6 +948,9 @@ class WatchProgressPreferencesStorageTest {
         duration = 10_000L,
         lastWatched = lastWatched
     )
+
+    private fun episode(number: Int, lastWatched: Long) = progress("show", lastWatched)
+        .copy(contentType = "series", videoId = "show:1:$number", season = 1, episode = number)
 
     private fun preferences(entries: Map<String, WatchProgress>): Preferences {
         return emptyPreferences().toMutablePreferences().apply {

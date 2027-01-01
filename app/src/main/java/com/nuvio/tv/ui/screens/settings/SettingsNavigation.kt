@@ -13,6 +13,8 @@ internal enum class SettingsCategory {
     LAYOUT,
     CONTENT_DISCOVERY,
     INTEGRATION,
+    /** Spec 163 U4: built-in Usenet, every profile and build (no keys ship; sandbox `spec-163-built-in-sources` u1). */
+    USENET,
     TRACKERS,
     PLAYBACK,
     BACKUP,

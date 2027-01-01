@@ -115,6 +115,8 @@ internal object AutoSyncSubtitleTextRetimer {
                     val colon = line.indexOf(':')
                     val parts = line.substring(colon + 1).split(',', limit = fieldCount).toMutableList()
                     if (parts.size <= maxOf(startIndex, endIndex)) continue
+                    // A8 N7-10 (NM 80b1b33db): a malformed Format whose Start and End are one column.
+                    if (startIndex == endIndex) continue
                     val start = parseTimestamp(parts[startIndex].trim()) ?: continue
                     val end = parseTimestamp(parts[endIndex].trim()) ?: continue
                     val (startMs, mappedEndMs) = mapper.mapEventMs(start.ms, end.ms.coerceAtLeast(start.ms + 1L))

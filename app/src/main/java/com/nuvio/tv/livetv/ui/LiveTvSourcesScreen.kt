@@ -70,6 +70,8 @@ import com.nuvio.tv.livetv.source.LiveSourceManager
 import com.nuvio.tv.livetv.source.SourceKind
 import com.nuvio.tv.livetv.source.XtreamAccountInfo
 import com.nuvio.tv.livetv.source.XtreamAdapter
+import com.nuvio.tv.livetv.source.shownSourceReason
+import com.nuvio.tv.core.util.contextUiStrings
 import com.nuvio.tv.ui.components.PanelEyebrow
 import com.nuvio.tv.ui.components.PlayerPanelRow
 import com.nuvio.tv.ui.components.marquee.FACT_SEPARATOR
@@ -115,6 +117,28 @@ private const val SOURCE_NAME_MAX = 40
 private const val URL_MAX = 2048
 
 /**
+ * The Sources route: [LiveTvSourcesContent] for a profile that may change Live TV for the whole home. A profile
+ * with a channel limit (Spec 220 D10) is sent back before the screen or its ViewModel exists; nothing shows while
+ * the limit loads.
+ */
+@Composable
+fun LiveTvSourcesScreen(
+    openAdd: Boolean,
+    onBackPress: () -> Unit = {},
+    openScan: Boolean = false,
+    onOpenLiveTv: (country: String?) -> Unit = {},
+    accessViewModel: LiveTvAccessViewModel = hiltViewModel()
+) {
+    val allowed by accessViewModel.sourcesAllowed.collectAsState()
+    if (allowed == true) {
+        LiveTvSourcesContent(openAdd = openAdd, onBackPress = onBackPress, openScan = openScan, onOpenLiveTv = onOpenLiveTv)
+    } else {
+        LaunchedEffect(allowed) { if (allowed == false) onBackPress() }
+        Box(modifier = Modifier.fillMaxSize().background(NuvioPrimitives.black))
+    }
+}
+
+/**
  * Live TV › Sources (approved sandbox `u34-live-tv-marquee` v3 stages `lv-sources`, `lv-add`; Spec
  * 34 D16, L7e): breadcrumb; title + "n channel sources · n guides · on this TV"; Add source URL,
  * Refresh all, Hidden channels; the suggested guide presets when they apply (Spec 55 S2, sandbox
@@ -131,12 +155,12 @@ private const val URL_MAX = 2048
  * explicitly.
  */
 @Composable
-fun LiveTvSourcesScreen(
+private fun LiveTvSourcesContent(
     openAdd: Boolean,
-    viewModel: LiveTvSourcesViewModel = hiltViewModel(),
-    onBackPress: () -> Unit = {},
-    openScan: Boolean = false,
-    onOpenLiveTv: (country: String?) -> Unit = {}
+    onBackPress: () -> Unit,
+    openScan: Boolean,
+    onOpenLiveTv: (country: String?) -> Unit,
+    viewModel: LiveTvSourcesViewModel = hiltViewModel()
 ) {
     val ui by viewModel.uiState.collectAsState()
     val packOffer by viewModel.packOffer.collectAsState()
@@ -226,7 +250,7 @@ fun LiveTvSourcesScreen(
                 is SourcesEvent.Added -> {
                     addOpen = false
                     focusTargets.pending = event.id
-                    toast?.show(String.format(addedFormat, event.name))
+                    toast?.show(String.format(addedFormat, shownSourceName(event.id, event.name, contextUiStrings(context))))
                     // Spec 73 D3: the pack added here opens the country list.
                     if (event.id == ChannelPack.SOURCE_ID) openPicker(null)
                 }
@@ -238,7 +262,7 @@ fun LiveTvSourcesScreen(
                 SourcesEvent.UnhideFailed -> toast?.show(unhideFailed)
                 SourcesEvent.PresetAddFailed, SourcesEvent.HeaderAddFailed -> toast?.show(headerFailed)
                 // Spec 73 D11 (Q3): a failed pack add toasts its reason.
-                is SourcesEvent.PackAddFailed -> toast?.show(String.format(packFailedFormat, event.reason))
+                is SourcesEvent.PackAddFailed -> toast?.show(String.format(packFailedFormat, shownSourceReason(event.reason, contextUiStrings(context))))
             }
         }
     }
@@ -330,7 +354,7 @@ fun LiveTvSourcesScreen(
             shownHeaders.forEach { suggestion ->
                 key(suggestion.sourceId) {
                     GuideSuggestionRow(
-                        title = stringResource(R.string.live_tv_header_title, suggestion.sourceName),
+                        title = stringResource(R.string.live_tv_header_title, sourceNameText(suggestion.sourceId, suggestion.sourceName)),
                         facts = headerFacts(suggestion, numbers),
                         addLabel = stringResource(
                             if (suggestion.addsAll) R.string.live_tv_header_add else R.string.live_tv_header_choose
@@ -435,7 +459,7 @@ fun LiveTvSourcesScreen(
             }
         } else {
             GuidesPickPanel(
-                eyebrow = stringResource(R.string.live_tv_header_title, suggestion.sourceName),
+                eyebrow = stringResource(R.string.live_tv_header_title, sourceNameText(suggestion.sourceId, suggestion.sourceName)),
                 note = stringResource(
                     if (suggestion.byCountry) R.string.live_tv_header_pick_note_country else R.string.live_tv_header_pick_note
                 ),
@@ -574,7 +598,7 @@ fun LiveTvSourcesScreen(
 
     removing?.let { row ->
         MarqueeConfirmPanel(
-            eyebrow = stringResource(R.string.live_tv_src_remove_eyebrow, row.source.name),
+            eyebrow = stringResource(R.string.live_tv_src_remove_eyebrow, sourceNameText(row.source.id, row.source.name)),
             body = stringResource(
                 when (row.source.kind) {
                     SourceKind.XMLTV -> R.string.live_tv_src_remove_guide_body
@@ -671,7 +695,7 @@ private fun SourceListRow(
             )
         )
         Column(modifier = Modifier.weight(1f)) {
-            SourceName(source.name)
+            SourceName(sourceNameText(source.id, source.name))
             SourceLine(listOfNotNull(sourceLine(row, timeFormat, numbers), pack?.line).joinToString(FACT_SEPARATOR))
             val summary = pack?.summary
             if (focusWithin && summary != null) {
@@ -687,7 +711,7 @@ private fun SourceListRow(
             val error = source.lastError
             if (focusWithin && error != null) {
                 Text(
-                    text = expiredReason(row) ?: stringResource(R.string.live_tv_src_last_error, error),
+                    text = expiredReason(row) ?: stringResource(R.string.live_tv_src_last_error, sourceReasonText(error)),
                     style = NuvioTheme.textStyles.caption,
                     color = healthColor(row.health),
                     maxLines = 2,
@@ -841,6 +865,13 @@ private fun packOfferFacts(offer: PackOffer, numbers: NumberFormat): List<String
     )
 }
 
+/** A source's reason ([com.nuvio.tv.livetv.source.SourceReason] key) in the app language (Spec 192 T1c.2). */
+@Composable
+internal fun sourceReasonText(stored: String): String {
+    val context = LocalContext.current
+    return remember(context, stored) { shownSourceReason(stored, contextUiStrings(context)) }
+}
+
 /** The pack's download size as the offers show it ("1.6 MB", decimal units). */
 @Composable
 internal fun packSize(bytes: Long): String {
@@ -860,7 +891,7 @@ private fun headerFacts(suggestion: HeaderSuggestion, numbers: NumberFormat): Li
         listOf(
             stringResource(
                 R.string.live_tv_header_by_country,
-                suggestion.sourceName,
+                sourceNameText(suggestion.sourceId, suggestion.sourceName),
                 numbers.format(suggestion.guides.size),
                 pluralStringResource(R.plurals.live_tv_header_countries, suggestion.countries, numbers.format(suggestion.countries))
             ),
@@ -871,7 +902,7 @@ private fun headerFacts(suggestion: HeaderSuggestion, numbers: NumberFormat): Li
         listOf(
             stringResource(
                 R.string.live_tv_header_few,
-                suggestion.sourceName,
+                sourceNameText(suggestion.sourceId, suggestion.sourceName),
                 pluralStringResource(R.plurals.live_tv_header_guides, suggestion.guides.size, numbers.format(suggestion.guides.size)),
                 pluralStringResource(R.plurals.live_tv_header_channels, suggestion.channels, numbers.format(suggestion.channels))
             ),
@@ -985,7 +1016,7 @@ private fun presetFacts(suggestion: PresetSuggestion, numbers: NumberFormat): Li
     val preset = suggestion.preset
     val n = suggestion.channels
     val count = numbers.format(n)
-    val holder = suggestion.sourceName
+    val holder = suggestion.sourceName?.let { name -> suggestion.sourceId?.let { sourceNameText(it, name) } ?: name }
     val held = if (preset.service != null) {
         val what = if (preset.service == GuideService.PLEX) stringResource(R.string.live_tv_service_plex_channels)
         else presetName(preset)
@@ -1140,7 +1171,7 @@ internal fun liveTvAgePhrase(age: RefreshAge, timeFormat: DateFormat): String = 
     is RefreshAge.Minutes -> stringResource(R.string.live_tv_ago_minutes, age.count)
     is RefreshAge.Today -> stringResource(R.string.live_tv_ago_today, timeFormat.format(Date(age.atMs)))
     is RefreshAge.Days -> if (age.count == 1) stringResource(R.string.live_tv_ago_yesterday)
-    else stringResource(R.string.live_tv_ago_days, age.count)
+    else pluralStringResource(R.plurals.live_tv_ago_days, age.count, age.count)
 }
 
 /** An Xtream date as the sign-in check line writes it (Spec 109 D12). */
@@ -1575,7 +1606,7 @@ private fun AddCheckLine(check: AddCheck, numbers: NumberFormat, signingInTo: St
         } else {
             stringResource(R.string.live_tv_add_checking) to marquee.onImage2
         }
-        is AddCheck.Refused -> check.reason to NuvioPrimitives.errorOnImage
+        is AddCheck.Refused -> sourceReasonText(check.reason) to NuvioPrimitives.errorOnImage
         is AddCheck.Ready -> {
             val listed = numbers.format(check.checked.listed)
             when (check.checked.source.kind) {
@@ -1660,7 +1691,7 @@ private fun HiddenChannelsPanel(hidden: List<HiddenRow>, onUnhide: (String) -> U
                     key(row.key) {
                         PlayerPanelRow(
                             title = row.name,
-                            subtitle = row.sourceName,
+                            subtitle = row.sourceName?.let { sourceNameText(row.sourceId, it) },
                             selected = false,
                             trailingIcon = Icons.Filled.Visibility,
                             focusRequester = targets.requester(row.key),

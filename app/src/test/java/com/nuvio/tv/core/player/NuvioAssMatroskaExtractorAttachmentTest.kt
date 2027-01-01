@@ -17,9 +17,11 @@ import com.nuvio.tv.core.player.NuvioAssMatroskaExtractor.Companion.MAX_TOTAL_FO
 import io.github.peerless2012.ass.media.AssHandler
 import io.github.peerless2012.ass.media.type.AssRenderType
 import java.io.ByteArrayOutputStream
+import io.mockk.clearMocks
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Test
@@ -38,6 +40,10 @@ class NuvioAssMatroskaExtractorAttachmentTest {
     private val assHandler = mockk<AssHandler>(relaxed = true)
     private val extractor = NuvioAssMatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED, assHandler)
     private val input = mockk<ExtractorInput>(relaxed = true)
+
+    /** MockK keeps recorded calls for the whole test run, the 16 MB font buffers passed here included. */
+    @After
+    fun tearDown() = clearMocks(assHandler, input)
 
     /** Feeds FileName and FileMimeType through the extractor's own reader path. */
     private fun announceFont(name: String, mime: String = "font/ttf") {

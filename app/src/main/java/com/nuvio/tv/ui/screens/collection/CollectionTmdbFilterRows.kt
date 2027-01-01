@@ -66,13 +66,13 @@ internal fun TmdbDiscoverFilterRows(
         value = filters.voteAverageGte?.toString(),
         placeholder = stringResource(R.string.collections_editor_tmdb_rating_min_placeholder),
         keyboardType = KeyboardType.Decimal
-    ) { onFiltersChange(filters.copy(voteAverageGte = it.toDoubleOrNull())) }
+    ) { onFiltersChange(filters.copy(voteAverageGte = it.toDoubleOrNull()?.takeIf(Double::isFinite))) }
     TmdbFilterRow(
         label = stringResource(R.string.collections_editor_tmdb_rating_max),
         value = filters.voteAverageLte?.toString(),
         placeholder = stringResource(R.string.collections_editor_tmdb_rating_max_placeholder),
         keyboardType = KeyboardType.Decimal
-    ) { onFiltersChange(filters.copy(voteAverageLte = it.toDoubleOrNull())) }
+    ) { onFiltersChange(filters.copy(voteAverageLte = it.toDoubleOrNull()?.takeIf(Double::isFinite))) }
     TmdbFilterRow(
         label = stringResource(R.string.collections_editor_tmdb_votes_min),
         value = filters.voteCountGte?.toString(),
@@ -157,7 +157,13 @@ internal fun TmdbDiscoverFilterRows(
         label = stringResource(R.string.collections_editor_tmdb_watch_region),
         value = filters.watchRegion,
         placeholder = "US",
-        chips = listOf(us, uk, "Canada" to "CA", "Australia" to "AU", "Germany" to "DE")
+        chips = listOf(
+            us,
+            uk,
+            stringResource(R.string.collections_editor_country_canada) to "CA",
+            stringResource(R.string.collections_editor_country_australia) to "AU",
+            stringResource(R.string.collections_editor_country_germany) to "DE"
+        )
     ) { onFiltersChange(filters.copy(watchRegion = it.ifBlank { null })) }
 }
 

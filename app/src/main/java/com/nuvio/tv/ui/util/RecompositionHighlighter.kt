@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.debugInspectorInfo
+import com.nuvio.tv.BuildConfig
 import kotlinx.coroutines.delay
 import kotlin.math.min
 
@@ -28,7 +29,14 @@ val LocalRecompositionHighlighterEnabled = compositionLocalOf { false }
  * the counter resets and the highlighter disappears.
  */
 @Stable
-fun Modifier.recompositionHighlighter(): Modifier = this.composed(inspectorInfo = debugInspectorInfo {
+fun Modifier.recompositionHighlighter(): Modifier {
+    // A release build never enables it (MainActivity provides IS_DEBUG_BUILD && the pref), so skip
+    // the `composed` node every list paid for nothing (Spec 181 P112).
+    if (!BuildConfig.IS_DEBUG_BUILD) return this
+    return highlighterNode()
+}
+
+private fun Modifier.highlighterNode(): Modifier = this.composed(inspectorInfo = debugInspectorInfo {
     name = "recompositionHighlighter"
 }) {
     val enabled = LocalRecompositionHighlighterEnabled.current

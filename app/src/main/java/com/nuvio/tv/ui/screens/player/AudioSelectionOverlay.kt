@@ -199,7 +199,6 @@ internal fun AudioSelectionOverlay(
                 centerMinusFocusRequester = centerMinusFocusRequester,
                 centerPlusFocusRequester = centerPlusFocusRequester,
                 persistFocusRequester = persistFocusRequester,
-                leftFocusRequester = FocusRequester.Default,
                 onAudioDelayChange = onAudioDelayChange,
                 onAudioDelayHoldStep = onAudioDelayHoldStep,
                 onAudioDelayHoldEnd = onAudioDelayHoldEnd,
@@ -218,7 +217,6 @@ internal fun AudioSelectionOverlay(
                 accent = accent,
                 listState = listState,
                 initialFocusRequester = tracksFocusRequester,
-                rightFocusRequester = FocusRequester.Default,
                 onTrackFocused = { lastFocusedAudioIndex = it },
                 onTrackSelected = onTrackSelected
             )
@@ -234,7 +232,6 @@ private fun AudioTracksContent(
     accent: () -> Color,
     listState: LazyListState,
     initialFocusRequester: FocusRequester,
-    rightFocusRequester: FocusRequester,
     onTrackFocused: (Int) -> Unit,
     onTrackSelected: (Int) -> Unit
 ) {
@@ -264,7 +261,6 @@ private fun AudioTracksContent(
                 accent = accent,
                 onFocused = { onTrackFocused(track.index) },
                 onClick = { onTrackSelected(track.index) },
-                rightFocusRequester = rightFocusRequester,
                 focusRequester = if (
                     track.index == selectedIndex || (selectedIndex < 0 && track == tracks.firstOrNull())
                 ) {
@@ -285,12 +281,12 @@ private fun AudioTrackCard(
     accent: () -> Color,
     onFocused: () -> Unit,
     onClick: () -> Unit,
-    rightFocusRequester: FocusRequester,
     focusRequester: FocusRequester?
 ) {
+    val unknownLabel = stringResource(R.string.subtitle_language_unknown)
     val languageLine = track.language
         ?.takeIf { it.isNotBlank() && it != "und" }
-        ?.let { languageCodeToName(it) }
+        ?.let { languageCodeToName(it, unknownLabel) }
     val metadata = listOfNotNull(
         track.codec,
         track.channelCount?.let { "$it ch" },
@@ -303,6 +299,7 @@ private fun AudioTrackCard(
 
     PlayerPanelRow(
         title = track.name,
+        titleIsContent = true,
         subtitle = subtitle,
         // How the playing track leaves the box (P1), on the selected row only.
         subtitleMark = outputMode?.label?.takeIf { isSelected },
@@ -310,8 +307,7 @@ private fun AudioTrackCard(
         selected = isSelected,
         onClick = onClick,
         onFocused = onFocused,
-        focusRequester = focusRequester,
-        modifier = Modifier.focusProperties { right = rightFocusRequester }
+        focusRequester = focusRequester
     )
 }
 
@@ -330,7 +326,6 @@ private fun AudioControlsContent(
     centerMinusFocusRequester: FocusRequester,
     centerPlusFocusRequester: FocusRequester,
     persistFocusRequester: FocusRequester,
-    leftFocusRequester: FocusRequester,
     onAudioDelayChange: (Int) -> Unit,
     onAudioDelayHoldStep: (Int) -> Unit,
     onAudioDelayHoldEnd: () -> Unit,
@@ -381,27 +376,27 @@ private fun AudioControlsContent(
         canDecreaseDelay -> delayMinusFocusRequester
         else -> delayPlusFocusRequester
     }
-    val delayPlusLeftFocusRequester = if (canDecreaseDelay) {
+    val delayPlusStartFocusRequester = if (canDecreaseDelay) {
         delayMinusFocusRequester
     } else {
-        leftFocusRequester
+        FocusRequester.Default
     }
-    val ampPlusLeftFocusRequester = if (canDecreaseAmp) {
+    val ampPlusStartFocusRequester = if (canDecreaseAmp) {
         ampMinusFocusRequester
     } else {
-        leftFocusRequester
+        FocusRequester.Default
     }
-    val centerPlusLeftFocusRequester = if (canDecreaseCenterMix) {
+    val centerPlusStartFocusRequester = if (canDecreaseCenterMix) {
         centerMinusFocusRequester
     } else {
-        leftFocusRequester
+        FocusRequester.Default
     }
-    val persistLeftFocusRequester = when {
+    val persistStartFocusRequester = when {
         canIncreaseCenterMix -> centerPlusFocusRequester
         canDecreaseCenterMix -> centerMinusFocusRequester
         canIncreaseAmp -> ampPlusFocusRequester
         canDecreaseAmp -> ampMinusFocusRequester
-        else -> leftFocusRequester
+        else -> FocusRequester.Default
     }
     val centerHelperText = if (isCenterMixAvailable) {
         stringResource(R.string.audio_center_mix_help)
@@ -436,8 +431,7 @@ private fun AudioControlsContent(
             canIncrease = canIncreaseDelay,
             minusFocusRequester = delayMinusFocusRequester,
             plusFocusRequester = delayPlusFocusRequester,
-            minusLeft = leftFocusRequester,
-            plusLeft = delayPlusLeftFocusRequester,
+            plusStart = delayPlusStartFocusRequester,
             down = firstAmpFocusRequester,
             onDecrease = {
                 onAudioDelayChange(currentDelayMs - AUDIO_DELAY_STEP_MS)
@@ -469,8 +463,7 @@ private fun AudioControlsContent(
             canIncrease = canIncreaseAmp,
             minusFocusRequester = ampMinusFocusRequester,
             plusFocusRequester = ampPlusFocusRequester,
-            minusLeft = leftFocusRequester,
-            plusLeft = ampPlusLeftFocusRequester,
+            plusStart = ampPlusStartFocusRequester,
             up = firstDelayFocusRequester,
             down = firstCenterFocusRequester,
             onDecrease = {
@@ -508,8 +501,7 @@ private fun AudioControlsContent(
             canIncrease = canIncreaseCenterMix,
             minusFocusRequester = centerMinusFocusRequester,
             plusFocusRequester = centerPlusFocusRequester,
-            minusLeft = leftFocusRequester,
-            plusLeft = centerPlusLeftFocusRequester,
+            plusStart = centerPlusStartFocusRequester,
             up = firstAmpFocusRequester,
             down = persistFocusRequester,
             onDecrease = {
@@ -539,7 +531,7 @@ private fun AudioControlsContent(
             modifier = Modifier
                 .padding(top = NuvioTheme.marquee.playerPanel.actionTop)
                 .focusProperties {
-                    left = persistLeftFocusRequester
+                    start = persistStartFocusRequester
                     up = persistUpFocusRequester
                 }
         )

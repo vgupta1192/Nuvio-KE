@@ -271,8 +271,86 @@ class ScoutSignalsTest {
         assertTrue(seeds.isEmpty())
     }
 
+    @Test
+    fun `a show on the tracker's Dropped list is a minus however many episodes were watched`() {
+        val episodes = (1..5).map { episode("tt9", "Agent 327", 1, it, at = now - DAY) }
+
+        val plain = scoutSeeds(episodes, emptyList(), now)
+        val listed = scoutSeeds(episodes, emptyList(), now, dropped = listOf(drop("tt9", "Agent 327", tv = true, tmdbId = 9)))
+
+        assertEquals(SCOUT_FINISHED, plain.single().weight, 1e-9)
+        assertEquals(SCOUT_STOPPED, listed.single().weight, 1e-9)
+        // The tracker's TMDB id and type go with the seed: no lookup.
+        assertEquals(9 to true, listed.single().let { it.tmdbId to it.tv })
+    }
+
+    @Test
+    fun `a film dropped with no history here seeds the list alone, after the history's minuses`() {
+        val seeds = scoutSeeds(
+            listOf(film("tt1", "Sintel", now - DAY)),
+            listOf(progress("tt8", "Spring", now - 30 * DAY, 0.1f)),
+            now,
+            dropped = listOf(drop("tmdb:4", "Coffee Run", tmdbId = 4))
+        )
+
+        assertEquals(listOf("tt1", "tt8", "tmdb:4"), seeds.map { it.contentId })
+        assertEquals(SCOUT_STOPPED to 4, seeds.last().let { it.weight to it.tmdbId })
+    }
+
+    @Test
+    fun `a rating beats the Dropped list, matched under any id`() {
+        val seeds = scoutSeeds(
+            listOf(film("tt1", "Sintel", now - DAY)),
+            emptyList(),
+            now,
+            listOf(rating("tmdb:1", "Sintel", ScoutRating.LIKE).copy(imdbId = "tt1", tmdbId = 1)),
+            listOf(drop("tt1", "Sintel", tmdbId = 1))
+        )
+
+        assertEquals(listOf(ScoutRating.LIKE.weight), seeds.map { it.weight })
+    }
+
+    @Test
+    fun `a dropped title still being played here is a minus, not what is being watched`() {
+        val seeds = scoutSeeds(
+            emptyList(),
+            listOf(progress("tt7", "Caminandes", now - DAY, 0.6f)),
+            now,
+            dropped = listOf(drop("tt7", "Caminandes"))
+        )
+
+        assertEquals(listOf("tt7" to SCOUT_STOPPED), seeds.map { it.contentId to it.weight })
+    }
+
+    @Test
+    fun `a rated Dropped title with no history seeds its rating once`() {
+        val seeds = scoutSeeds(
+            emptyList(), emptyList(), now,
+            listOf(rating("tmdb:4", "Coffee Run", ScoutRating.LIKE).copy(tmdbId = 4)),
+            listOf(drop("tt4", "Coffee Run", tmdbId = 4))
+        )
+
+        assertEquals(listOf("tmdb:4" to ScoutRating.LIKE.weight), seeds.map { it.contentId to it.weight })
+    }
+
+    @Test
+    fun `Dropped-only titles come last among the negatives and the cap cuts them`() {
+        val seeds = scoutSeeds(
+            listOf(film("tt1", "Sintel", now - DAY)),
+            listOf(progress("tq", "Quit", now - 20 * DAY, 0.05f)),
+            now,
+            listOf(rating("tt9", "Agent 327", ScoutRating.NOT_FOR_ME)),
+            (1..3).map { drop("td$it", "D$it") }
+        )
+
+        assertEquals(listOf("tt1", "tt9", "tq"), seeds.map { it.contentId })
+    }
+
     private fun rating(id: String, name: String, rating: ScoutRating, at: Long = 1, tv: Boolean = false) =
         ScoutRatingEntry(contentId = id, tv = tv, name = name, rating = rating, ratedAt = at)
+
+    private fun drop(id: String, name: String, tv: Boolean = false, tmdbId: Int? = null) =
+        ScoutDropped(contentId = id, tv = tv, name = name, at = 1, tmdbId = tmdbId)
 
     private fun film(id: String, title: String, at: Long) =
         WatchedItem(contentId = id, contentType = "movie", title = title, watchedAt = at)

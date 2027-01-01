@@ -8,7 +8,9 @@ import com.nuvio.tv.core.torrent.TorrentState
 import com.nuvio.tv.core.torrent.formatTorrentSpeed
 import com.nuvio.tv.domain.model.Stream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -34,13 +36,13 @@ internal suspend fun PlayerRuntimeController.startTorrentStream(
 
     setLoadingStatus(
         phase = "torrent_starting_engine",
-        message = context.getString(com.nuvio.tv.R.string.player_torrent_starting_engine),
+        message = textContext.getString(com.nuvio.tv.R.string.player_torrent_starting_engine),
         showOverlay = true
     )
     _uiState.update {
         it.copy(
             showLoadingOverlay = true,
-            loadingMessage = context.getString(com.nuvio.tv.R.string.player_torrent_starting_engine),
+            loadingMessage = textContext.getString(com.nuvio.tv.R.string.player_torrent_starting_engine),
             loadingProgress = null,
             isTorrentStream = true
         )
@@ -104,12 +106,12 @@ internal fun PlayerRuntimeController.observeTorrentState() {
                     if (!hasRenderedFirstFrame) {
                         recordLoadingDiagnosticEvent(
                             phase = "torrent_connecting_peers",
-                            message = context.getString(com.nuvio.tv.R.string.player_torrent_connecting_peers)
+                            message = textContext.getString(com.nuvio.tv.R.string.player_torrent_connecting_peers)
                         )
                         _uiState.update {
                             it.copy(
                                 showLoadingOverlay = true,
-                                loadingMessage = context.getString(com.nuvio.tv.R.string.player_torrent_connecting_peers),
+                                loadingMessage = textContext.getString(com.nuvio.tv.R.string.player_torrent_connecting_peers),
                                 loadingProgress = null,
                                 torrentBufferingMessage = null
                             )
@@ -118,13 +120,13 @@ internal fun PlayerRuntimeController.observeTorrentState() {
                 }
 
                 is TorrentState.Streaming -> {
-                    val speed = formatTorrentSpeed(context, torrentState.downloadSpeed)
-                    val peerInfo = context.getString(com.nuvio.tv.R.string.player_torrent_peer_info, torrentState.seeds, torrentState.peers)
+                    val speed = formatTorrentSpeed(textContext, torrentState.downloadSpeed)
+                    val peerInfo = textContext.getString(com.nuvio.tv.R.string.player_torrent_peer_info, torrentState.seeds, torrentState.peers)
                     val message = torrentStatusLineRes(
                         renderedFirstFrame = hasRenderedFirstFrame,
                         statsHidden = _uiState.value.hideTorrentStats,
                         statsKnown = torrentState.torrentSize > 0L
-                    )?.let { context.getString(it, peerInfo, speed) }
+                    )?.let { textContext.getString(it, peerInfo, speed) }
 
                     if (!hasRenderedFirstFrame) {
                         // Initial load: progress bar over TorrServer's first ~5 MB preload.
@@ -155,9 +157,12 @@ internal fun PlayerRuntimeController.observeTorrentState() {
                     } else {
                         // During playback: update stats, rebuffer message is
                         // handled by the progress loop in PlaybackEvents
+                        _uiState.update { it.copy(loadingProgress = null) }
+                        // Every write redraws the whole player screen, so only while something shows
+                        // them (Spec 215 L6-06). The next poll replaces a wait that is still on.
+                        _uiState.awaitTorrentNumbersShown()
                         _uiState.update {
                             it.copy(
-                                loadingProgress = null,
                                 torrentDownloadSpeed = torrentState.downloadSpeed,
                                 torrentUploadSpeed = torrentState.uploadSpeed,
                                 torrentPeers = torrentState.peers,
@@ -176,7 +181,7 @@ internal fun PlayerRuntimeController.observeTorrentState() {
                     Log.e(TAG, "Torrent error: ${torrentState.message}")
                     val failure = playbackFailure(
                         cause = com.nuvio.tv.core.stream.FailureCause.TORRENT,
-                        message = context.getString(com.nuvio.tv.R.string.player_error_torrent, torrentState.message),
+                        message = textContext.getString(com.nuvio.tv.R.string.player_error_torrent, torrentState.message),
                         facts = FailureFacts(engineMessage = torrentState.message)
                     )
                     _uiState.update {
@@ -190,6 +195,11 @@ internal fun PlayerRuntimeController.observeTorrentState() {
             }
         }
     }
+}
+
+/** Returns once the torrent's live numbers are on screen: the Stats panel or the rebuffer line. */
+internal suspend fun StateFlow<PlayerUiState>.awaitTorrentNumbersShown() {
+    first { it.showPlaybackStatsOverlay || it.isBuffering }
 }
 
 /**
@@ -329,10 +339,10 @@ internal fun PlayerRuntimeController.launchTorrentStream(
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start torrent stream", e)
-            val engineMessage = e.message ?: context.getString(R.string.error_unknown)
+            val engineMessage = e.message ?: textContext.getString(R.string.error_unknown)
             val failure = playbackFailure(
                 cause = com.nuvio.tv.core.stream.FailureCause.TORRENT,
-                message = context.getString(R.string.player_error_failed_start_torrent, engineMessage),
+                message = textContext.getString(R.string.player_error_failed_start_torrent, engineMessage),
                 facts = FailureFacts(engineMessage = engineMessage)
             )
             _uiState.update {

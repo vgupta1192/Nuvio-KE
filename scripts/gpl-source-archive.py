@@ -10,6 +10,7 @@ URL, its commit for git fetches, and the SHA-256 of the tarball). Needs git. pyt
 """
 import hashlib
 import io
+import json
 import subprocess
 import sys
 import tarfile
@@ -19,19 +20,24 @@ import urllib.request
 from pathlib import Path
 
 GH = "https://github.com/{}/archive/{}.tar.gz"
+# libnuvio_usenet.so (GPL-3.0, Spec 163): the commit the APK's pinned engine was built from (native/usenet/engine.json)
+USENET = json.loads((Path(__file__).resolve().parent.parent / "native" / "usenet" / "engine.json").read_text())
 GIT = "git"  # (name, GIT, repo URL, tag or full commit): fetched with submodules
 COMPONENTS = [
     # app/libs: lib-decoder-ffmpeg (LGPL FFmpeg) and nextlib-mediainfo (GPL nextlib + its static FFmpeg / mbedTLS)
     ("ffmpeg-7.0.2", "https://ffmpeg.org/releases/ffmpeg-7.0.2.tar.xz"),
-    ("ffmpeg-6.0", "https://ffmpeg.org/releases/ffmpeg-6.0.tar.xz"),
+    ("ffmpeg-6.1.7", "https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz"),
     ("nextlib-v1.9.1-0.11.0", GH.format("anilbeesetti/nextlib", "v1.9.1-0.11.0")),
-    ("mbedtls-3.4.1", GH.format("Mbed-TLS/mbedtls", "v3.4.1")),
+    ("mbedtls-3.6.8", GIT, "https://github.com/Mbed-TLS/mbedtls.git", "mbedtls-3.6.8"),
     # libtorrserver.so (GPL-3.0)
-    ("torrserver-MatriX.141", GH.format("YouROK/TorrServer", "MatriX.141")),
-    # mpv-android-lib 0.1.12 (GPL-3.0 build): its build scripts and every library they link
+    ("torrserver-MatriX.152", GH.format("YouROK/TorrServer", "MatriX.152")),
+    # libnuvio_usenet.so (GPL-3.0): the engine at the pinned commit; its Go modules are named in its go.mod / go.sum
+    (f"nuvio-usenet-engine-{USENET['commit'][:12]}", GH.format(USENET["repository"], USENET["commit"])),
+    # mpv-android-lib 0.1.12 (GPL-3.0 build): its build scripts and every library they link; its FFmpeg is our rebuild
+    # from the release tarball (app/libs/mpv-ffmpeg/build.sh)
     ("mpv-android-buildscripts-v0.1.12", GH.format("abdallahmehiz/mpv-android", "v0.1.12")),
     ("mpv-76a5eba99173", GH.format("mpv-player/mpv", "76a5eba991733f41310912c79c60f6c565a77cc9")),
-    ("ffmpeg-git-a7522f3fefa7", GH.format("FFmpeg/FFmpeg", "a7522f3fefa719be687f4627631ac6e5e481ef4c")),
+    ("ffmpeg-8.1.4", "https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz"),
     ("dav1d-daef39627713", "https://code.videolan.org/videolan/dav1d/-/archive/"
      "daef39627713a3e09873e78df65b268386cb4c20/dav1d-daef39627713a3e09873e78df65b268386cb4c20.tar.gz"),
     ("mbedtls-3.6.5", GIT, "https://github.com/Mbed-TLS/mbedtls.git", "mbedtls-3.6.5"),
@@ -51,6 +57,7 @@ COMPONENTS = [
 HEADER = """Nuvio KE {v}: corresponding source for the GPL / LGPL components the APK carries (THIRD_PARTY_NOTICES.md).
 Build recipes for the parts this repository builds itself are in the repository at this release's tag:
 - nextlib-mediainfo AAR: .github/workflows/build-nextlib-mediainfo.yml + .github/nextlib/nextlib-mediainfo-static.patch
+- mpv-android-lib AAR (FFmpeg 8.1.4 inside mpv-android-lib 0.1.12): app/libs/mpv-ffmpeg/build.sh
 - FFmpeg 7.0.2 decoder AAR: .github/workflows/build-ffmpeg-decoder.yml + the ffmpeg-decoder-downmix module (JNI glue)
 """
 

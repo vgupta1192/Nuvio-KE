@@ -5,6 +5,8 @@ import com.nuvio.tv.core.contentfilter.TagPriority
 import com.nuvio.tv.core.contentfilter.TagState
 import com.nuvio.tv.core.contentfilter.TitleRef
 import com.nuvio.tv.core.contentfilter.TitleTagLookup
+import com.nuvio.tv.core.contentfilter.titleKeysOf
+import com.nuvio.tv.domain.contentfilter.ContentFilterSettings
 import com.nuvio.tv.domain.contentfilter.ContentFilter
 import com.nuvio.tv.domain.contentfilter.FilterPack
 import com.nuvio.tv.domain.contentfilter.PackWord
@@ -18,7 +20,9 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Spec 117 S8b (P8, M1 stages 7, 7b): what Detail's content-filter gate decides for a title. */
@@ -57,6 +61,14 @@ class DetailContentFilterGateTest {
             gate().judge(meta("Zombie Night"), lookup)
         )
         assertEquals("a hit by words decides without waiting", emptyList<Any>(), waits)
+    }
+
+    @Test
+    fun `the filters may hide a title while they filter or are broken, not while previewing or with none on`() {
+        assertTrue(gate().mayHide)
+        assertTrue(DetailFilterGate.broken("Zayn").mayHide)
+        assertFalse(gate(preview = true).mayHide)
+        assertFalse(DetailFilterGate.of(null, "Zayn").mayHide)
     }
 
     @Test
@@ -128,11 +140,65 @@ class DetailContentFilterGateTest {
         assertEquals(DetailFilterBlock.Unchecked("Spring", null), DetailFilterGate.broken(null).judge(meta("Spring"), lookup))
     }
 
-    private fun meta(name: String, id: String = "tt1") = Meta(
-        id = id, type = ContentType.MOVIE, name = name, poster = null, posterShape = PosterShape.POSTER,
+    @Test
+    fun `a hidden title is blocked at once on any id its page stored, named before other packs (Spec 167 C)`() = runTest {
+        state = TagState.Undecided
+        val hidden = FilterPack(ContentFilterSettings.HIDDEN_TITLES_ID, titleKeys = setOf("movie:tt1", "movie:tmdb:55"))
+        val withHidden = ContentFilter(listOf(hidden) + filter.packs)
+        val gate = DetailFilterGate.of(ActiveFilter(withHidden, preview = false, own), "Zayn")
+        assertEquals(
+            listOf(ContentFilterSettings.HIDDEN_TITLES_ID, "p5"),
+            (gate.judge(meta("Zombie Spring"), lookup) as DetailFilterBlock.Hidden).packIds
+        )
+        assertEquals(
+            listOf(ContentFilterSettings.HIDDEN_TITLES_ID),
+            (gate.judge(meta("Spring", id = "tmdb:55"), lookup) as DetailFilterBlock.Hidden).packIds
+        )
+        assertEquals("a hidden title never waits for tags", emptyList<Any>(), waits)
+        // Another IMDb id, whose TMDB id the cache knows: hidden through `movie:tmdb:55`.
+        every { lookup.tmdbKey(match { it.id == "tt9" }) } returns "movie:55"
+        assertEquals(
+            listOf(ContentFilterSettings.HIDDEN_TITLES_ID),
+            (gate.judge(meta("Spring", id = "tt9"), lookup) as DetailFilterBlock.Hidden).packIds
+        )
+        assertEquals(
+            "the meta's IMDb id counts when the page came through another id",
+            listOf(ContentFilterSettings.HIDDEN_TITLES_ID),
+            (gate.judge(meta("Spring", id = "kitsu:4", imdbId = "tt1"), lookup) as DetailFilterBlock.Hidden).packIds
+        )
+        state = TagState.WordsOnly
+        assertNull("a series with the same id is another title", gate.judge(meta("Spring", type = ContentType.SERIES), lookup))
+        assertNull(gate.judge(meta("Spring", id = "tt2"), lookup))
+    }
+
+    @Test
+    fun `with only hidden titles, an untagged title opens at once, tags can't change it (Spec 167 C)`() = runTest {
+        state = TagState.Undecided
+        val onlyHidden = ContentFilter(listOf(FilterPack(ContentFilterSettings.HIDDEN_TITLES_ID, titleKeys = setOf("movie:tt5"))))
+        assertFalse(onlyHidden.needsTags)
+        val gate = DetailFilterGate.of(ActiveFilter(onlyHidden, preview = false), "Zayn")
+        assertNull(gate.judge(meta("Zombie Night"), lookup))
+        assertEquals(DetailFilterBlock.Hidden("Spring", "Zayn", listOf(ContentFilterSettings.HIDDEN_TITLES_ID), emptyMap()), gate.judge(meta("Spring", id = "tt5"), lookup))
+        assertEquals("never waits", emptyList<Any>(), waits)
+        assertEquals(emptyList<String>(), retried)
+    }
+
+    @Test
+    fun `title keys are every id the title is known by, in its kind's namespace`() {
+        every { lookup.tmdbKey(match { it.id == "tt7" }) } returns "tv:70"
+        assertEquals(setOf("tv:tt7", "tv:tmdb:70"), lookup.titleKeysOf("series", "tt7:1:2", null))
+        assertEquals(setOf("tv:kitsu:3", "tv:tt7", "tv:tmdb:70", "tv:tmdb:71"), lookup.titleKeysOf("series", "kitsu:3", "tt7", 71))
+        assertEquals(setOf("movie:tmdb:5"), lookup.titleKeysOf("movie", "tmdb:5", "not-imdb"))
+        assertEquals("an id TMDB can't be asked about keys as given", setOf("tv:tmdb:tv:1399"), lookup.titleKeysOf("series", "tmdb:tv:1399", null))
+        assertEquals(emptySet<String>(), lookup.titleKeysOf("channel", "tt7", "tt7"))
+        assertEquals(emptySet<String>(), lookup.titleKeysOf("movie", " ", "tt7"))
+    }
+
+    private fun meta(name: String, id: String = "tt1", type: ContentType = ContentType.MOVIE, imdbId: String? = null) = Meta(
+        id = id, type = type, name = name, poster = null, posterShape = PosterShape.POSTER,
         background = null, logo = null, description = null, releaseInfo = null, imdbRating = null,
         genres = emptyList(), runtime = null, director = emptyList(), writer = emptyList(), cast = emptyList(),
         castMembers = emptyList(), videos = emptyList(), country = null, awards = null, language = null,
-        links = emptyList()
+        links = emptyList(), imdbId = imdbId
     )
 }

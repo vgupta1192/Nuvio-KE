@@ -105,7 +105,9 @@ import com.nuvio.tv.ui.screens.search.rememberResultsHeroState
 import com.nuvio.tv.ui.theme.NuvioMotion
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.theme.forContent
 import com.nuvio.tv.ui.util.BlurTransformation
+import com.nuvio.tv.ui.util.rememberFocusRestorerTarget
 import com.nuvio.tv.ui.util.requestFocusAfterFrames
 import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.first
@@ -314,7 +316,7 @@ private fun PersonContent(
         }
         MarqueeContextLine(
             name = page.person.name,
-            detail = selectedTab?.department,
+            detail = selectedTab?.department?.let { tmdbDepartmentLabel(it) },
             modifier = Modifier
                 .graphicsLayer { alpha = scroll }
                 .widthIn(max = person.infoWidth)
@@ -439,7 +441,7 @@ private fun PersonTabRow(
         tabs.forEach { tab ->
             key(tab.department) {
                 MarqueeTab(
-                    label = tab.department,
+                    label = tmdbDepartmentLabel(tab.department),
                     count = tab.cards.size.toString(),
                     selected = tab.department == selected,
                     onClick = { onSelect(tab.department) },
@@ -475,22 +477,23 @@ private fun PersonCreditRow(
     onCardLongPress: (PersonCreditCard) -> Unit
 ) {
     val captionGap = NuvioTheme.marquee.library.cardCaptionGap
+    // W5.1: item requesters resolve only while composed. The last focused card, not the
+    // first visible (12 F-5): a card's requestFocus from outside the row (the arrival
+    // restore back from Detail) runs this restorer's enter, and with no saved child (its
+    // node is new after Detail) Compose 1.12 redirects the request to this fallback.
+    val restorerTarget = rememberFocusRestorerTarget {
+        cardRequesters.restorerTarget(
+            visibleIndices = state.layoutInfo.visibleItemsInfo.map { it.index },
+            keyAt = { index -> cards.getOrNull(index)?.item?.key },
+            preferredIndex = lastFocusedKey?.let { key -> cards.indexOfFirst { it.item.key == key } },
+            fallbackToFirstVisible = true
+        )
+    }
     LazyRow(
         modifier = Modifier
             .fillMaxWidth()
             .focusRequester(rowRequester)
-            .focusRestorer(
-                // W5.1: item requesters resolve only while composed. The last focused card, not the
-                // first visible (12 F-5): a card's requestFocus from outside the row (the arrival
-                // restore back from Detail) runs this restorer's enter, and with no saved child (its
-                // node is new after Detail) Compose 1.12 redirects the request to this fallback.
-                cardRequesters.restorerTarget(
-                    visibleIndices = state.layoutInfo.visibleItemsInfo.map { it.index },
-                    keyAt = { index -> cards.getOrNull(index)?.item?.key },
-                    preferredIndex = lastFocusedKey?.let { key -> cards.indexOfFirst { it.item.key == key } },
-                    fallbackToFirstVisible = true
-                )
-            ),
+            .focusRestorer(restorerTarget),
         state = state,
         contentPadding = PaddingValues(horizontal = NuvioTheme.layout.tvSafeHorizontal),
         horizontalArrangement = Arrangement.spacedBy(NuvioTheme.marquee.home.cardGap)
@@ -623,7 +626,7 @@ private fun PersonInfoColumn(
 private fun PersonName(name: String) {
     Text(
         text = name,
-        style = NuvioTheme.textStyles.displayHero,
+        style = NuvioTheme.textStyles.displayHero.forContent(),
         color = NuvioTheme.colors.TextPrimary,
         maxLines = 2,
         overflow = TextOverflow.Ellipsis

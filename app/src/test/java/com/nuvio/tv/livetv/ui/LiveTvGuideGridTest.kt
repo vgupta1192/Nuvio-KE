@@ -375,13 +375,15 @@ class LiveTvGuideGridTest {
     }
 
     @Test
-    fun `OK watches the airing programme and a row focus only`() {
+    fun `OK watches the airing programme and a row focus, reminds of a later one, does nothing on a past one`() {
         val airing = wion.first { it.programme.title == "World DNA" }
-        assertTrue(LiveTvGuideGrid.okWatches(airing, now))
-        assertTrue(LiveTvGuideGrid.okWatches(null, now))
-        assertFalse(LiveTvGuideGrid.okWatches(wion.first(), now)) // past
-        assertFalse(LiveTvGuideGrid.okWatches(wion.last(), now)) // later
-        assertFalse(LiveTvGuideGrid.okWatches(airing, airing.endMs)) // ends exactly now
+        assertEquals(GuideOk.WATCH, LiveTvGuideGrid.okDoes(airing, now))
+        assertEquals(GuideOk.WATCH, LiveTvGuideGrid.okDoes(null, now))
+        assertNull(LiveTvGuideGrid.okDoes(wion.first(), now)) // past
+        assertEquals(GuideOk.REMIND, LiveTvGuideGrid.okDoes(wion.last(), now)) // later
+        assertNull(LiveTvGuideGrid.okDoes(airing, airing.endMs)) // ends exactly now
+        // Pushed past now by an overlap, its programme has started.
+        assertNull(LiveTvGuideGrid.okDoes(airing.copy(startMs = now + 60_000), now))
     }
 
     @Test

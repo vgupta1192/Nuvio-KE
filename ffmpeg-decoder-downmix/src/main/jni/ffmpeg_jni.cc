@@ -88,11 +88,14 @@ static const int AUDIO_DECODER_ERROR_OTHER = -2;
 struct DecoderContext {
   AVCodecContext* codec_context;
   SwrContext* resample_context;
-  // Input sample rate the resampler was configured with. Tracked separately
-  // because the transcode path may resample to a different output rate, so
-  // codec_context->sample_rate (mutated below to report the OUTPUT rate to the
-  // Java layer) can no longer double as the reconfigure comparator.
+  // Input sample rate the resampler was configured with.
   int configured_input_sample_rate;
+  // Rate of the last output, for the Java layer: the transcode path may
+  // resample. Never written to codec_context->sample_rate, which belongs to the
+  // decoder: TrueHD sets it only at a major sync and copies it into every other
+  // frame, so an output rate there made each later packet look like a rate
+  // change and dropped the AC-3 encoder with its queued samples (Spec 221).
+  int output_sample_rate;
   AVSampleFormat output_sample_format;
   AVChannelLayout input_layout;
   AVChannelLayout output_layout;
@@ -329,7 +332,7 @@ AUDIO_DECODER_FUNC(jint, ffmpegGetSampleRate, jlong context) {
     LOGE("Context must be non-NULL.");
     return -1;
   }
-  return ((DecoderContext*)context)->codec_context->sample_rate;
+  return ((DecoderContext*)context)->output_sample_rate;
 }
 
 AUDIO_DECODER_FUNC(jlong, ffmpegReset, jlong jContext, jbyteArray extraData) {
@@ -560,7 +563,7 @@ int decodePacket(DecoderContext* decoderContext, AVPacket* packet,
       }
       // Report the encoder's output rate (may differ from the source rate for
       // hi-res inputs); ffmpegGetSampleRate feeds the Java-side output format.
-      codecContext->sample_rate = decoderContext->encoder_context != NULL
+      decoderContext->output_sample_rate = decoderContext->encoder_context != NULL
           ? decoderContext->encoder_context->sample_rate
           : sampleRate;
     } else {
@@ -598,7 +601,7 @@ int decodePacket(DecoderContext* decoderContext, AVPacket* packet,
       int writtenSize = outSampleSize * outputChannelCount * convertedSamples;
       outputBuffer += writtenSize;
       outSize += writtenSize;
-      codecContext->sample_rate = sampleRate;
+      decoderContext->output_sample_rate = sampleRate;
     }
   }
   return outSize;
